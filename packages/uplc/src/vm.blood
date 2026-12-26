@@ -216,6 +216,7 @@ priv fn step_apply_builtin(
 priv fn step_case(
     mut arena: VmArena,
     branch_pcs: [u32],
+    supports_case_constants: bool,
     supports_case_data: bool,
     fr: Frame,
     val: Val,
@@ -246,6 +247,9 @@ priv fn step_case(
             })
         }
         return (branch_pcs[boff + ctag], fenv)
+    }
+    if !supports_case_constants {
+        fail .CaseOnNonConstr
     }
     if vtag == VAL_UNIT {
         if num_branches > 1u64 {
@@ -377,6 +381,7 @@ priv fn run_ir_uniform(
     mut arena: VmArena,
     initial_budget: ExBudget,
     cm: CostModel,
+    mut rem_out: ExBudget,
 ) -> EvalResult needs { Crypto } fails { EvalError } {
     let startup = cm.machine.startup
     let step_cpu = cm.machine.var_cost.cpu
@@ -386,13 +391,16 @@ priv fn run_ir_uniform(
         || startup.cpu > initial_budget.cpu
         || startup.mem > initial_budget.mem
     {
+        rem_out = ExBudget { cpu: 0i64, mem: 0i64 }
         fail .OutOfBudget
     }
     let cpu_rem = std.i64.saturating_sub(initial_budget.cpu, startup.cpu)
     let mem_rem = std.i64.saturating_sub(initial_budget.mem, startup.mem)
     if cpu_rem < 0i64 || mem_rem < 0i64 {
+        rem_out = ExBudget { cpu: 0i64, mem: 0i64 }
         fail .OutOfBudget
     }
+    rem_out = ExBudget { cpu: cpu_rem, mem: mem_rem }
 
     let unbudgeted: u32 = 0u32
     let code = ir.code.view_of()
@@ -400,6 +408,7 @@ priv fn run_ir_uniform(
     let branch_pcs = ir.branch_pcs.view_of()
     let constr_tags = ir.constr_tags.view_of()
     let constr_descs = ir.constr_descs.view_of()
+    let supports_case_constants = cm.proto_major == 0u32 || cm.proto_major >= PROTO_VAN_ROSSEM || cm.plutus_ver == .V4
     let supports_case_data = ir.version.supports_case_data()
         && (cm.proto_major == 0u32 || cm.proto_major >= PROTO_DIJKSTRA)
 
@@ -407,6 +416,16 @@ priv fn run_ir_uniform(
     let env: u32 = 0u32
     let val: Val = Val.unit()
     let steps: u64 = 0u64
+
+    errdefer {
+        let n = unbudgeted.to_i64()
+        let fc = std.i64.saturating_sub(cpu_rem, std.i64.saturating_mul(n, step_cpu))
+        let fm = std.i64.saturating_sub(mem_rem, std.i64.saturating_mul(n, step_mem))
+        rem_out = ExBudget {
+            cpu: if fc < 0i64 { 0i64 } else { fc },
+            mem: if fm < 0i64 { 0i64 } else { fm },
+        }
+    }
 
     loop {
         // Compute phase: runs straight down linearized spines; breaks straight into Return on value!
@@ -747,7 +766,7 @@ priv fn run_ir_uniform(
                 5 => {
                     // FRAME_CASE (out-of-line helper)
                     arena.frames.truncate(top)
-                    let (npc, nenv) = step_case(mut arena, branch_pcs, supports_case_data, fr, val)?
+                    let (npc, nenv) = step_case(mut arena, branch_pcs, supports_case_constants, supports_case_data, fr, val)?
                     pc = npc
                     env = nenv
                     break
@@ -842,6 +861,7 @@ priv fn run_ir_nonuniform(
     mut arena: VmArena,
     initial_budget: ExBudget,
     cm: CostModel,
+    mut rem_out: ExBudget,
 ) -> EvalResult needs { Crypto } fails { EvalError } {
     let startup = cm.machine.startup
     if initial_budget.cpu < 0i64
@@ -849,19 +869,23 @@ priv fn run_ir_nonuniform(
         || startup.cpu > initial_budget.cpu
         || startup.mem > initial_budget.mem
     {
+        rem_out = ExBudget { cpu: 0i64, mem: 0i64 }
         fail .OutOfBudget
     }
     let cpu_rem = std.i64.saturating_sub(initial_budget.cpu, startup.cpu)
     let mem_rem = std.i64.saturating_sub(initial_budget.mem, startup.mem)
     if cpu_rem < 0i64 || mem_rem < 0i64 {
+        rem_out = ExBudget { cpu: 0i64, mem: 0i64 }
         fail .OutOfBudget
     }
+    rem_out = ExBudget { cpu: cpu_rem, mem: mem_rem }
 
     let code = ir.code.view_of()
     let consts = ir.consts.view_of()
     let branch_pcs = ir.branch_pcs.view_of()
     let constr_tags = ir.constr_tags.view_of()
     let constr_descs = ir.constr_descs.view_of()
+    let supports_case_constants = cm.proto_major == 0u32 || cm.proto_major >= PROTO_VAN_ROSSEM || cm.plutus_ver == .V4
     let supports_case_data = ir.version.supports_case_data()
         && (cm.proto_major == 0u32 || cm.proto_major >= PROTO_DIJKSTRA)
 
@@ -870,6 +894,13 @@ priv fn run_ir_nonuniform(
     let val: Val = Val.unit()
     let steps: u64 = 0u64
     let zero_unb: u32 = 0u32
+
+    errdefer {
+        rem_out = ExBudget {
+            cpu: if cpu_rem < 0i64 { 0i64 } else { cpu_rem },
+            mem: if mem_rem < 0i64 { 0i64 } else { mem_rem },
+        }
+    }
 
     loop {
         loop {
@@ -1118,7 +1149,7 @@ priv fn run_ir_nonuniform(
                 }
                 5 => {
                     arena.frames.truncate(top)
-                    let (npc, nenv) = step_case(mut arena, branch_pcs, supports_case_data, fr, val)?
+                    let (npc, nenv) = step_case(mut arena, branch_pcs, supports_case_constants, supports_case_data, fr, val)?
                     pc = npc
                     env = nenv
                     break
@@ -1188,12 +1219,14 @@ priv fn run_ir_nonuniform(
     EvalResult { value: Val.unit(), spent: ExBudget { cpu: 0, mem: 0 }, remaining: initial_budget, steps }
 }
 
-/// Execute a compiled linearized `ProgramIR` over `arena` using a full dynamic Cardano `CostModel`.
-pub fn run_ir_with_model(
+/// Execute a compiled linearized `ProgramIR` over `arena` using a full dynamic Cardano
+/// `CostModel`, updating `rem_out` even on evaluation error.
+pub fn run_ir_tracked(
     ir: ProgramIR,
     mut arena: VmArena,
     initial_budget: ExBudget,
     cm: CostModel,
+    mut rem_out: ExBudget,
 ) -> EvalResult needs { Crypto } fails { EvalError } {
     arena.frames.clear()
     arena.constr_acc.clear()
@@ -1204,6 +1237,7 @@ pub fn run_ir_with_model(
         arena.profile_final_mem = 0i64
         arena.trace_events.clear()
     }
+    rem_out = initial_budget
     let vc = cm.machine.var_cost
     let uniform = vc.cpu >= 0i64
         && vc.mem >= 0i64
@@ -1217,11 +1251,24 @@ pub fn run_ir_with_model(
         && vc == cm.machine.builtin_cost
         && vc == cm.machine.constr_cost
         && vc == cm.machine.case_cost
-    if uniform {
-        run_ir_uniform(ir, mut arena, initial_budget, cm)?
+    let res = if uniform {
+        run_ir_uniform(ir, mut arena, initial_budget, cm, mut rem_out)?
     } else {
-        run_ir_nonuniform(ir, mut arena, initial_budget, cm)?
+        run_ir_nonuniform(ir, mut arena, initial_budget, cm, mut rem_out)?
     }
+    rem_out = res.remaining
+    res
+}
+
+/// Execute a compiled linearized `ProgramIR` over `arena` using a full dynamic Cardano `CostModel`.
+pub fn run_ir_with_model(
+    ir: ProgramIR,
+    mut arena: VmArena,
+    initial_budget: ExBudget,
+    cm: CostModel,
+) -> EvalResult needs { Crypto } fails { EvalError } {
+    let rem_out = initial_budget
+    run_ir_tracked(ir, mut arena, initial_budget, cm, mut rem_out)?
 }
 
 /// Execute a compiled linearized `ProgramIR` over `arena` with custom `MachineCosts` and default

@@ -1146,3 +1146,69 @@ test "opt-in profile_traces captures exact cumulative ExBudget on BI_TRACE and E
         assert arena_err.profile_final_mem >= arena_err.trace_events[0].mem
     }
 }
+
+test "pv11 case-constants gating, bls12-381 flat tags, and run_ir_tracked" {
+    assert BI_BLS12_381_G1_COMPRESS == 58u8
+    assert BI_BLS12_381_G1_UNCOMPRESS == 59u8
+    assert BI_BLS12_381_G1_HASH_TO_GROUP == 60u8
+    assert BI_BLS12_381_G2_COMPRESS == 65u8
+    assert BI_BLS12_381_G2_UNCOMPRESS == 66u8
+    assert BI_BLS12_381_G2_HASH_TO_GROUP == 67u8
+
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast_cc = parse_program("(program 1.1.0 (case (con bool True) (con integer 10) (con integer 20)))", mut arena)?
+        let ir_cc = compile_ir(ast_cc, true)
+        let cm_plomin = CostModel.default_for(.V3, PROTO_PLOMIN)
+        let r_plomin = try run_ir_with_model(ir_cc, mut arena, ExBudget.default_tx(), cm_plomin)
+        assert r_plomin == .Err(.CaseOnNonConstr)
+
+        let cm_vr = CostModel.default_for(.V3, PROTO_VAN_ROSSEM)
+        let rem_ok = ExBudget { cpu: 0i64, mem: 0i64 }
+        let r_vr = run_ir_tracked(ir_cc, mut arena, ExBudget.default_tx(), cm_vr, mut rem_ok)?
+        assert r_vr.value.as_small_int() == 20i64
+        assert rem_ok == r_vr.remaining
+
+        let ast_err = parse_program("(program 1.1.0 [(lam x (error)) (con integer 1)])", mut arena)?
+        let ir_err = compile_ir(ast_err, false)
+        let start_b = ExBudget { cpu: 1_000_000i64, mem: 1_000i64 }
+        let rem_err = ExBudget { cpu: 0i64, mem: 0i64 }
+        let r_err = try run_ir_tracked(ir_err, mut arena, start_b, cm_vr, mut rem_err)
+        assert r_err == .Err(.ErrorTerm)
+        assert rem_err.cpu < start_b.cpu
+        assert rem_err.mem < start_b.mem
+
+        let ast_bls = parse_program(
+            "(program 1.1.0 [(builtin bls12_381_G1_compress) [(builtin bls12_381_G1_uncompress) (con bytestring #97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb)]])",
+            mut arena,
+        )?
+        let flat_bls = flat_encode(ast_bls, mut arena)?
+        let ast_bls2 = flat_decode(flat_bls.view_of(), mut arena, true)?
+        let ir_bls = compile_ir(ast_bls2, true)
+        let r_bls = run_ir_with_model(ir_bls, mut arena, ExBudget.default_tx(), cm_vr)?
+        assert format_val(arena, r_bls.value) == "#97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+    }
+}
+
+test "secp256k1 ecdsa low-S boundary includes carry limb of SECP_N/2" {
+    // d=1 -> Q=02||GX; k=1 -> r=GX; s = SECP_N/2 = 0x7fff...5d576e7357a4501ddfe92f46681b20a0
+    // Lies in (0x...5fe92f46681b20a0, 0x...dfe92f46681b20a0], so must pass LOW-S.
+    let ecdsa_boundary_ok = """
+    (program 1.1.0
+      [(builtin verifyEcdsaSecp256k1Signature)
+        (con bytestring #0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)
+        (con bytestring #0641998106234453aa5f9d6a3178f4f85abb719829d6274485f6adeb51230908)
+        (con bytestring #79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817987fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0)])
+    """
+    assert eval_differential(ecdsa_boundary_ok, .V3).0 == "True"
+
+    // s = SECP_N/2 + 1 is high-S and must return False.
+    let ecdsa_high_s = """
+    (program 1.1.0
+      [(builtin verifyEcdsaSecp256k1Signature)
+        (con bytestring #0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)
+        (con bytestring #0641998106234453aa5f9d6a3178f4f85abb719829d6274485f6adeb51230909)
+        (con bytestring #79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817987fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a1)])
+    """
+    assert eval_differential(ecdsa_high_s, .V3).0 == "False"
+}

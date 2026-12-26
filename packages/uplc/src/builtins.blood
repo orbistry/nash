@@ -427,7 +427,7 @@ pub fn eval_builtin(
             expect_int(a0, fun)?
             expect_int(a1, fun)?
         }
-        10 | 15 | 16 | 17 | 58 | 65 => {
+        10 | 15 | 16 | 17 | 60 | 67 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
             expect_tag(a1, VAL_BYTESTRING, fun)?
         }
@@ -440,7 +440,7 @@ pub fn eval_builtin(
             expect_int(a1, fun)?
             expect_tag(a2, VAL_BYTESTRING, fun)?
         }
-        13 | 18 | 19 | 20 | 25 | 60 | 67 | 71 | 72 | 78 | 84 | 85 | 86 => {
+        13 | 18 | 19 | 20 | 25 | 59 | 66 | 71 | 72 | 78 | 84 | 85 | 86 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
         }
         14 | 79 | 82 | 83 => {
@@ -496,7 +496,7 @@ pub fn eval_builtin(
             expect_ext(a0, EXT_BLS_G1, fun)?
             expect_ext(a1, EXT_BLS_G1, fun)?
         }
-        55 | 59 => {
+        55 | 58 => {
             expect_ext(a0, EXT_BLS_G1, fun)?
         }
         56 => {
@@ -507,7 +507,7 @@ pub fn eval_builtin(
             expect_ext(a0, EXT_BLS_G2, fun)?
             expect_ext(a1, EXT_BLS_G2, fun)?
         }
-        62 | 66 => {
+        62 | 65 => {
             expect_ext(a0, EXT_BLS_G2, fun)?
         }
         63 => {
@@ -596,8 +596,13 @@ pub fn eval_builtin(
 
     // Charge builtin ExBudget from dynamic CostModel
     let cost = builtin_cost_with_model(arena, cm, fun, a0, a1, a2, a3)
-    cpu_rem -= cost.cpu
-    mem_rem -= cost.mem
+    let c_cpu = if cost.cpu < 0i64 { 0i64 } else { cost.cpu }
+    let c_mem = if cost.mem < 0i64 { 0i64 } else { cost.mem }
+    if c_cpu > cpu_rem || c_mem > mem_rem {
+        fail .OutOfBudget
+    }
+    cpu_rem = std.i64.saturating_sub(cpu_rem, c_cpu)
+    mem_rem = std.i64.saturating_sub(mem_rem, c_mem)
     if cpu_rem < 0i64 || mem_rem < 0i64 {
         fail .OutOfBudget
     }
@@ -1185,21 +1190,21 @@ pub fn eval_builtin(
                 arena.bls_g1[a1.handle().to_u64()],
             ))
         }
-        // 58: bls12_381_G1_hashToGroup(msg, dst)
+        // 58: bls12_381_G1_compress
         58 => {
-            let .Some(pt) = Crypto.bls_g1_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
+            let out = Crypto.bls_g1_compress(arena.bls_g1[a0.handle().to_u64()])
+            arena.intern_bytes(out)
+        }
+        // 59: bls12_381_G1_uncompress
+        59 => {
+            let .Some(pt) = Crypto.bls_g1_uncompress(arena.bytes_of(a0)) else {
                 fail .BlsError
             }
             arena.intern_bls_g1(move pt)
         }
-        // 59: bls12_381_G1_compress
-        59 => {
-            let out = Crypto.bls_g1_compress(arena.bls_g1[a0.handle().to_u64()])
-            arena.intern_bytes(out)
-        }
-        // 60: bls12_381_G1_uncompress
+        // 60: bls12_381_G1_hashToGroup(msg, dst)
         60 => {
-            let .Some(pt) = Crypto.bls_g1_uncompress(arena.bytes_of(a0)) else {
+            let .Some(pt) = Crypto.bls_g1_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
                 fail .BlsError
             }
             arena.intern_bls_g1(move pt)
@@ -1238,21 +1243,21 @@ pub fn eval_builtin(
                 arena.bls_g2[a1.handle().to_u64()],
             ))
         }
-        // 65: bls12_381_G2_hashToGroup(msg, dst)
+        // 65: bls12_381_G2_compress
         65 => {
-            let .Some(pt) = Crypto.bls_g2_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
+            let out = Crypto.bls_g2_compress(arena.bls_g2[a0.handle().to_u64()])
+            arena.intern_bytes(out)
+        }
+        // 66: bls12_381_G2_uncompress
+        66 => {
+            let .Some(pt) = Crypto.bls_g2_uncompress(arena.bytes_of(a0)) else {
                 fail .BlsError
             }
             arena.intern_bls_g2(move pt)
         }
-        // 66: bls12_381_G2_compress
-        66 => {
-            let out = Crypto.bls_g2_compress(arena.bls_g2[a0.handle().to_u64()])
-            arena.intern_bytes(out)
-        }
-        // 67: bls12_381_G2_uncompress
+        // 67: bls12_381_G2_hashToGroup(msg, dst)
         67 => {
-            let .Some(pt) = Crypto.bls_g2_uncompress(arena.bytes_of(a0)) else {
+            let .Some(pt) = Crypto.bls_g2_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
                 fail .BlsError
             }
             arena.intern_bls_g2(move pt)
