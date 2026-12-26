@@ -249,16 +249,16 @@ pub const BI_BLS12_381_G1_ADD: u8 = 54u8
 pub const BI_BLS12_381_G1_NEG: u8 = 55u8
 pub const BI_BLS12_381_G1_SCALAR_MUL: u8 = 56u8
 pub const BI_BLS12_381_G1_EQUAL: u8 = 57u8
-pub const BI_BLS12_381_G1_HASH_TO_GROUP: u8 = 58u8
-pub const BI_BLS12_381_G1_COMPRESS: u8 = 59u8
-pub const BI_BLS12_381_G1_UNCOMPRESS: u8 = 60u8
+pub const BI_BLS12_381_G1_COMPRESS: u8 = 58u8
+pub const BI_BLS12_381_G1_UNCOMPRESS: u8 = 59u8
+pub const BI_BLS12_381_G1_HASH_TO_GROUP: u8 = 60u8
 pub const BI_BLS12_381_G2_ADD: u8 = 61u8
 pub const BI_BLS12_381_G2_NEG: u8 = 62u8
 pub const BI_BLS12_381_G2_SCALAR_MUL: u8 = 63u8
 pub const BI_BLS12_381_G2_EQUAL: u8 = 64u8
-pub const BI_BLS12_381_G2_HASH_TO_GROUP: u8 = 65u8
-pub const BI_BLS12_381_G2_COMPRESS: u8 = 66u8
-pub const BI_BLS12_381_G2_UNCOMPRESS: u8 = 67u8
+pub const BI_BLS12_381_G2_COMPRESS: u8 = 65u8
+pub const BI_BLS12_381_G2_UNCOMPRESS: u8 = 66u8
+pub const BI_BLS12_381_G2_HASH_TO_GROUP: u8 = 67u8
 pub const BI_BLS12_381_MILLER_LOOP: u8 = 68u8
 pub const BI_BLS12_381_MUL_ML_RESULT: u8 = 69u8
 pub const BI_BLS12_381_FINAL_VERIFY: u8 = 70u8
@@ -319,7 +319,7 @@ pub fn builtin_arity(tag: u8) -> u8 {
     match tag {
         13 | 18 | 19 | 20 | 24 | 25 | 29 | 30 | 33 | 34 | 35 | 38 | 39 | 40 | 41
         | 42 | 43 | 44 | 45 | 46 | 49 | 50 | 51
-        | 55 | 59 | 60 | 62 | 66 | 67 | 71 | 72 | 78 | 84 | 85 | 86
+        | 55 | 58 | 59 | 62 | 65 | 66 | 71 | 72 | 78 | 84 | 85 | 86
         | 89 | 90 | 98 | 99 | 102 | 103 => 1u8
         12 | 21 | 26 | 31 | 52 | 53 | 73 | 75 | 76 | 77 | 80 | 87 | 95 => 3u8
         94 => 4u8
@@ -389,16 +389,16 @@ pub fn builtin_name(tag: u8) -> str {
         55 => "bls12_381_G1_neg"
         56 => "bls12_381_G1_scalarMul"
         57 => "bls12_381_G1_equal"
-        58 => "bls12_381_G1_hashToGroup"
-        59 => "bls12_381_G1_compress"
-        60 => "bls12_381_G1_uncompress"
+        58 => "bls12_381_G1_compress"
+        59 => "bls12_381_G1_uncompress"
+        60 => "bls12_381_G1_hashToGroup"
         61 => "bls12_381_G2_add"
         62 => "bls12_381_G2_neg"
         63 => "bls12_381_G2_scalarMul"
         64 => "bls12_381_G2_equal"
-        65 => "bls12_381_G2_hashToGroup"
-        66 => "bls12_381_G2_compress"
-        67 => "bls12_381_G2_uncompress"
+        65 => "bls12_381_G2_compress"
+        66 => "bls12_381_G2_uncompress"
+        67 => "bls12_381_G2_hashToGroup"
         68 => "bls12_381_millerLoop"
         69 => "bls12_381_mulMlResult"
         70 => "bls12_381_finalVerify"
@@ -502,16 +502,16 @@ pub fn builtin_from_name(name: str) -> Option<u8> {
         "bls12_381_G1_neg" => .Some(55u8)
         "bls12_381_G1_scalarMul" => .Some(56u8)
         "bls12_381_G1_equal" => .Some(57u8)
-        "bls12_381_G1_hashToGroup" => .Some(58u8)
-        "bls12_381_G1_compress" => .Some(59u8)
-        "bls12_381_G1_uncompress" => .Some(60u8)
+        "bls12_381_G1_compress" => .Some(58u8)
+        "bls12_381_G1_uncompress" => .Some(59u8)
+        "bls12_381_G1_hashToGroup" => .Some(60u8)
         "bls12_381_G2_add" => .Some(61u8)
         "bls12_381_G2_neg" => .Some(62u8)
         "bls12_381_G2_scalarMul" => .Some(63u8)
         "bls12_381_G2_equal" => .Some(64u8)
-        "bls12_381_G2_hashToGroup" => .Some(65u8)
-        "bls12_381_G2_compress" => .Some(66u8)
-        "bls12_381_G2_uncompress" => .Some(67u8)
+        "bls12_381_G2_compress" => .Some(65u8)
+        "bls12_381_G2_uncompress" => .Some(66u8)
+        "bls12_381_G2_hashToGroup" => .Some(67u8)
         "bls12_381_millerLoop" => .Some(68u8)
         "bls12_381_mulMlResult" => .Some(69u8)
         "bls12_381_finalVerify" => .Some(70u8)

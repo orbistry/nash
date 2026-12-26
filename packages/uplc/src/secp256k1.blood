@@ -35,7 +35,7 @@ priv const SECP_N: U256 = U256 {
 /// Half group order floor(n / 2) for Bitcoin/Cardano ECDSA LOW-S enforcement.
 priv const SECP_N_HALF: U256 = U256 {
     d: [
-        0x5FE9_2F46_681B_20A0u64,
+        0xDFE9_2F46_681B_20A0u64,
         0x5D57_6E73_57A4_501Du64,
         0xFFFF_FFFF_FFFF_FFFFu64,
         0x7FFF_FFFF_FFFF_FFFFu64,
