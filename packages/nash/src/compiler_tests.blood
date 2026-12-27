@@ -3572,6 +3572,839 @@ test \"single-switch nested match direct, multi-arm, and fallback\":
     assert(size_art[0].flat_bytes.len() <= m_arts[0].flat_bytes.len())
 }
 
+test "recursive fns accept raw script lists and records in every call" {
+    let src = "import (
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext},
+    cardano/mock,
+    data,
+)
+
+type Item:
+    key: Bytes
+    amt: Int
+
+fn enough(req: List<Bytes>, sigs: List<Bytes>, need: Int) -> Bool:
+    if need <= 0:
+        true
+    else:
+        match req:
+            [] -> false
+            [k, ..rest] ->
+                if k in sigs:
+                    enough(rest, sigs, need - 1)
+                else:
+                    enough(rest, sigs, need)
+
+fn even_len(xs: List<Int>) -> Bool:
+    match xs:
+        [] -> true
+        [h, ..t] -> h > 0 and odd_len(t)
+
+fn odd_len(xs: List<Int>) -> Bool:
+    match xs:
+        [] -> false
+        [h, ..t] -> h > 0 and even_len(t)
+
+fn swapped(xs: List<Bytes>, ys: List<Bytes>) -> Bool:
+    match xs:
+        [] -> false
+        [h, ..t] -> h == #aa or swapped(ys, t)
+
+fn best(xs: List<Item>, skip: List<Bytes>, top: Item) -> Int:
+    match xs:
+        [] -> top.amt
+        [h, ..t] ->
+            if h.amt > top.amt and not (h.key in skip):
+                best(t, skip, h)
+            else:
+                best(t, skip, top)
+
+fn signed(xs: List<PubKeyHash>, who: PubKeyHash) -> Bool:
+    match xs:
+        [] -> false
+        [h, ..t] -> h == who or signed(t, who)
+
+script s_enough(req: List<Bytes>, sigs: List<Bytes>, need: Int):
+    assert enough(req, sigs, need)
+
+script s_even(xs: List<Int>):
+    assert even_len(xs)
+
+script s_swapped(xs: List<Bytes>):
+    assert swapped(xs, [#bb, #aa])
+
+script s_best(xs: List<Item>, skip: List<Bytes>, amt: Int):
+    assert best(xs, skip, Item { key: #\"\", amt: 0 }) == amt
+
+script s_best_native_skip(xs: List<Item>, amt: Int):
+    assert best(xs, [#cc], Item { key: #\"\", amt: 0 }) == amt
+
+script s_cps_arg(xss: List<List<Bytes>>, sigs: List<Bytes>):
+    assert enough(xss[0], sigs, 1)
+
+script s_signed(ctx: ScriptContext, who: PubKeyHash):
+    assert signed(ctx.tx.signatories, who)
+
+@budget(cpu: 500_000_000, mem: 2_000_000)
+test \"raw recursion\":
+    assert holds(s_enough([#01, #02, #03, #04], [#02, #04], 2))
+    assert not holds(s_enough([#01, #02, #03, #04], [#04], 2))
+    assert enough([#01, #02], [#02], 1)
+
+    assert holds(s_even([1, 2, 3, 4]))
+    assert not holds(s_even([1, 2, 3]))
+    assert not holds(s_even([1, 2, 0, 4]))
+
+    assert holds(s_swapped([#cc, #dd, #ee]))
+    assert holds(s_swapped([#cc, #aa]))
+
+    let items = [Item { key: #aa, amt: 3 }, Item { key: #cc, amt: 9 }, Item { key: #bb, amt: 5 }, Item { key: #dd, amt: 4 }]
+    assert holds(s_best(items, [#cc], 5))
+    assert holds(s_best(items, [], 9))
+    assert holds(s_best_native_skip(items, 5))
+    assert best(items, [#cc], items[0]) == 5
+
+    assert holds(s_cps_arg([[#01, #02]], [#02]))
+    assert not holds(s_cps_arg([], [#02]))
+
+    let tx = mock.tx() { signatories: [PubKeyHash(#aa01), PubKeyHash(#bb02)] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+    assert holds(s_signed(ctx, PubKeyHash(#bb02)))
+    assert not holds(s_signed(ctx, PubKeyHash(#cc03)))
+"
+    let profiles = [
+        CodegenOpts.release_unoptimized(),
+        CodegenOpts { release: true, profile: .Balanced, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Budget, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Size, enable_egraph: true },
+    ]
+    for pi in 0..profiles.len() {
+        let res = run_source_tests(src, profiles[pi])?
+        assert(res.len() == 1u64 && res[0].passed)
+
+        // Direct mode: run the compiled `s_enough` script itself.
+        let arts = compile_source_scripts(src, profiles[pi])?
+        let arena = uplc.VmArena.new()
+        let k1 = arena.mk_data_bytes([0x01u8])
+        let k2 = arena.mk_data_bytes([0x02u8])
+        let k3 = arena.mk_data_bytes([0x03u8])
+        let req = arena.mk_data_list([k1, k2, k3])
+        let two = arena.mk_data_i64(2i64)
+        let flat = arts[0].flat_bytes.view_of()
+        assert(arts[0].name == "s_enough")
+        assert(eval_direct_script_passes(flat, [req, arena.mk_data_list([k3, k1]), two], mut arena)?)
+        assert(!eval_direct_script_passes(flat, [req, arena.mk_data_list([k3]), two], mut arena)?)
+    }
+}
+
+/// Run the tests in `src` unoptimized, with every optimizer profile, and with the constraint profiler.
+priv fn assert_passes_in_every_mode(src: str) fails { CompileError } {
+    let modes = [
+        CodegenOpts.release_unoptimized(),
+        CodegenOpts { release: true, profile: .Balanced, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Budget, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Size, enable_egraph: true },
+        CodegenOpts { release: false, profile: .Balanced, enable_egraph: true, profile_constraints: true },
+    ]
+    for mi in 0..modes.len() {
+        let res = run_source_tests(src, modes[mi])?
+        assert(!res.is_empty())
+        for i in 0..res.len() { assert(res[i].passed) }
+    }
+}
+
+test "script lists mix with list literals, callbacks and recursive results" {
+    assert_passes_in_every_mode("import list
+
+type Item:
+    key: Bytes
+    amt: Int
+
+fn or_lit(xs: List<Bytes>, n: Int) -> List<Bytes>:
+    if n > 0:
+        xs
+    else:
+        [#cc]
+
+fn doubled(xs: List<Int>) -> List<Int>:
+    match xs:
+        [] -> []
+        [h, ..t] -> [h * 2] ++ doubled(t)
+
+fn amt(x: Item) -> Int:
+    x.amt
+
+fn plus(x: Item, n: Int) -> Int:
+    x.amt + n
+
+script s(xs: List<Bytes>, xss: List<List<Bytes>>, ns: List<Int>, items: List<Item>):
+    assert #aa in or_lit(xs, 1)
+    assert #cc in or_lit(xs, 0)
+    let both = [or_lit(xs, 0), xs]
+    assert #cc in both[0] and #aa in both[1]
+    assert doubled(ns) == [2, 4]
+    assert list.map(amt, items) == [3, 5]
+    assert list.map(plus(items[0], _), ns) == [4, 5]
+    let ys = xss[4] else [#cc]
+    assert #cc in ys
+
+test \"lists\":
+    let items = [Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }]
+    assert holds(s([#aa], [[#aa]], [1, 2], items))
+    assert not holds(s([#bb], [[#aa]], [1, 2], items))
+")?
+}
+
+test "joins, constructors and calls never read a raw record field the script does not use" {
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+    map,
+    option,
+    pair,
+)
+
+type Rec:
+    good: Int
+    bad: Int
+
+type Holder:
+    r: Rec
+    n: Int
+
+type Pick:
+    No
+    Yes(r: Rec)
+
+fn choose(r: Rec, n: Int) -> Rec:
+    if n > 0:
+        r
+    else:
+        Rec { good: 0, bad: 0 }
+
+fn by_match(p: Option<Rec>, d: Rec) -> Rec:
+    match p:
+        Option::Some(x) -> x
+        Option::None -> d
+
+fn picked(p: Pick, d: Rec) -> Rec:
+    match p:
+        Pick::Yes(x) -> x
+        Pick::No -> d
+
+fn nth(xs: List<Rec>, i: Int, d: Rec) -> Rec:
+    match xs:
+        [] -> d
+        [h, ..t] ->
+            if i == 0:
+                h
+            else:
+                nth(t, i - 1, d)
+
+fn? strict(r: Rec) -> Rec:
+    assert r.good == 1
+    r
+
+script s_if(d: Data, n: Int):
+    let! r: Rec = d
+    assert choose(r, n).good == 1
+
+script s_match(d: Data):
+    let! r: Rec = d
+    assert by_match(Option::Some(r), r).good == 1
+    assert by_match(Option::None, r).good == 1
+    assert picked(Pick::Yes(r), r).good == 1
+
+script s_rec(d: Data):
+    let! r: Rec = d
+    assert nth([r, r], 1, r).good == 1
+    assert nth([], 1, r).good == 1
+
+script s_lit(d: Data):
+    let! r: Rec = d
+    let h = Holder { r: r, n: 1 }
+    assert h.r.good == 1
+    let h2 = h { n: 5 }
+    assert h2.r.good == 1
+    let (a, b) = (r, 2)
+    assert a.good == 1
+
+script s_letq(d: Data):
+    let! r: Rec = d
+    let? q: Rec = strict(r)
+    assert q.good == 1
+
+script s_else(d: Data):
+    let! r: Rec = d
+    let f = strict(r) else r
+    assert f.good == 1
+
+script s_opt(d: Data):
+    let! r: Rec = d
+    let u = option.unwrap_or(r, opt(strict(r)))
+    assert u.good == 1
+
+script s_query(d: Data):
+    let! r: Rec = d
+    let? w = some x in [r, r] where x.good == 1
+    assert w.good == 1
+    assert some x in [r, r] where x.good == 1
+    assert holds(strict(r))
+
+script reads(d: Data, want: Int):
+    let! r: Rec = d
+    assert choose(r, 1).bad == want
+
+test \"unread if\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_if(d,1))
+
+test \"direct if\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_if(d,1)
+
+test \"unread match\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_match(d))
+
+test \"direct match\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_match(d)
+
+test \"unread rec\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_rec(d))
+
+test \"direct rec\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_rec(d)
+
+test \"unread lit\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_lit(d))
+
+test \"direct lit\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_lit(d)
+
+test \"unread letq\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_letq(d))
+
+test \"direct letq\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_letq(d)
+
+test \"unread else\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_else(d))
+
+test \"direct else\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_else(d)
+
+test \"unread opt\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_opt(d))
+
+test \"direct opt\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_opt(d)
+
+test \"unread query\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_query(d))
+
+test \"direct query\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    s_query(d)
+
+test \"reads\":
+    let d = data.constr(0, [data.int(1), data.int(3)])
+    assert holds(reads(d, 3))
+    assert not holds(reads(d, 4))
+")?
+}
+
+test "recursive types, record layouts and pairs mix raw and decoded values" {
+    assert_passes_in_every_mode("import (
+    array,
+    data,
+    list,
+    map,
+    option,
+)
+
+type Tree:
+    Leaf
+    Node(l: Tree, v: Int, r: Tree)
+
+fn total(t: Tree) -> Int:
+    match t:
+        Tree::Leaf -> 0
+        Tree::Node(l, v, r) -> total(l) + v + total(r)
+
+fn choose(t: Tree, n: Int) -> Tree:
+    if n > 0:
+        t
+    else:
+        Tree::Node(Tree::Node(Tree::Leaf, n, Tree::Leaf), 10, Tree::Leaf)
+
+script s(d: Data, n: Int, want: Int):
+    let! u: Tree = d
+    assert total(choose(u, n)) == want
+    let both = Tree::Node(u, 100, choose(u, n))
+    assert total(both) == 100 + want + total(u)
+
+test \"tree native vs raw\":
+    let leaf = data.constr(0, [])
+    let t = data.constr(1, [data.constr(1, [leaf, data.int(2), leaf]), data.int(5), leaf])
+    assert holds(s(t, 1, 7))
+    assert holds(s(t, -3, 7))
+    assert not holds(s(t, 1, 8))
+")?
+    assert_passes_in_every_mode("import (
+    array,
+    data,
+    list,
+    map,
+    option,
+)
+
+type Dir:
+    name: Int
+    kids: List<Entry>
+
+type Entry:
+    File(n: Int)
+    Sub(d: Dir)
+
+fn size(d: Dir) -> Int:
+    d.name + sizes(d.kids)
+
+fn sizes(es: List<Entry>) -> Int:
+    match es:
+        [] -> 0
+        [h, ..t] -> one(h) + sizes(t)
+
+fn one(e: Entry) -> Int:
+    match e:
+        Entry::File(n) -> n
+        Entry::Sub(d) -> size(d)
+
+fn pick(d: Dir, n: Int) -> Dir:
+    if n > 0:
+        d
+    else:
+        Dir { name: 1, kids: [Entry::File(2), Entry::Sub(d)] }
+
+script s(d: Dir, n: Int, want: Int):
+    assert size(pick(d, n)) == want
+
+test \"mutual types\":
+    let d = Dir { name: 3, kids: [Entry::File(4), Entry::Sub(Dir { name: 5, kids: [] })] }
+    assert holds(s(d, 1, 12))
+    assert holds(s(d, 0, 15))
+    assert not holds(s(d, 0, 12))
+")?
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+    map,
+    option,
+    pair,
+)
+
+@list
+type L:
+    x: Int
+    y: Bytes
+
+@map
+type M:
+    a: Int
+    b: Bytes
+
+@transparent
+type W:
+    v: Int
+
+type C:
+    l: L
+    m: M
+    w: W
+
+fn pick<T>(a: T, b: T, n: Int) -> T:
+    if n > 0:
+        a
+    else:
+        b
+
+fn pl(a: L, n: Int) -> L:
+    if n > 0:
+        a
+    else:
+        L { x: 10, y: #01 }
+
+fn pm(a: M, n: Int) -> M:
+    if n > 0:
+        a
+    else:
+        M { a: 20, b: #02 }
+
+fn pw(a: W, n: Int) -> W:
+    if n > 0:
+        a
+    else:
+        W { v: 30 }
+
+fn total(c: C) -> Int:
+    c.l.x + c.m.a + c.w.v
+
+script s(l: L, m: M, w: W, c: C, n: Int, want: Int):
+    let l2 = pl(l, n)
+    let m2 = pm(m, n)
+    let w2 = pw(w, n)
+    assert l2.x + m2.a + w2.v == want
+    let c2 = C { l: l2, m: m2, w: w2 }
+    assert total(c2) == want
+    assert total(pick(c, c2, n)) == want
+    let c3 = c { l: l2, m: m2, w: w2 }
+    assert total(c3) == want
+    assert (list.map(total, [c2, c3]) |> list.foldl(0, (a, b) -> a + b)) == want + want
+
+test \"layouts\":
+    let l = L { x: 1, y: #aa }
+    let m = M { a: 2, b: #bb }
+    let w = W { v: 3 }
+    let c = C { l: l, m: m, w: w }
+    assert holds(s(l, m, w, c, 1, 6))
+    assert holds(s(l, m, w, c, 0, 60))
+    assert not holds(s(l, m, w, c, 0, 6))
+")?
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+    map,
+    option,
+    pair,
+)
+
+fn cnt(xs: List<Pair<Data, Data>>) -> Int:
+    match xs:
+        [] -> 0
+        [h, ..t] -> 1 + cnt(t)
+
+fn pd(p: Pair<Data, Data>, n: Int) -> Pair<Data, Data>:
+    if n > 0:
+        p
+    else:
+        (data.int(8), data.int(9))
+
+fn pi(p: Pair<Int, Bytes>, n: Int) -> Pair<Int, Bytes>:
+    if n > 0:
+        p
+    else:
+        (4, #cc)
+
+script s(p: Pair<Data, Data>, q: Pair<Int, Bytes>, n: Int, d: Data, i: Int):
+    let r = pd(p, n)
+    assert pair.snd(r) == d
+    assert cnt([p, r]) == 2
+    assert pair.fst(pi(q, n)) == i
+    assert pair.fst(q) == 3
+
+test \"pair data\":
+    assert holds(s((data.int(1), data.int(2)), (3, #aa), 1, data.int(2), 3))
+    assert holds(s((data.int(1), data.int(2)), (3, #aa), 0, data.int(9), 4))
+")?
+}
+
+test "generic functions accept and return raw script values" {
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+    map,
+    option,
+    pair,
+)
+
+type Item:
+    key: Bytes
+    amt: Int
+
+fn first_or<T>(xs: List<T>, d: T) -> T:
+    match xs:
+        [] -> d
+        [h, ..t] -> h
+
+fn last_or<T>(xs: List<T>, d: T) -> T:
+    match xs:
+        [] -> d
+        [h, ..t] -> last_or(t, h)
+
+fn same<T>(x: T) -> T:
+    x
+
+fn? must<T>(xs: List<T>) -> T:
+    match xs:
+        [] -> fail()
+        [h, ..t] -> h
+
+script s(xs: List<Item>, empty: List<Item>, m: Map<Bytes, Int>, d: Data, it: Item):
+    assert first_or(xs, it).amt == 3
+    assert last_or(xs, it).amt == 5
+    assert first_or(empty, it).amt == 9
+    assert same(it).amt == 9
+    let? got = map.get(#aa, same(m))
+    assert got == 7
+    assert same(d) == data.int(4)
+    assert list.length(same(xs)) == 2
+    let? h: Item = must(xs)
+    assert h.amt == 3
+    let u = option.unwrap_or(it, opt(must(xs)))
+    assert u.amt == 3
+    let e = must(empty) else it
+    assert e.amt == 9
+
+test \"generic\":
+    let m = map.insert(#aa, 7, map.empty())
+    assert holds(s([Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }], [], m, data.int(4), Item { key: #cc, amt: 9 }))
+")?
+}
+
+test "recursive functions pass themselves as callbacks over raw values" {
+    assert_passes_in_every_mode("import (
+    list,
+    option,
+)
+
+type Tree:
+    v: Int
+    children: List<Tree>
+
+type Chain:
+    v: Int
+    next: Option<Chain>
+
+fn walk(t: Tree) -> Int:
+    t.v + (list.map(walk, t.children) |> list.foldl(0, (a, b) -> a + b))
+
+fn walk_mutual(t: Tree) -> Int:
+    t.v + kids(t.children)
+
+fn kids(ts: List<Tree>) -> Int:
+    list.map(walk_mutual, ts) |> list.foldl(0, (a, b) -> a + b)
+
+fn add(acc: Int, t: Tree) -> Int:
+    list.foldl(acc + t.v, add, t.children)
+
+fn chain(c: Chain) -> Int:
+    c.v + option.unwrap_or(0, option.map(chain, c.next))
+
+fn plus(n: Int, t: Tree) -> Int:
+    n + walk(t)
+
+script s(t: Tree, c: Chain, want: Int):
+    assert walk(t) == want
+    assert walk_mutual(t) == want
+    assert add(0, t) == want
+    assert chain(c) == want
+    assert list.map(plus(1, _), t.children) == [3, 6]
+    let? first = list.head(list.map(walk, t.children))
+    assert first == 2
+
+test \"recursive callbacks\":
+    let leaf = Tree { v: 2, children: [] }
+    let t = Tree { v: 1, children: [leaf, Tree { v: 3, children: [leaf] }] }
+    let c = Chain { v: 5, next: Option::Some(Chain { v: 3, next: Option::None }) }
+    assert holds(s(t, c, 8))
+    assert not holds(s(t, c, 7))
+")?
+}
+
+test "generic cycles, non-encodable wrappers, nested generic recursion and cps pairs" {
+    // 1. Cyclic type through a generic wrapper (`Box<WrapTree>`): both raw->native and native->raw.
+    assert_passes_in_every_mode("import data
+
+type Box<T>:
+    val: T
+
+type WrapTree:
+    Leaf(n: Int)
+    Node(left: Box<WrapTree>, right: Box<WrapTree>)
+
+fn sum_wrap(t: WrapTree) -> Int:
+    match t:
+        WrapTree::Leaf(n) -> n
+        WrapTree::Node(l, r) -> sum_wrap(l.val) + sum_wrap(r.val)
+
+fn pick_wrap(t: WrapTree, n: Int) -> WrapTree:
+    if n > 0:
+        t
+    else:
+        WrapTree::Node(Box { val: WrapTree::Leaf(10) }, Box { val: WrapTree::Leaf(20) })
+
+fn force_native_wrap(t: WrapTree) -> Int:
+    -- Passing `t` into a first-class lambda forces `to_canon` (`emit_named_to_native`) on `WrapTree`.
+    let f = (x: WrapTree) -> sum_wrap(x) + 1
+    f(t)
+
+script s_wrap(d: Data, n: Int, want: Int):
+    let! t: WrapTree = d
+    assert sum_wrap(pick_wrap(t, n)) == want
+    assert force_native_wrap(t) == sum_wrap(t) + 1
+
+test \"generic wrapper cycle\":
+    let l2 = data.constr(0, [data.int(2)])
+    let l5 = data.constr(0, [data.int(5)])
+    let t = data.constr(1, [data.constr(0, [l2]), data.constr(0, [l5])])
+    assert holds(s_wrap(t, 1, 7))
+    assert holds(s_wrap(t, 0, 30))
+    assert not holds(s_wrap(t, 1, 8))
+")?
+
+    // 2. Non-encodable generic wrapper (`Box<Array<Int>>`) mixed with raw record fields.
+    assert_passes_in_every_mode("import array
+
+type Box<T>:
+    val: T
+
+type Rec:
+    good: Int
+    bad: Int
+
+type WithArr:
+    r: Rec
+    a: Box<Array<Int>>
+
+fn pick_wa(w: WithArr, n: Int) -> WithArr:
+    if n > 0:
+        w
+    else:
+        WithArr { r: Rec { good: 9, bad: 0 }, a: Box { val: array.from_list([40, 50]) } }
+
+script s_arr(r: Rec, n: Int, want: Int):
+    let w = WithArr { r: r, a: Box { val: array.from_list([10, 20, 30]) } }
+    let chosen = pick_wa(w, n)
+    assert chosen.r.good + chosen.a.val[1] == want
+
+test \"non-encodable generic wrapper\":
+    let r = Rec { good: 7, bad: 3 }
+    assert holds(s_arr(r, 1, 27))
+    assert holds(s_arr(r, 0, 59))
+    assert not holds(s_arr(r, 1, 28))
+")?
+
+    // 3. Nested distinct instantiations of a cyclic generic type (`GTree<GTree<Int>>`).
+    assert_passes_in_every_mode("import data
+
+type GTree<T>:
+    Leaf(v: T)
+    Branch(l: GTree<T>, r: GTree<T>)
+
+fn sum_int_tree(t: GTree<Int>) -> Int:
+    match t:
+        GTree::Leaf(v) -> v
+        GTree::Branch(l, r) -> sum_int_tree(l) + sum_int_tree(r)
+
+fn sum_nested(t: GTree<GTree<Int>>) -> Int:
+    match t:
+        GTree::Leaf(inner) -> sum_int_tree(inner)
+        GTree::Branch(l, r) -> sum_nested(l) + sum_nested(r)
+
+fn pick_nested(t: GTree<GTree<Int>>, n: Int) -> GTree<GTree<Int>>:
+    if n > 0:
+        t
+    else:
+        GTree::Branch(
+            GTree::Leaf(GTree::Branch(GTree::Leaf(10), GTree::Leaf(20))),
+            GTree::Leaf(GTree::Leaf(30)),
+        )
+
+fn via_fn(t: GTree<GTree<Int>>) -> Int:
+    let f = (x: GTree<GTree<Int>>) -> sum_nested(x)
+    f(t)
+
+script s_nested(d: Data, n: Int, want: Int):
+    let! t: GTree<GTree<Int>> = d
+    assert sum_nested(pick_nested(t, n)) == want
+    assert via_fn(t) == sum_nested(t)
+
+test \"nested cyclic generic\":
+    let inner1 = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.int(2)])])
+    let inner2 = data.constr(0, [data.int(4)])
+    let outer = data.constr(1, [data.constr(0, [inner1]), data.constr(0, [inner2])])
+    assert holds(s_nested(outer, 1, 7))
+    assert holds(s_nested(outer, 0, 60))
+    assert not holds(s_nested(outer, 1, 9))
+")?
+
+    // 4. All-native recursive call inside a raw specialization + polymorphic recursion at distinct types.
+    assert_passes_in_every_mode("fn last_or<T>(xs: List<T>, d: T) -> T:
+    match xs:
+        [] -> d
+        [h, ..t] -> last_or(t, h)
+
+fn sum_or_reset(xs: List<Int>, n: Int) -> Int:
+    match xs:
+        [] ->
+            if n > 0:
+                sum_or_reset([10, 20], n - 1)
+            else:
+                0
+        [h, ..t] -> h + sum_or_reset(t, n)
+
+script s_poly_rec(ns: List<Int>, bs: List<Bytes>, xss: List<List<Int>>):
+    assert last_or(ns, 0) == 3
+    assert last_or(bs, #00) == #bb
+    assert last_or(last_or(xss, [9]), 0) == 8
+    assert sum_or_reset(ns, 1) == 36
+    assert sum_or_reset(ns, 0) == 6
+
+test \"poly rec and native call in raw spec\":
+    assert holds(s_poly_rec([1, 2, 3], [#aa, #bb], [[4, 5], [7, 8]]))
+    assert not holds(s_poly_rec([1, 2], [#aa, #bb], [[4, 5], [7, 8]]))
+")?
+
+    // 5. CPS Pair destructuring, option.filter / option.or_else, and fold preserve unread raw fields.
+    assert_passes_in_every_mode("import (
+    data,
+    option,
+)
+
+type Rec:
+    good: Int
+    bad: Int
+
+fn? pair_good(r: Rec) -> Int:
+    let (a, _) = (r, 2)
+    assert a.good == 1
+    a.good
+
+fn? strict(r: Rec) -> Rec:
+    assert r.good == 1
+    r
+
+script s_cps_pair(d: Data):
+    let! r: Rec = d
+    let? g = pair_good(r)
+    assert g == 1
+    let o1 = option.filter((x) -> x.good == 1, opt(strict(r)))
+    assert option.unwrap_or(r, o1).good == 1
+    let o2 = option.or_else(Option::Some(r), Option::None)
+    assert option.unwrap_or(r, o2).good == 1
+    let acc = fold r with a, x in [1, 2]: a
+    assert acc.good == 1
+
+test \"cps pair and option unread\":
+    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
+    assert holds(s_cps_pair(d))
+    s_cps_pair(d)
+")?
+}
+
 test "let? record field reuse and short-circuit assert some by idx" {
     let src = "import (
     cardano/address,
