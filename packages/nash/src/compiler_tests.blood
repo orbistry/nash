@@ -394,7 +394,7 @@ test "Slotted E-Graph alpha-equivalence shares subterms across different binder 
 
     // Subterm A: `addInteger(slot 10, 1)` under outer binder depth 2
     let sx = eg.add(.Var(10u32))
-    let a1 = eg.add(.Apply(eg.add(.Apply(add_b.clone_id(), sx)), one.clone_id()))
+    let a1 = eg.add(.Apply(eg.add(.Apply(add_b, sx)), one))
 
     // Subterm B: `addInteger(slot 99, 1)` under binder depth 1 (different slot / different De Bruijn!)
     let sy = eg.add(.Var(99u32))
@@ -402,13 +402,13 @@ test "Slotted E-Graph alpha-equivalence shares subterms across different binder 
 
     // Slotted E-Graph normalizes BOTH to the EXACT SAME 1-slot e-class!
     assert(a1.id == a2.id)
-    assert(eg.classes[a1.id.to_u64()].slots.len() == 1u64)
+    assert(eg.nslots(a1.id) == 1u64)
 
     // And wrapping them in lambdas `(λs10. s10 + 1)` vs `(λs99. s99 + 1)` yields the EXACT SAME closed e-class!
     let lam1 = eg.add(.Lam(10u32, a1))
     let lam2 = eg.add(.Lam(99u32, a2))
     assert(lam1.id == lam2.id)
-    assert(eg.classes[lam1.id.to_u64()].slots.is_empty())
+    assert(eg.nslots(lam1.id) == 0u64)
 }
 
 test "Slotted E-Graph rewrites: VM constant folding, not-flip, Data<->Native cancellation, and profiles" {

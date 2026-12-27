@@ -14,18 +14,20 @@ pub struct OptStats {
 }
 
 /// Match a saturated builtin call `(btag, [arg0, arg1, ...])` from an `ENode.Apply(f, last_arg)`.
-priv fn match_builtin_app(eg: SlottedEGraph, f: AppliedId, last_arg: AppliedId) -> Option<(u8, Vec<AppliedId>)> {
+priv fn match_builtin_app(mut eg: SlottedEGraph, f: AppliedId, last_arg: AppliedId) -> Option<(u8, Vec<AppliedId>)> {
     let args_rev = Vec.with_capacity<AppliedId>(4)
-    args_rev.push(last_arg.clone_id())
+    args_rev.push(last_arg)
     let cur = eg.find(f)
     let depth: u32 = 0u32
     while depth < 6u32 {
         depth += 1u32
         let cid = cur.id.to_u64()
         let found_next = false
-        let nodes = eg.classes[cid].nodes.view_of()
-        for i in 0..nodes.len() {
-            match nodes[i] {
+        let ni = eg.first_node(cid.to_u32())
+        while ni != EG_NONE {
+            let nd = eg.node(ni)
+            ni = eg.next_node(ni)
+            match nd {
                 .Builtin(btag) => {
                     if uplc.builtin_forces(btag) == 0u8 && args_rev.len() == uplc.builtin_arity(btag).to_u64() {
                         let args = reverse_applied(args_rev)
@@ -45,8 +47,8 @@ priv fn match_builtin_app(eg: SlottedEGraph, f: AppliedId, last_arg: AppliedId) 
                     }
                 }
                 .Apply(f2, a2) => {
-                    let mapped_f2 = AppliedId { id: f2.id, map: SlotMap.compose(f2.map, cur.map) }
-                    let mapped_a2 = AppliedId { id: a2.id, map: SlotMap.compose(a2.map, cur.map) }
+                    let mapped_f2 = AppliedId { id: f2.id, map: eg.compose(f2.map, cur.map) }
+                    let mapped_a2 = AppliedId { id: a2.id, map: eg.compose(a2.map, cur.map) }
                     args_rev.push(mapped_a2)
                     cur = eg.find(mapped_f2)
                     found_next = true
@@ -64,9 +66,11 @@ priv fn match_builtin_app(eg: SlottedEGraph, f: AppliedId, last_arg: AppliedId) 
 
 priv fn unwrap_forced_builtin(eg: SlottedEGraph, cid: u32, forces_seen: u8) -> Option<u8> {
     let root = eg.find_id(cid)
-    let nodes = eg.classes[root.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(root)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Builtin(btag) => {
                 if uplc.builtin_forces(btag) == forces_seen {
                     return .Some(btag)
@@ -89,7 +93,7 @@ priv fn reverse_applied(v: [AppliedId]) -> Vec<AppliedId> {
     let i = n
     while i > 0u64 {
         i -= 1u64
-        out.push(v[i].clone_id())
+        out.push(v[i])
     }
     out
 }
@@ -97,7 +101,7 @@ priv fn reverse_applied(v: [AppliedId]) -> Vec<AppliedId> {
 /// Check if an e-class contains a `Const(cid)` and return its `uplc.Val`.
 priv fn get_class_const(eg: SlottedEGraph, cid: u32) -> Option<uplc.Val> {
     let r = eg.find_id(cid)
-    let c = eg.classes[r.to_u64()].const_id
+    let c = eg.const_id(r)
     if c == EG_NONE {
         return .None
     }
@@ -126,13 +130,15 @@ priv fn is_bool_returning_builtin(btag: u8) -> bool {
 }
 
 /// True iff `cid` is provably a UPLC `List` (so `Case(list, [λhd tl. b0, b1])` applies `b0` to 2 args and `b1` to 0 args).
-priv fn is_provably_list(eg: SlottedEGraph, cid: u32) -> bool {
+priv fn is_provably_list(mut eg: SlottedEGraph, cid: u32) -> bool {
     let r = eg.find_id(cid)
-    let nodes = eg.classes[r.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(r)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Apply(fun, arg) => {
-                match match_builtin_app(eg, fun, arg) {
+                match match_builtin_app(mut eg, fun, arg) {
                     .Some((btag, _)) => {
                         if btag == uplc.BI_UN_LIST_DATA
                             || btag == uplc.BI_UN_MAP_DATA
@@ -153,18 +159,22 @@ priv fn is_provably_list(eg: SlottedEGraph, cid: u32) -> bool {
 }
 
 /// True iff `cid` is a 2-arg lambda `λ_ _. body` where `body` is provably `Bool`.
-priv fn is_lam2_returning_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
+priv fn is_lam2_returning_bool(mut eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
     let r = eg.find_id(cid)
-    let nodes = eg.classes[r.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(r)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Lam(_, inner1) => {
                 let r1 = eg.find_id(inner1.id)
-                let n1 = eg.classes[r1.to_u64()].nodes.view_of()
-                for j in 0..n1.len() {
-                    match n1[j] {
+                let n1_ni = eg.first_node(r1)
+                while n1_ni != EG_NONE {
+                    let n1_nd = eg.node(n1_ni)
+                    n1_ni = eg.next_node(n1_ni)
+                    match n1_nd {
                         .Lam(_, body) => {
-                            if is_provably_bool(eg, body.id, depth + 1u32) {
+                            if is_provably_bool(mut eg, body.id, depth + 1u32) {
                                 return true
                             }
                         }
@@ -180,7 +190,7 @@ priv fn is_lam2_returning_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool 
 
 /// True iff `cid` is provably a 0-ary UPLC `Bool` (never an unconstrained `Var`, `Data`, `Constr`,
 /// `List`, `Pair`, or `Int` whose `case` applies branch lambdas to fields!).
-priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
+priv fn is_provably_bool(mut eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
     if depth > 4u32 {
         return false
     }
@@ -193,11 +203,13 @@ priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
         }
         .None => {}
     }
-    let nodes = eg.classes[r.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(r)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Apply(fun, arg) => {
-                match match_builtin_app(eg, fun, arg) {
+                match match_builtin_app(mut eg, fun, arg) {
                     .Some((btag, _)) => {
                         if is_bool_returning_builtin(btag) {
                             return true
@@ -207,20 +219,24 @@ priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
                 }
             }
             .Case(inner_sc, inner_brs) => {
-                if !inner_brs.is_empty() && is_provably_bool(eg, inner_sc.id, depth + 1u32) {
+                if !inner_brs.is_empty() && is_provably_bool(mut eg, inner_sc.id, depth + 1u32) {
                     let has_bool_br = false
                     let all_ok = for k in 0..inner_brs.len() {
-                        let br_id = eg.find_id(inner_brs[k].id)
-                        if is_provably_bool(eg, br_id, depth + 1u32) {
+                        let br_id = eg.find_id(eg.kid(inner_brs, k).id)
+                        if is_provably_bool(mut eg, br_id, depth + 1u32) {
                             has_bool_br = true
                         } else {
-                            let is_err = for m in 0..eg.classes[br_id.to_u64()].nodes.len() {
-                                match eg.classes[br_id.to_u64()].nodes[m] {
-                                    .Error => break true
+                            let is_err = false
+                            let en = eg.first_node(br_id)
+                            while en != EG_NONE {
+                                match eg.node(en) {
+                                    .Error => {
+                                        is_err = true
+                                        break
+                                    }
                                     _ => {}
                                 }
-                            } else {
-                                false
+                                en = eg.next_node(en)
                             }
                             if !is_err {
                                 break false
@@ -233,9 +249,9 @@ priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
                         return true
                     }
                 } else if inner_brs.len() == 2u64
-                    && is_provably_list(eg, inner_sc.id)
-                    && is_lam2_returning_bool(eg, inner_brs[0].id, depth + 1u32)
-                    && is_provably_bool(eg, inner_brs[1].id, depth + 1u32)
+                    && is_provably_list(mut eg, inner_sc.id)
+                    && is_lam2_returning_bool(mut eg, eg.kid(inner_brs, 0).id, depth + 1u32)
+                    && is_provably_bool(mut eg, eg.kid(inner_brs, 1).id, depth + 1u32)
                 {
                     return true
                 }
@@ -247,20 +263,24 @@ priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
 }
 
 /// True iff `cid` is the Z/omega fixpoint combinator `λf. f f`.
-priv fn is_self_app_lam(eg: SlottedEGraph, cid: u32) -> bool {
+priv fn is_self_app_lam(mut eg: SlottedEGraph, cid: u32) -> bool {
     let r = eg.find_id(cid)
-    let nodes = eg.classes[r.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(r)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Lam(b, body) => {
                 let br = eg.find(body)
-                let bnodes = eg.classes[br.id.to_u64()].nodes.view_of()
-                for j in 0..bnodes.len() {
-                    match bnodes[j] {
+                let bni = eg.first_node(br.id)
+                while bni != EG_NONE {
+                    let bnd = eg.node(bni)
+                    bni = eg.next_node(bni)
+                    match bnd {
                         .Apply(f, x) => {
-                            let mf = AppliedId { id: f.id, map: SlotMap.compose(f.map, br.map) }
-                            let mx = AppliedId { id: x.id, map: SlotMap.compose(x.map, br.map) }
-                            if is_var_slot(eg, mf, b) && is_var_slot(eg, mx, b) {
+                            let mf = AppliedId { id: f.id, map: eg.compose(f.map, br.map) }
+                            let mx = AppliedId { id: x.id, map: eg.compose(x.map, br.map) }
+                            if is_var_slot(mut eg, mf, b) && is_var_slot(mut eg, mx, b) {
                                 return true
                             }
                         }
@@ -276,24 +296,26 @@ priv fn is_self_app_lam(eg: SlottedEGraph, cid: u32) -> bool {
 
 /// True iff `body` is a recursive fixpoint application `(λf. f f) loop_fn` (possibly wrapped in a `Lam`),
 /// so we keep closed helper combinators (`in`, `map.get`, `map.has`) shareable for CSE under `Balanced`/`Size`!
-priv fn is_fixpoint_combinator_body(eg: SlottedEGraph, body_cid: u32, depth: u32) -> bool {
+priv fn is_fixpoint_combinator_body(mut eg: SlottedEGraph, body_cid: u32, depth: u32) -> bool {
     if depth > 2u32 {
         return false
     }
     let r = eg.find_id(body_cid)
-    let nodes = eg.classes[r.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(r)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Apply(fun, _) => {
-                if is_self_app_lam(eg, fun.id) {
+                if is_self_app_lam(mut eg, fun.id) {
                     return true
                 }
-                if is_fixpoint_combinator_body(eg, fun.id, depth + 1u32) {
+                if is_fixpoint_combinator_body(mut eg, fun.id, depth + 1u32) {
                     return true
                 }
             }
             .Lam(_, inner) => {
-                if is_fixpoint_combinator_body(eg, inner.id, depth + 1u32) {
+                if is_fixpoint_combinator_body(mut eg, inner.id, depth + 1u32) {
                     return true
                 }
             }
@@ -304,43 +326,45 @@ priv fn is_fixpoint_combinator_body(eg: SlottedEGraph, body_cid: u32, depth: u32
 }
 
 /// Check if `body` contains self-application `Apply(Var(b), Var(b))` (to avoid unrolling fixpoint combinators).
-priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32, mut budget: u32) -> bool {
+priv fn body_has_self_app(mut eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32, mut budget: u32) -> bool {
     if depth > 6u32 || budget == 0u32 {
         return budget == 0u32
     }
     budget -= 1u32
     let f = eg.find(body)
-    let nodes = eg.classes[f.id.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(f.id)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Apply(fun, arg) => {
-                let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
-                let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
-                if is_var_slot(eg, mf, bound_slot) && is_var_slot(eg, ma, bound_slot) {
+                let mf = AppliedId { id: fun.id, map: eg.compose(fun.map, f.map) }
+                let ma = AppliedId { id: arg.id, map: eg.compose(arg.map, f.map) }
+                if is_var_slot(mut eg, mf, bound_slot) && is_var_slot(mut eg, ma, bound_slot) {
                     return true
                 }
-                if body_has_self_app(eg, mf, bound_slot, depth + 1u32, mut budget)
-                    || body_has_self_app(eg, ma, bound_slot, depth + 1u32, mut budget)
+                if body_has_self_app(mut eg, mf, bound_slot, depth + 1u32, mut budget)
+                    || body_has_self_app(mut eg, ma, bound_slot, depth + 1u32, mut budget)
                 {
                     return true
                 }
             }
             .Lam(b2, inner) => {
-                let m2 = f.map.clone_map()
-                m2.insert(b2, EG_NONE)
-                let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
-                if body_has_self_app(eg, mi, bound_slot, depth + 1u32, mut budget) {
+                let m2 = eg.map_insert(f.map, b2, EG_NONE)
+                let mi = AppliedId { id: inner.id, map: eg.compose(inner.map, m2) }
+                if body_has_self_app(mut eg, mi, bound_slot, depth + 1u32, mut budget) {
                     return true
                 }
             }
             .Case(sc, brs) => {
-                let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
-                if body_has_self_app(eg, msc, bound_slot, depth + 1u32, mut budget) {
+                let msc = AppliedId { id: sc.id, map: eg.compose(sc.map, f.map) }
+                if body_has_self_app(mut eg, msc, bound_slot, depth + 1u32, mut budget) {
                     return true
                 }
                 for k in 0..brs.len() {
-                    let mk = AppliedId { id: brs[k].id, map: SlotMap.compose(brs[k].map, f.map) }
-                    if body_has_self_app(eg, mk, bound_slot, depth + 1u32, mut budget) {
+                    let mk_k = eg.kid(brs, k)
+                    let mk = AppliedId { id: mk_k.id, map: eg.compose(mk_k.map, f.map) }
+                    if body_has_self_app(mut eg, mk, bound_slot, depth + 1u32, mut budget) {
                         return true
                     }
                 }
@@ -351,13 +375,15 @@ priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, d
     false
 }
 
-priv fn is_var_slot(eg: SlottedEGraph, a: AppliedId, slot: u32) -> bool {
+priv fn is_var_slot(mut eg: SlottedEGraph, a: AppliedId, slot: u32) -> bool {
     let f = eg.find(a)
-    let nodes = eg.classes[f.id.to_u64()].nodes.view_of()
-    for i in 0..nodes.len() {
-        match nodes[i] {
+    let ni = eg.first_node(f.id)
+    while ni != EG_NONE {
+        let nd = eg.node(ni)
+        ni = eg.next_node(ni)
+        match nd {
             .Var(s) => {
-                if f.map.get_or(s, s) == slot {
+                if eg.map_get_or(f.map, s, s) == slot {
                     return true
                 }
             }
@@ -368,66 +394,60 @@ priv fn is_var_slot(eg: SlottedEGraph, a: AppliedId, slot: u32) -> bool {
 }
 
 /// Count approximate occurrences of `slot` in the representative term of `a` (capped at 2).
-priv fn count_slot_uses(eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32, mut budget: u32) -> u32 {
+priv fn count_slot_uses(mut eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32, mut budget: u32) -> u32 {
     if depth > 24u32 || budget == 0u32 {
         return 2u32
     }
     budget -= 1u32
     let f = eg.find(a)
-    let mentions = for i in 0..f.map.vals.len() {
-        if f.map.vals[i] == slot {
-            break true
-        }
-    } else {
-        false
-    }
-    if !mentions {
+    if !eg.map_mentions(f.map, slot) {
         return 0u32
     }
-    let r = f.id.to_u64()
-    if eg.classes[r].nodes.is_empty() {
+    let first = eg.first_node(f.id)
+    if first == EG_NONE {
         return 2u32
     }
-    match eg.classes[r].nodes[0] {
-        .Var(s) => if f.map.get_or(s, s) == slot { 1u32 } else { 0u32 }
+    match eg.node(first) {
+        .Var(s) => if eg.map_get_or(f.map, s, s) == slot { 1u32 } else { 0u32 }
         .Const(_) | .Builtin(_) | .Error => 0u32
         .Delay(inner) | .Force(inner) => {
-            let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, f.map) }
-            count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
+            let mi = AppliedId { id: inner.id, map: eg.compose(inner.map, f.map) }
+            count_slot_uses(mut eg, mi, slot, depth + 1u32, mut budget)
         }
         .Lam(b, inner) => {
-            let m2 = f.map.clone_map()
-            m2.insert(b, EG_NONE)
-            let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
+            let m2 = eg.map_insert(f.map, b, EG_NONE)
+            let mi = AppliedId { id: inner.id, map: eg.compose(inner.map, m2) }
             // Lambda may be invoked multiple times -> treat uses under Lam conservatively as 2 if used at all!
-            let c = count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
+            let c = count_slot_uses(mut eg, mi, slot, depth + 1u32, mut budget)
             if c > 0u32 { 2u32 } else { 0u32 }
         }
         .Apply(fun, arg) => {
-            let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
-            let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
-            let c1 = count_slot_uses(eg, mf, slot, depth + 1u32, mut budget)
+            let mf = AppliedId { id: fun.id, map: eg.compose(fun.map, f.map) }
+            let ma = AppliedId { id: arg.id, map: eg.compose(arg.map, f.map) }
+            let c1 = count_slot_uses(mut eg, mf, slot, depth + 1u32, mut budget)
             if c1 >= 2u32 { return 2u32 }
-            let c2 = count_slot_uses(eg, ma, slot, depth + 1u32, mut budget)
+            let c2 = count_slot_uses(mut eg, ma, slot, depth + 1u32, mut budget)
             if c1 + c2 >= 2u32 { 2u32 } else { c1 + c2 }
         }
         .Constr(_, fs) => {
             let sum: u32 = 0u32
             for i in 0..fs.len() {
-                let mi = AppliedId { id: fs[i].id, map: SlotMap.compose(fs[i].map, f.map) }
-                sum += count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
+                let mi_k = eg.kid(fs, i)
+                let mi = AppliedId { id: mi_k.id, map: eg.compose(mi_k.map, f.map) }
+                sum += count_slot_uses(mut eg, mi, slot, depth + 1u32, mut budget)
                 if sum >= 2u32 { return 2u32 }
             }
             sum
         }
         .Case(sc, brs) => {
-            let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
-            let sum = count_slot_uses(eg, msc, slot, depth + 1u32, mut budget)
+            let msc = AppliedId { id: sc.id, map: eg.compose(sc.map, f.map) }
+            let sum = count_slot_uses(mut eg, msc, slot, depth + 1u32, mut budget)
             if sum >= 2u32 { return 2u32 }
             let max_br: u32 = 0u32
             for i in 0..brs.len() {
-                let mi = AppliedId { id: brs[i].id, map: SlotMap.compose(brs[i].map, f.map) }
-                let cb = count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
+                let mi_k = eg.kid(brs, i)
+                let mi = AppliedId { id: mi_k.id, map: eg.compose(mi_k.map, f.map) }
+                let cb = count_slot_uses(mut eg, mi, slot, depth + 1u32, mut budget)
                 if cb > max_br { max_br = cb }
             }
             if sum + max_br >= 2u32 { 2u32 } else { sum + max_br }
@@ -512,6 +532,7 @@ priv fn fold_builtin_on_vm(
 }
 
 /// Record of a discovered equivalence `(lhs_eclass, rhs_applied_in_lhs_slot_space)` to apply in batch.
+@derive(Copy)
 priv struct PendingUnion {
     pub lhs_id: u32,
     pub rhs: AppliedId,
@@ -527,29 +548,29 @@ priv fn saturation_step(
     mut vm_folds: u32,
 ) -> u32 {
     let pending = Vec.new<PendingUnion>()
-    let nc = eg.classes.len()
+    let nc = eg.num_classes()
 
     for cid in 0..nc {
-        if eg.uf[cid].parent != cid.to_u32() {
+        if !eg.is_canonical(cid.to_u32()) {
             continue
         }
-        let nn = eg.classes[cid].nodes.len()
-        // Snapshot nodes of this class (e-graph may grow as we add RHS terms)
-        let snap = Vec.with_capacity<ENode>(nn)
-        for ni in 0..nn {
-            snap.push(eg.classes[cid].nodes[ni].clone_node())
-        }
-
-        for ni in 0..snap.len() {
-            match snap[ni] {
+        // No unions happen during this pass (they are batched in `pending`) and `add` only creates
+        // new classes, so existing node lists are stable while we iterate them.
+        let ni = eg.first_node(cid.to_u32())
+        while ni != EG_NONE {
+            let nd = eg.node(ni)
+            ni = eg.next_node(ni)
+            match nd {
                 // Rule 1: Force(Delay(e)) -> e
                 .Force(inner) => {
                     let ir = eg.find(inner)
-                    let inodes = eg.classes[ir.id.to_u64()].nodes.view_of()
-                    for j in 0..inodes.len() {
-                        match inodes[j] {
+                    let inodes_ni = eg.first_node(ir.id)
+                    while inodes_ni != EG_NONE {
+                        let inodes_nd = eg.node(inodes_ni)
+                        inodes_ni = eg.next_node(inodes_ni)
+                        match inodes_nd {
                             .Delay(body) => {
-                                let mapped = AppliedId { id: body.id, map: SlotMap.compose(body.map, ir.map) }
+                                let mapped = AppliedId { id: body.id, map: eg.compose(body.map, ir.map) }
                                 pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: mapped })
                                 break
                             }
@@ -561,21 +582,17 @@ priv fn saturation_step(
                 // Rule 2: Eta-reduction `Lam(b, Apply(f, Var(b))) -> f` when `b ∉ f.slots` and `f` is pure function
                 .Lam(b, body) => {
                     let br = eg.find(body)
-                    let bnodes = eg.classes[br.id.to_u64()].nodes.view_of()
-                    for j in 0..bnodes.len() {
-                        match bnodes[j] {
+                    let bnodes_ni = eg.first_node(br.id)
+                    while bnodes_ni != EG_NONE {
+                        let bnodes_nd = eg.node(bnodes_ni)
+                        bnodes_ni = eg.next_node(bnodes_ni)
+                        match bnodes_nd {
                             .Apply(fun, arg) => {
-                                let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, br.map) }
-                                let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, br.map) }
-                                if is_var_slot(eg, ma, b) {
-                                    let f_uses_b = for k in 0..mf.map.vals.len() {
-                                        if mf.map.vals[k] == b {
-                                            break true
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                    if !f_uses_b && eg.classes[eg.find_id(mf.id).to_u64()].is_value {
+                                let mf = AppliedId { id: fun.id, map: eg.compose(fun.map, br.map) }
+                                let ma = AppliedId { id: arg.id, map: eg.compose(arg.map, br.map) }
+                                if is_var_slot(mut eg, ma, b) {
+                                    let f_uses_b = eg.map_mentions(mf.map, b)
+                                    if !f_uses_b && eg.is_value(eg.find_id(mf.id)) {
                                         pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: mf })
                                         break
                                     }
@@ -592,11 +609,13 @@ priv fn saturation_step(
                     let ar = eg.find(arg)
 
                     // 3a. Safe CBV beta-reduction `(λb. body) arg`
-                    if eg.classes[ar.id.to_u64()].is_value {
+                    if eg.is_value(ar.id) {
                         let arg_is_atomic = false
-                        let anodes = eg.classes[ar.id.to_u64()].nodes.view_of()
-                        for j in 0..anodes.len() {
-                            match anodes[j] {
+                        let anodes_ni = eg.first_node(ar.id)
+                        while anodes_ni != EG_NONE {
+                            let anodes_nd = eg.node(anodes_ni)
+                            anodes_ni = eg.next_node(anodes_ni)
+                            match anodes_nd {
                                 .Var(_) | .Const(_) | .Builtin(_) => {
                                     arg_is_atomic = true
                                     break
@@ -604,30 +623,28 @@ priv fn saturation_step(
                                 _ => {}
                             }
                         }
-                        let fnodes = Vec.with_capacity<ENode>(eg.classes[fr.id.to_u64()].nodes.len())
-                        for j in 0..eg.classes[fr.id.to_u64()].nodes.len() {
-                            fnodes.push(eg.classes[fr.id.to_u64()].nodes[j].clone_node())
-                        }
-                        for j in 0..fnodes.len() {
-                            match fnodes[j] {
+                        let fnodes_ni = eg.first_node(fr.id)
+                        while fnodes_ni != EG_NONE {
+                            let fnodes_nd = eg.node(fnodes_ni)
+                            fnodes_ni = eg.next_node(fnodes_ni)
+                            match fnodes_nd {
                                 .Lam(b, body) => {
                                     let fresh_b = eg.fresh_slot()
-                                    let m2 = fr.map.clone_map()
-                                    m2.insert(b, fresh_b)
-                                    let mapped_body = AppliedId { id: body.id, map: SlotMap.compose(body.map, m2) }
+                                    let m2 = eg.map_insert(fr.map, b, fresh_b)
+                                    let mapped_body = AppliedId { id: body.id, map: eg.compose(body.map, m2) }
                                     // Never unroll self-application fixpoint `(λf. f f) X`!
                                     // Under Balanced/Size, also keep closed fixpoint combinators `(λk. (λf. f f) loop)`
                                     // intact so closed-eclass CSE can deduplicate repeated `in` / `map.get` / `map.has`!
                                     let keep_closed_fix = profile != .Budget
-                                        && eg.classes[fr.id.to_u64()].slots.is_empty()
-                                        && is_fixpoint_combinator_body(eg, body.id, 0u32)
+                                        && eg.nslots(fr.id) == 0u64
+                                        && is_fixpoint_combinator_body(mut eg, body.id, 0u32)
                                     let sa_budget: u32 = 128u32
-                                    if !keep_closed_fix && !body_has_self_app(eg, mapped_body, fresh_b, 0u32, mut sa_budget) {
+                                    if !keep_closed_fix && !body_has_self_app(mut eg, mapped_body, fresh_b, 0u32, mut sa_budget) {
                                         let use_budget: u32 = 128u32
-                                        let uses = count_slot_uses(eg, mapped_body, fresh_b, 0u32, mut use_budget)
+                                        let uses = count_slot_uses(mut eg, mapped_body, fresh_b, 0u32, mut use_budget)
                                         if arg_is_atomic || uses <= 1u32 {
                                             let sub_budget: u32 = 256u32
-                                            match eg.subst(mapped_body, fresh_b, ar.clone_id(), 0u32, mut sub_budget) {
+                                            match eg.subst(mapped_body, fresh_b, ar, 0u32, mut sub_budget) {
                                                 .Some(reduced) => {
                                                     pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: reduced })
                                                 }
@@ -643,10 +660,10 @@ priv fn saturation_step(
                     }
 
                     // 3b. Builtin rules (Data<->Native cancellations, dropList fusion, identities, VM constant fold)
-                    match match_builtin_app(eg, fr, ar) {
+                    match match_builtin_app(mut eg, fr, ar) {
                         .Some((btag, bargs)) => {
                             // (i) Closed constant VM folding!
-                            if eg.classes[cid].const_id == EG_NONE {
+                            if eg.const_id(cid.to_u32()) == EG_NONE {
                                 let all_const = true
                                 let cvals = Vec.with_capacity<uplc.Val>(bargs.len())
                                 for k in 0..bargs.len() {
@@ -688,16 +705,18 @@ priv fn saturation_step(
                                     255u8
                                 }
                                 if cancel_src != 255u8 {
-                                    let a0_nodes = eg.classes[a0.id.to_u64()].nodes.view_of()
-                                    for j in 0..a0_nodes.len() {
-                                        match a0_nodes[j] {
+                                    let a0_nodes_ni = eg.first_node(a0.id)
+                                    while a0_nodes_ni != EG_NONE {
+                                        let a0_nodes_nd = eg.node(a0_nodes_ni)
+                                        a0_nodes_ni = eg.next_node(a0_nodes_ni)
+                                        match a0_nodes_nd {
                                             .Apply(ifun, iarg) => {
-                                                let imf = AppliedId { id: ifun.id, map: SlotMap.compose(ifun.map, a0.map) }
-                                                let ima = AppliedId { id: iarg.id, map: SlotMap.compose(iarg.map, a0.map) }
-                                                match match_builtin_app(eg, imf, ima) {
+                                                let imf = AppliedId { id: ifun.id, map: eg.compose(ifun.map, a0.map) }
+                                                let ima = AppliedId { id: iarg.id, map: eg.compose(iarg.map, a0.map) }
+                                                match match_builtin_app(mut eg, imf, ima) {
                                                     .Some((ib, iargs)) => {
                                                         if ib == cancel_src && iargs.len() == 1u64 {
-                                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: iargs[0].clone_id() })
+                                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: iargs[0] })
                                                         }
                                                     }
                                                     .None => {}
@@ -719,7 +738,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a0.id) {
                                         .Some(v0) => {
                                             if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 0i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1 })
                                             }
                                         }
                                         .None => {}
@@ -731,7 +750,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a1.id) {
                                         .Some(v1) => {
                                             if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 0i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0 })
                                             }
                                         }
                                         .None => {}
@@ -739,7 +758,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a0.id) {
                                         .Some(v0) => {
                                             if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 0i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1 })
                                             }
                                         }
                                         .None => {}
@@ -751,7 +770,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a1.id) {
                                         .Some(v1) => {
                                             if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 0i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0 })
                                             }
                                         }
                                         .None => {}
@@ -763,7 +782,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a1.id) {
                                         .Some(v1) => {
                                             if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 1i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0 })
                                             }
                                         }
                                         .None => {}
@@ -771,7 +790,7 @@ priv fn saturation_step(
                                     match get_class_const(eg, a0.id) {
                                         .Some(v0) => {
                                             if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 1i64 {
-                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1 })
                                             }
                                         }
                                         .None => {}
@@ -781,7 +800,7 @@ priv fn saturation_step(
                                 // Reflexive equality `x == x -> true` when `x` is pure value
                                 if (btag == uplc.BI_EQUALS_INTEGER || btag == uplc.BI_EQUALS_BYTESTRING || btag == uplc.BI_EQUALS_DATA)
                                     && a0.eq(a1)
-                                    && eg.classes[a0.id.to_u64()].is_value
+                                    && eg.is_value(a0.id)
                                 {
                                     let tcid = eg.intern_const(arena, uplc.Val.from_bool(true))
                                     pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: eg.add(.Const(tcid)) })
@@ -800,12 +819,12 @@ priv fn saturation_step(
                     match get_class_const(eg, sr.id) {
                         .Some(sv) => {
                             if sv.tag() == uplc.VAL_BOOL && brs.len() == 2u64 {
-                                let pick = if sv.as_bool() { brs[1].clone_id() } else { brs[0].clone_id() }
+                                let pick = if sv.as_bool() { eg.kid(brs, 1) } else { eg.kid(brs, 0) }
                                 pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: pick })
                             } else if sv.tag() == uplc.VAL_SMALL_INT {
                                 let k = sv.as_small_int()
                                 if k >= 0i64 && k.to_u64() < brs.len() {
-                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: brs[k.to_u64()].clone_id() })
+                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: eg.kid(brs, k.to_u64()) })
                                 }
                             }
                         }
@@ -813,25 +832,25 @@ priv fn saturation_step(
                     }
 
                     // 4b. `case (constr tag [f0..fk]) [b0..bn]` -> `b_tag f0 ... fk` (when all fields are pure values)
-                    let snodes = Vec.with_capacity<ENode>(eg.classes[sr.id.to_u64()].nodes.len())
-                    for j in 0..eg.classes[sr.id.to_u64()].nodes.len() {
-                        snodes.push(eg.classes[sr.id.to_u64()].nodes[j].clone_node())
-                    }
-                    for j in 0..snodes.len() {
-                        match snodes[j] {
+                    let snodes_ni = eg.first_node(sr.id)
+                    while snodes_ni != EG_NONE {
+                        let snodes_nd = eg.node(snodes_ni)
+                        snodes_ni = eg.next_node(snodes_ni)
+                        match snodes_nd {
                             .Constr(tag, fs) => {
                                 if tag < brs.len() {
                                     let all_pure = for k in 0..fs.len() {
-                                        if !eg.classes[eg.find_id(fs[k].id).to_u64()].is_value {
+                                        if !eg.is_value(eg.find_id(eg.kid(fs, k).id)) {
                                             break false
                                         }
                                     } else {
                                         true
                                     }
                                     if all_pure {
-                                        let app = brs[tag].clone_id()
+                                        let app = eg.kid(brs, tag)
                                         for k in 0..fs.len() {
-                                            let fk = AppliedId { id: fs[k].id, map: SlotMap.compose(fs[k].map, sr.map) }
+                                            let fk_k = eg.kid(fs, k)
+                                            let fk = AppliedId { id: fk_k.id, map: eg.compose(fk_k.map, sr.map) }
                                             app = eg.add(.Apply(app, fk))
                                         }
                                         pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: app })
@@ -843,10 +862,10 @@ priv fn saturation_step(
                             .Case(inner_sc, inner_brs) => {
                                 if inner_brs.len() == 2u64
                                     && brs.len() == 2u64
-                                    && is_provably_bool(eg, inner_sc.id, 0u32)
+                                    && is_provably_bool(mut eg, inner_sc.id, 0u32)
                                 {
-                                    let ib0 = get_class_const(eg, inner_brs[0].id)
-                                    let ib1 = get_class_const(eg, inner_brs[1].id)
+                                    let ib0 = get_class_const(eg, eg.kid(inner_brs, 0).id)
+                                    let ib1 = get_class_const(eg, eg.kid(inner_brs, 1).id)
                                     match ib0 {
                                         .Some(v0) => match ib1 {
                                             .Some(v1) => {
@@ -855,12 +874,12 @@ priv fn saturation_step(
                                                 {
                                                     let mapped_c = AppliedId {
                                                         id: inner_sc.id,
-                                                        map: SlotMap.compose(inner_sc.map, sr.map),
+                                                        map: eg.compose(inner_sc.map, sr.map),
                                                     }
                                                     let flipped = Vec.with_capacity<AppliedId>(2)
-                                                    flipped.push(brs[1].clone_id())
-                                                    flipped.push(brs[0].clone_id())
-                                                    let new_case = eg.add(.Case(mapped_c, flipped))
+                                                    flipped.push(eg.kid(brs, 1))
+                                                    flipped.push(eg.kid(brs, 0))
+                                                    let new_case = eg.add_case(mapped_c, flipped)
                                                     pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: new_case })
                                                 }
                                             }
@@ -878,10 +897,10 @@ priv fn saturation_step(
                     //     Dead branch collapse: `Case(c, [b, b]) -> b` when `c` is a pure 0-ary `Bool`!
                     //     CRITICAL: On UPLC 1.2 `Data`/`Constr`/`List`/`Pair`, `case` applies the selected
                     //     branch to fields/elements; NEVER fire on non-Bool or unconstrained `Var` scrutinees!
-                    if brs.len() == 2u64 && is_provably_bool(eg, sr.id, 0u32) {
-                        let b0 = eg.find(brs[0])
-                        let b1 = eg.find(brs[1])
-                        if b0.eq(b1) && eg.classes[sr.id.to_u64()].is_value {
+                    if brs.len() == 2u64 && is_provably_bool(mut eg, sr.id, 0u32) {
+                        let b0 = eg.find(eg.kid(brs, 0))
+                        let b1 = eg.find(eg.kid(brs, 1))
+                        if b0.eq(b1) && eg.is_value(sr.id) {
                             pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: b0 })
                         } else {
                             match get_class_const(eg, b0.id) {
@@ -890,7 +909,7 @@ priv fn saturation_step(
                                         if v0.tag() == uplc.VAL_BOOL && v1.tag() == uplc.VAL_BOOL
                                             && !v0.as_bool() && v1.as_bool()
                                         {
-                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: sr.clone_id() })
+                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: sr })
                                         }
                                     }
                                     .None => {}
@@ -910,7 +929,7 @@ priv fn saturation_step(
     let applied: u32 = 0u32
     for i in 0..pending.len() {
         let lid = pending[i].lhs_id
-        let lhs = AppliedId { id: lid, map: SlotMap.identity(eg.classes[lid.to_u64()].slots) }
+        let lhs = AppliedId { id: lid, map: eg.identity(eg.nslots(lid)) }
         if eg.union(lhs, pending[i].rhs) {
             applied += 1u32
         }
@@ -940,7 +959,7 @@ pub fn optimize_uplc(
         let n_rewrites = saturation_step(mut eg, mut arena, cm, profile, mut vm_folds)
         total_rewrites += n_rewrites
         eg.rebuild()
-        if n_rewrites == 0u32 || eg.classes.len() > 4096u64 {
+        if n_rewrites == 0u32 || eg.num_classes() > 4096u64 {
             break
         }
     }
@@ -952,7 +971,7 @@ pub fn optimize_uplc(
         rewrites_applied: total_rewrites,
         vm_const_folds: vm_folds,
         cse_hoisted,
-        eclasses: eg.classes.len().to_u32(),
+        eclasses: eg.num_classes().to_u32(),
         terms_before,
         terms_after,
     }
