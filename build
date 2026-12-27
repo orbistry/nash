@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+blood build nash.main --release -o ~/.local/bin/nash
