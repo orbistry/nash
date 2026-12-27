@@ -3680,9 +3680,19 @@ test \"peeled let? record fields, large record reuse, and short-circuit assert s
 priv fn test_git_ok(repo_dir: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("git")
     cmd.cwd = repo_dir.clone()
+    // Hermetic overrides: a developer's global `tag.gpgSign` / `commit.gpgSign` turns `git tag <name>`
+    // into a signed annotated tag that blocks on an editor or pinentry/1Password prompt, and global
+    // hooks can block or fail too. Neutralize them so the fixture repos build identically everywhere.
+    let overrides = ["commit.gpgSign=false", "tag.gpgSign=false", "core.editor=true", "core.hooksPath=/dev/null"]
+    for i in 0..overrides.len() {
+        cmd.args.push("-c")
+        cmd.args.push(overrides[i].clone())
+    }
     for i in 0..args.len() {
         cmd.args.push(args[i].clone())
     }
+    // Fail fast with an assertion instead of stalling until the 30s per-case harness timeout.
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
     let out = std.sys.Process.run_status(cmd)?
     let ok = match out.status {
         .Code { code: 0u8 } => true
