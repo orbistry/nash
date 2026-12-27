@@ -47,9 +47,7 @@ jobs:
         run: blood check
 
       - name: Lint
-        run: |
-          blood lint packages/uplc/src/
-          blood lint packages/nash/src/
+        run: blood lint
 
       - name: Test
         env:

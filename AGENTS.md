@@ -30,7 +30,7 @@ A programming language targeting Untyped Plutus Core (UPLC), starting with an ag
 ```sh
 blood test                      # inner loop (incremental verdict cache)
 blood check                     # full type & ownership gate
-blood lint packages/uplc/src/   # zero-warning lint gate
+blood lint                      # zero-warning lint gate (all workspace members)
 blood bench                     # microbenchmarks (raw IR vs opt IR, SOP, Data+CBOR, Flat, Value, secp256k1, BLS12-381)
 ```
 
@@ -39,4 +39,4 @@ blood bench                     # microbenchmarks (raw IR vs opt IR, SOP, Data+C
 - Keep all hot-path runtime values in 64-bit `Val` and contiguous `@derive(Copy, std.SoA)` arenas; avoid `Box<T>` and recursive heap enums.
 - Every IR optimization MUST preserve 100% exact CEK semantics, evaluation order, error behavior, and `ExBudget` parity against `compile_ir(ast, false)`.
 - Keep crypto behind the `uplc.Crypto` service with pure-Blood `PureCrypto` as the default layer so native FFI layers remain optional and WASM builds stay zero-FFI.
-- Write `pub` on exported items/fields and `priv` on internal helpers; keep `blood check` and `blood lint packages/uplc/src/` clean with zero warnings.
+- Write `pub` on exported items/fields and `priv` on internal helpers; keep `blood check` and `blood lint` clean with zero warnings.
