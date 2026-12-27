@@ -213,7 +213,7 @@ priv fn str_contains_ascii(haystack: str, needle: str) -> bool {
 
 priv fn lint_type_name(prog: CheckedProgram, ty: u32) -> str {
     let u = prog.types.underlying(ty)
-    match prog.types.tys[u.to_u64()] {
+    match prog.types.ty(u) {
         .Named(def_id, _) => prog.types.defs[def_id.to_u64()].name.clone()
         _ => ""
     }
@@ -253,10 +253,10 @@ priv fn classify_tx_collection(
             }
             let ty = prog.modules[m].expr_meta[expr_id.to_u64()].ty
             let u = prog.types.underlying(ty)
-            let is_record_list = match prog.types.tys[u.to_u64()] {
+            let is_record_list = match prog.types.ty(u) {
                 .List(et) => {
                     let eu = prog.types.underlying(et)
-                    match prog.types.tys[eu.to_u64()] {
+                    match prog.types.ty(eu) {
                         .Named(_, _) => true
                         _ => false
                     }

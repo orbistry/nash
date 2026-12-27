@@ -31,9 +31,9 @@ pub struct CheckedModule {
     pub namespaces: Vec<ImportedNamespace>,
     pub imported_syms: Vec<ImportedSymbol>,
     pub fn_sigs: Vec<ResolvedFnSig>,
-    pub script_param_tys: Vec<Vec<u32>>,
-    pub script_ctx_tys: Vec<Vec<u32>>,
-    pub fuzz_param_tys: Vec<Vec<u32>>,
+    pub script_param_tys: CsrU32,
+    pub script_ctx_tys: CsrU32,
+    pub fuzz_param_tys: CsrU32,
     pub const_tys: Vec<u32>,
 }
 
@@ -458,7 +458,7 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
         match c.find_type_def(cur_path, name) {
             .Some(did) => {
                 c.check_type_arg_arity(did, r_args.len(), span)?
-                return c.types.alloc(.Named(did, r_args))
+                return c.types.mk_named(did, r_args.view_of())
             }
             .None => {}
         }
@@ -468,7 +468,7 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
                 match c.find_type_def(src_mod, orig) {
                     .Some(did) => {
                         c.check_type_arg_arity(did, r_args.len(), span)?
-                        return c.types.alloc(.Named(did, r_args))
+                        return c.types.mk_named(did, r_args.view_of())
                     }
                     .None => {}
                 }
@@ -490,7 +490,7 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
             match c.resolve_pub_type_in_module(full_path, tname) {
                 .Some(did) => {
                     c.check_type_arg_arity(did, r_args.len(), span)?
-                    return c.types.alloc(.Named(did, r_args))
+                    return c.types.mk_named(did, r_args.view_of())
                 }
                 .None => fail diag_err(span, "nash::resolve::unknown_type", "type `${tname}` not found or private in `${full_path}`", "type not found or private in `${full_path}`").with_help("check the type name or mark it `pub type` in `${full_path}`")
             }
@@ -524,7 +524,7 @@ priv fn Checker.instantiate_def_fresh(mut c: Checker, did: u32) -> (u32, Map<u32
         subst.insert(vid, fv)
         fresh_args.push(fv)
     }
-    let rty = c.types.alloc(.Named(did, fresh_args))
+    let rty = c.types.mk_named(did, fresh_args.view_of())
     (rty, subst)
 }
 
@@ -776,9 +776,9 @@ pub fn check_modules(move parsed_mods: Vec<ParsedModule>) -> CheckedProgram fail
             namespaces: Vec.new<ImportedNamespace>(),
             imported_syms: Vec.new<ImportedSymbol>(),
             fn_sigs: Vec.new<ResolvedFnSig>(),
-            script_param_tys: Vec.new<Vec<u32>>(),
-            script_ctx_tys: Vec.new<Vec<u32>>(),
-            fuzz_param_tys: Vec.new<Vec<u32>>(),
+            script_param_tys: CsrU32.new(),
+            script_ctx_tys: CsrU32.new(),
+            fuzz_param_tys: CsrU32.new(),
             const_tys: Vec.new<u32>(),
         })
     }
@@ -1171,7 +1171,7 @@ priv fn Checker.resolve_type_bodies(mut c: Checker) fails { CompileError } {
             for k in 0..ntp {
                 let tp_name = c.modules[m].parsed.types[ti].type_params[k].clone()
                 let tv = c.types.fresh_var()
-                match c.types.tys[tv.to_u64()] {
+                match c.types.ty(tv) {
                     .Var(vid) => tp_vars.push(vid)
                     _ => {}
                 }
@@ -1311,7 +1311,7 @@ priv fn Checker.register_fn_and_script_sigs(mut c: Checker) fails { CompileError
             for k in 0..ntp {
                 let tp = c.modules[m].parsed.fns[fi].type_params[k].clone()
                 let tv = c.types.fresh_var()
-                match c.types.tys[tv.to_u64()] {
+                match c.types.ty(tv) {
                     .Var(vid) => tp_vars.push(vid)
                     _ => {}
                 }
@@ -1351,14 +1351,14 @@ priv fn Checker.register_fn_and_script_sigs(mut c: Checker) fails { CompileError
             for pi in 0..nsp { sptes.push(c.modules[m].parsed.scripts[si].script_params[pi].ty) }
             let sptys = Vec.with_capacity<u32>(nsp)
             for pi in 0..nsp { sptys.push(c.resolve_type_expr(m, sptes[pi], empty_tp)?) }
-            c.modules[m].script_param_tys.push(sptys)
+            c.modules[m].script_param_tys.push_row(sptys.view_of())
 
             let ncp = c.modules[m].parsed.scripts[si].ctx_params.len()
             let cptes = Vec.with_capacity<u32>(ncp)
             for pi in 0..ncp { cptes.push(c.modules[m].parsed.scripts[si].ctx_params[pi].ty) }
             let cptys = Vec.with_capacity<u32>(ncp)
             for pi in 0..ncp { cptys.push(c.resolve_type_expr(m, cptes[pi], empty_tp)?) }
-            c.modules[m].script_ctx_tys.push(cptys)
+            c.modules[m].script_ctx_tys.push_row(cptys.view_of())
         }
         // Fuzzes
         let nfz = c.modules[m].parsed.fuzzes.len()
@@ -1369,7 +1369,7 @@ priv fn Checker.register_fn_and_script_sigs(mut c: Checker) fails { CompileError
             for pi in 0..nfp { fptes.push(c.modules[m].parsed.fuzzes[fzi].params[pi].ty) }
             let fptys = Vec.with_capacity<u32>(nfp)
             for pi in 0..nfp { fptys.push(c.resolve_type_expr(m, fptes[pi], empty_tp)?) }
-            c.modules[m].fuzz_param_tys.push(fptys)
+            c.modules[m].fuzz_param_tys.push_row(fptys.view_of())
         }
     }
 }
@@ -1416,13 +1416,13 @@ priv fn Checker.check_module_bodies(mut c: Checker, m: u64) fails { CompileError
         let nsp = c.modules[m].parsed.scripts[si].script_params.len()
         for pi in 0..nsp {
             let pn = c.modules[m].parsed.scripts[si].script_params[pi].name.clone()
-            let pt = c.modules[m].script_param_tys[si][pi]
+            let pt = c.modules[m].script_param_tys.get(si, pi)
             c.bind(pn, pt)
         }
         let ncp = c.modules[m].parsed.scripts[si].ctx_params.len()
         for pi in 0..ncp {
             let pn = c.modules[m].parsed.scripts[si].ctx_params[pi].name.clone()
-            let pt = c.modules[m].script_ctx_tys[si][pi]
+            let pt = c.modules[m].script_ctx_tys.get(si, pi)
             c.bind(pn, pt)
         }
         let body = c.modules[m].parsed.scripts[si].body
@@ -1452,7 +1452,7 @@ priv fn Checker.check_module_bodies(mut c: Checker, m: u64) fails { CompileError
         let nfp = c.modules[m].parsed.fuzzes[fzi].params.len()
         for pi in 0..nfp {
             let pn = c.modules[m].parsed.fuzzes[fzi].params[pi].name.clone()
-            let pt = c.modules[m].fuzz_param_tys[fzi][pi]
+            let pt = c.modules[m].fuzz_param_tys.get(fzi, pi)
             c.bind(pn, pt)
         }
         let body = c.modules[m].parsed.fuzzes[fzi].body
@@ -1486,7 +1486,7 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
                 let ann_ty = c.resolve_type_expr(m, ty, empty_tp)?
                 let exp_r = c.types.resolve(expected_ty)
                 // Typed Data narrowing in `let? datum: Escrow = raw_data`!
-                match c.types.tys[exp_r.to_u64()] {
+                match c.types.ty(exp_r) {
                     .Data => {
                         if !is_refutable_ok {
                             let target_ty = c.types.format_ty(ann_ty)
@@ -1585,7 +1585,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt_id: u32, is_last: bool) -> (u32,
             let (cty, _) = c.check_expr(cond)?
             // `assert` accepts Bool OR a Unit-returning quantifier (`some`/`all`/`none`)
             let cr = c.types.resolve(cty)
-            match c.types.tys[cr.to_u64()] {
+            match c.types.ty(cr) {
                 .Unit => {}
                 .Bool => {}
                 _ => {
@@ -1607,7 +1607,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt_id: u32, is_last: bool) -> (u32,
             let (ety, efail) = c.check_expr(expr)?
             if !is_last {
                 let er = c.types.resolve(ety)
-                match c.types.tys[er.to_u64()] {
+                match c.types.ty(er) {
                     .Unit => {}
                     _ => fail diag_err(span, "nash::type::discarded_value", "discarded non-Unit expression of type `${c.types.format_ty(ety)}`; use `assert` or `let _ = ...`", "expression result is discarded").with_help("bind it with `let _ = ...` or check a `Bool` condition with `assert`")
                 }
@@ -1750,11 +1750,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             match c.lookup_script(m, vname) {
                 .Some(sidx) => {
                     let ps = Vec.new<u32>()
-                    for i in 0..c.modules[m].script_param_tys[sidx.to_u64()].len() {
-                        ps.push(c.modules[m].script_param_tys[sidx.to_u64()][i])
+                    for i in 0..c.modules[m].script_param_tys.row_len(sidx.to_u64()) {
+                        ps.push(c.modules[m].script_param_tys.get(sidx.to_u64(), i))
                     }
-                    for i in 0..c.modules[m].script_ctx_tys[sidx.to_u64()].len() {
-                        ps.push(c.modules[m].script_ctx_tys[sidx.to_u64()][i])
+                    for i in 0..c.modules[m].script_ctx_tys.row_len(sidx.to_u64()) {
+                        ps.push(c.modules[m].script_ctx_tys.get(sidx.to_u64(), i))
                     }
                     let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
@@ -1800,11 +1800,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             match c.lookup_script(tm, orig) {
                                 .Some(sidx) => {
                                     let ps = Vec.new<u32>()
-                                    for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
-                                        ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
+                                    for i in 0..c.modules[tm].script_param_tys.row_len(sidx.to_u64()) {
+                                        ps.push(c.modules[tm].script_param_tys.get(sidx.to_u64(), i))
                                     }
-                                    for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
-                                        ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
+                                    for i in 0..c.modules[tm].script_ctx_tys.row_len(sidx.to_u64()) {
+                                        ps.push(c.modules[tm].script_ctx_tys.get(sidx.to_u64(), i))
                                     }
                                     let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
@@ -1914,11 +1914,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             match c.lookup_script(tm, fname) {
                                 .Some(sidx) => {
                                     let ps = Vec.new<u32>()
-                                    for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
-                                        ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
+                                    for i in 0..c.modules[tm].script_param_tys.row_len(sidx.to_u64()) {
+                                        ps.push(c.modules[tm].script_param_tys.get(sidx.to_u64(), i))
                                     }
-                                    for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
-                                        ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
+                                    for i in 0..c.modules[tm].script_ctx_tys.row_len(sidx.to_u64()) {
+                                        ps.push(c.modules[tm].script_ctx_tys.get(sidx.to_u64(), i))
                                     }
                                     let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
@@ -1964,11 +1964,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                                             match c.lookup_script(om, oname) {
                                                 .Some(sidx) => {
                                                     let ps = Vec.new<u32>()
-                                                    for i in 0..c.modules[om].script_param_tys[sidx.to_u64()].len() {
-                                                        ps.push(c.modules[om].script_param_tys[sidx.to_u64()][i])
+                                                    for i in 0..c.modules[om].script_param_tys.row_len(sidx.to_u64()) {
+                                                        ps.push(c.modules[om].script_param_tys.get(sidx.to_u64(), i))
                                                     }
-                                                    for i in 0..c.modules[om].script_ctx_tys[sidx.to_u64()].len() {
-                                                        ps.push(c.modules[om].script_ctx_tys[sidx.to_u64()][i])
+                                                    for i in 0..c.modules[om].script_ctx_tys.row_len(sidx.to_u64()) {
+                                                        ps.push(c.modules[om].script_ctx_tys.get(sidx.to_u64(), i))
                                                     }
                                                     let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
                                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
@@ -2003,10 +2003,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             // Record field access
             let (tty, tfail) = c.check_expr(target)?
             let ur = c.types.underlying_mut(tty)
-            match c.types.tys[ur.to_u64()] {
+            match c.types.ty(ur) {
                 .Named(did, args) => {
                     let ac = Vec.with_capacity<u32>(args.len())
-                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    for ai in 0..args.len() { ac.push(c.types.arg(args, ai)) }
                     let found_field: Option<(u64, u32)> = match c.types.defs[did.to_u64()].kind {
                         .Record(fields) => {
                             for fi in 0..fields.len() {
@@ -2102,10 +2102,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             }
 
             let cr = c.types.resolve(cty)
-            let fn_info = match c.types.tys[cr.to_u64()] {
+            let fn_info = match c.types.ty(cr) {
                 .Fn { params, ret, failable } => {
                     let ps = Vec.with_capacity<u32>(params.len())
-                    for i in 0..params.len() { ps.push(params[i]) }
+                    for i in 0..params.len() { ps.push(c.types.arg(params, i)) }
                     (ps, ret, failable)
                 }
                 .Var(_) => {
@@ -2205,10 +2205,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     let (cty, cfail) = c.check_expr(callee)?
                     let target = c.modules[m].expr_meta[callee.to_u64()].target
                     let cr = c.types.resolve(cty)
-                    let fn_info = match c.types.tys[cr.to_u64()] {
+                    let fn_info = match c.types.ty(cr) {
                         .Fn { params, ret, failable } => {
                             let ps = Vec.with_capacity<u32>(params.len())
-                            for i in 0..params.len() { ps.push(params[i]) }
+                            for i in 0..params.len() { ps.push(c.types.arg(params, i)) }
                             (ps, ret, failable)
                         }
                         _ => fail diag_err(span, "nash::type::not_callable", "pipe target is not callable", "expected a callable expression on right-hand side of `|>`")
@@ -2246,12 +2246,12 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     let (rty, rfail) = c.check_expr(rhs)?
                     let target = c.modules[m].expr_meta[rhs.to_u64()].target
                     let rr = c.types.resolve(rty)
-                    match c.types.tys[rr.to_u64()] {
+                    match c.types.ty(rr) {
                         .Fn { params, ret, failable } => {
                             if params.len() != 1u64 {
                                 fail diag_err(span, "nash::type::arity_mismatch", "pipe target expects ${std.text.show(params.len())} argument(s), got 1", "expected ${std.text.show(params.len())} argument(s)")
                             }
-                            let p0 = params[0]
+                            let p0 = c.types.arg(params, 0u64)
                             c.types.unify(p0, lty, span)?
                             let any_fail = lfail || rfail || failable
                             if failable {
@@ -2350,10 +2350,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             }
             let (tty, tfail) = c.check_expr(target)?
             let ur = c.types.underlying_mut(tty)
-            let (did, targs) = match c.types.tys[ur.to_u64()] {
+            let (did, targs) = match c.types.ty(ur) {
                 .Named(d, args) => {
                     let ac = Vec.with_capacity<u32>(args.len())
-                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    for ai in 0..args.len() { ac.push(c.types.arg(args, ai)) }
                     (d, ac)
                 }
                 _ => fail diag_err(span, "nash::type::not_a_record", "cannot apply record update to non-record type `${c.types.format_ty(tty)}`", "expected a record value here")
@@ -2417,7 +2417,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let (ity, _) = c.check_expr(index)?
             c.types.unify(TY_NASH_INT, ity, span)?
             let ur = c.types.underlying(tty)
-            let elem_ty = match c.types.tys[ur.to_u64()] {
+            let elem_ty = match c.types.ty(ur) {
                 .List(e) => e
                 .Array(e) => e
                 .Bytes => TY_NASH_INT
@@ -2462,7 +2462,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let any_fail = lf || rf
             match op {
                 .Add | .Sub => {
-                    match c.types.tys[lu.to_u64()] {
+                    match c.types.ty(lu) {
                         .Value => {
                             c.types.unify(TY_NASH_VALUE, ru, span)?
                             (TY_NASH_VALUE, true)
@@ -2475,7 +2475,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     }
                 }
                 .Mul => {
-                    match c.types.tys[ru.to_u64()] {
+                    match c.types.ty(ru) {
                         .Value => {
                             c.types.unify(TY_NASH_INT, lu, span)?
                             (TY_NASH_VALUE, true)
@@ -2501,7 +2501,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     (TY_NASH_BOOL, any_fail)
                 }
                 .Lt | .LtEq | .Gt | .GtEq => {
-                    match c.types.tys[lu.to_u64()] {
+                    match c.types.ty(lu) {
                         .Value => {
                             c.types.unify(TY_NASH_VALUE, ru, span)?
                             (TY_NASH_BOOL, any_fail)
@@ -2734,10 +2734,10 @@ priv fn Checker.check_lambda_with_expected(
     }
     let np = pnames.len()
     let er = c.types.resolve(expected_ty)
-    let exp_params = match c.types.tys[er.to_u64()] {
+    let exp_params = match c.types.ty(er) {
         .Fn { params, ret: _, failable: _ } => {
             let ps = Vec.with_capacity<u32>(params.len())
-            for i in 0..params.len() { ps.push(params[i]) }
+            for i in 0..params.len() { ps.push(c.types.arg(params, i)) }
             ps
         }
         _ => Vec.new<u32>()

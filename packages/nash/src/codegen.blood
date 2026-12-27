@@ -612,7 +612,7 @@ priv fn Codegen.emit_is_valid_value_data(mut g: Codegen, d_name: str) -> u32 {
 
 priv fn Codegen.is_data_ty(g: Codegen, ty: u32) -> bool {
     let r = g.prog.types.resolve(ty)
-    match g.prog.types.tys[r.to_u64()] {
+    match g.prog.types.ty(r) {
         .Data => true
         _ => false
     }
@@ -649,7 +649,7 @@ priv fn Codegen.ty_reaches_did(
     mut seen: Vec<u32>,
 ) -> bool {
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .List(e) | .Option(e) | .Array(e) => g.ty_reaches_did(e, target_did, active_recs, mut seen)
         .Pair(a, b) | .Map(a, b) => {
             g.ty_reaches_did(a, target_did, active_recs, mut seen)
@@ -822,7 +822,7 @@ priv fn Codegen.emit_check_data_shape_bool(
         .None => return .Some(g.emit_bool(false))
     }
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false)))
         .Bytes => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true)))
         .String => {
@@ -871,7 +871,7 @@ priv fn Codegen.emit_check_data_shape_bool(
                 return .None
             }
             let targs = Vec.with_capacity<u32>(args.len())
-            for ai in 0..args.len() { targs.push(args[ai]) }
+            for ai in 0..args.len() { targs.push(g.prog.types.arg(args, ai)) }
             let layout = g.prog.types.defs[did.to_u64()].layout
             let kind_opt: Option<u32> = match g.prog.types.defs[did.to_u64()].kind {
                 .Record(fields) => {
@@ -994,7 +994,7 @@ priv fn Codegen.emit_validate_list_elems_bool(
         .None => return g.emit_bool(false)
     }
     let eu = g.prog.types.underlying(elem_ty)
-    match g.prog.types.tys[eu.to_u64()] {
+    match g.prog.types.ty(eu) {
         .Data => return g.emit_bool(true)
         _ => {}
     }
@@ -1037,8 +1037,8 @@ priv fn Codegen.emit_validate_map_pairs_bool(
     }
     let ku = g.prog.types.underlying(key_ty)
     let vu = g.prog.types.underlying(val_ty)
-    let k_any = match g.prog.types.tys[ku.to_u64()] { .Data => true, _ => false }
-    let v_any = match g.prog.types.tys[vu.to_u64()] { .Data => true, _ => false }
+    let k_any = match g.prog.types.ty(ku) { .Data => true, _ => false }
+    let v_any = match g.prog.types.ty(vu) { .Data => true, _ => false }
     if k_any && v_any {
         return g.emit_bool(true)
     }
@@ -1104,7 +1104,7 @@ priv fn Codegen.emit_validate_data_fields_bool(
     g.push_var(t_name, TY_NASH_DATA, .DataElemList)
     let rest_ok = g.emit_validate_data_fields_bool(t_name, ftys, idx + 1u64, mut rec_fns, use_cps)
     let fu = g.prog.types.underlying(fty)
-    let is_data = match g.prog.types.tys[fu.to_u64()] { .Data => true, _ => false }
+    let is_data = match g.prog.types.ty(fu) { .Data => true, _ => false }
     let cons_body = if is_data {
         rest_ok
     } else {
@@ -1306,7 +1306,7 @@ priv fn Codegen.emit_validate_data_bool(
         .None => return g.emit_bool(false)
     }
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Data => g.emit_bool(true)
         .Int => g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false))
         .Bytes => g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true))
@@ -1402,7 +1402,7 @@ priv fn Codegen.emit_validate_data_bool(
         }
         .Named(did, args) => {
             let targs = Vec.with_capacity<u32>(args.len())
-            for ai in 0..args.len() { targs.push(args[ai]) }
+            for ai in 0..args.len() { targs.push(g.prog.types.arg(args, ai)) }
             match find_validate_rec(rec_fns, did) {
                 .Some(fn_name) => {
                     let f1 = g.env_var(fn_name)
@@ -1452,7 +1452,7 @@ priv fn Codegen.emit_validate_value_bool(
             g.ast.add_apply(g.ast.add_lam(ok), val_term)
         }
         .DataElemList => {
-            let elem_ty = match g.prog.types.tys[g.prog.types.underlying(val_ty).to_u64()] {
+            let elem_ty = match g.prog.types.ty(g.prog.types.underlying(val_ty)) {
                 .List(e) => e
                 _ => TY_NASH_DATA
             }
@@ -1463,7 +1463,7 @@ priv fn Codegen.emit_validate_value_bool(
             g.ast.add_apply(g.ast.add_lam(ok), val_term)
         }
         .DataPairList => {
-            let (kt, vt) = match g.prog.types.tys[g.prog.types.underlying(val_ty).to_u64()] {
+            let (kt, vt) = match g.prog.types.ty(g.prog.types.underlying(val_ty)) {
                 .Map(k, v) => (k, v)
                 _ => (TY_NASH_DATA, TY_NASH_DATA)
             }
@@ -1555,7 +1555,7 @@ priv fn Codegen.nash_ty_to_uplc_ty(mut g: Codegen, ty: u32, elem_is_data: bool) 
         return uplc.TY_DATA
     }
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int => uplc.TY_INTEGER
         .Bytes => uplc.TY_BYTESTRING
         .Bool => uplc.TY_BOOL
@@ -1592,7 +1592,7 @@ priv fn Codegen.ensure_native(mut g: Codegen, term: u32, ty: u32, repr: ValRepr)
         .RawData => {}
     }
     let u = g.prog.types.underlying_mut(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int => (g.emit_app1(uplc.BI_UN_I_DATA, term), .Native)
         .Bytes => (g.emit_app1(uplc.BI_UN_B_DATA, term), .Native)
         .String => {
@@ -1633,7 +1633,7 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
         .Native => {}
     }
     let u = g.prog.types.underlying_mut(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int => g.emit_app1(uplc.BI_I_DATA, term)
         .Bytes => g.emit_app1(uplc.BI_B_DATA, term)
         .String => {
@@ -1682,7 +1682,7 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
         .Named(did, args) => {
             // Convert Native SOP constr into CBOR Data respecting `@list`, `@map`, `@transparent`, or `Constr(0, ...)`
             let targs = Vec.with_capacity<u32>(args.len())
-            for ai in 0..args.len() { targs.push(args[ai]) }
+            for ai in 0..args.len() { targs.push(g.prog.types.arg(args, ai)) }
             let def_layout = g.prog.types.defs[did.to_u64()].layout
             let kind_tag: u8 = match g.prog.types.defs[did.to_u64()].kind {
                 .Record(_) => 0u8
@@ -1833,7 +1833,7 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
 /// - For structural `RawData` types (`Address`, `Credential`, records, enums, `Data`), use zero-copy `equalsData`.
 priv fn Codegen.emit_eq(mut g: Codegen, lt: u32, lr: ValRepr, rt: u32, rr: ValRepr, ty: u32) -> u32 fails { CompileError } {
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int => {
             let (ln, _) = g.ensure_native(lt, ty, lr)
             let (rn, _) = g.ensure_native(rt, ty, rr)
@@ -1850,7 +1850,7 @@ priv fn Codegen.emit_eq(mut g: Codegen, lt: u32, lr: ValRepr, rt: u32, rr: ValRe
     if lr == .RawData && rr == .RawData {
         return g.emit_app2(uplc.BI_EQUALS_DATA, lt, rt)
     }
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .String => {
             let (ln, _) = g.ensure_native(lt, ty, lr)
             let (rn, _) = g.ensure_native(rt, ty, rr)
@@ -1933,7 +1933,7 @@ priv fn Codegen.emit_bind_pat(
         }
         .Pair { fst, snd, span: _ } => {
             let (p_term, _) = g.ensure_native(scrut, scrut_ty, scrut_repr)
-            let (a_ty, b_ty) = match g.prog.types.tys[g.prog.types.underlying(scrut_ty).to_u64()] {
+            let (a_ty, b_ty) = match g.prog.types.ty(g.prog.types.underlying(scrut_ty)) {
                 .Pair(a, b) => (a, b)
                 _ => (TY_NASH_DATA, TY_NASH_DATA)
             }
@@ -2264,7 +2264,7 @@ priv fn Codegen.emit_bind_typed_data(
     let is_cps = fail_var != ""
     let tu = g.prog.types.underlying(target_ty)
     let lvl = std.text.show(g.env.len())
-    match g.prog.types.tys[tu.to_u64()] {
+    match g.prog.types.ty(tu) {
         .Int => {
             if !is_cps || mode == .Trusted {
                 let bound = g.emit_app1(uplc.BI_UN_I_DATA, scrut)
@@ -2595,7 +2595,7 @@ priv fn Codegen.emit_pat_work(
         }
         .Pair { fst, snd, span: _ } => {
             let (p_term, _) = g.ensure_native(scrut_var, scrut_ty, scrut_repr)
-            let (a_ty, b_ty) = match g.prog.types.tys[g.prog.types.underlying(scrut_ty).to_u64()] {
+            let (a_ty, b_ty) = match g.prog.types.ty(g.prog.types.underlying(scrut_ty)) {
                 .Pair(a, b) => (a, b)
                 _ => (TY_NASH_DATA, TY_NASH_DATA)
             }
@@ -2615,7 +2615,7 @@ priv fn Codegen.emit_pat_work(
         .List { elems, tail, span: _ } => {
             let ecopy = Vec.with_capacity<u32>(elems.len())
             for i in 0..elems.len() { ecopy.push(elems[i]) }
-            let elem_ty = match g.prog.types.tys[g.prog.types.underlying(scrut_ty).to_u64()] {
+            let elem_ty = match g.prog.types.ty(g.prog.types.underlying(scrut_ty)) {
                 .List(e) => e
                 _ => TY_NASH_DATA
             }
@@ -3042,7 +3042,7 @@ priv fn Codegen.emit_bind_sop_field_pats(
 priv fn Codegen.resolve_ctor_layout(mut g: Codegen, path: [str], ty: u32) -> (u64, u64, Vec<u32>) {
     let cname = path[path.len() - 1u64].clone()
     let u = g.prog.types.underlying_mut(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Option(inner) => {
             if cname == "Some" {
                 let fs = Vec.new<u32>()
@@ -3053,7 +3053,7 @@ priv fn Codegen.resolve_ctor_layout(mut g: Codegen, path: [str], ty: u32) -> (u6
         }
         .Named(did, args) => {
             let targs = Vec.with_capacity<u32>(args.len())
-            for ai in 0..args.len() { targs.push(args[ai]) }
+            for ai in 0..args.len() { targs.push(g.prog.types.arg(args, ai)) }
             let raw_res: Option<(u64, u64, Vec<u32>)> = match g.prog.types.defs[did.to_u64()].kind {
                 .Enum(vars) => {
                     let nv = vars.len()
@@ -3679,7 +3679,7 @@ priv fn Codegen.collect_licm_cands(
                             match g.lookup_hoisted_expr(expr_id) {
                                 .None => {
                                     let u = g.prog.types.underlying(ty)
-                                    let worth_unbox = match g.prog.types.tys[u.to_u64()] {
+                                    let worth_unbox = match g.prog.types.ty(u) {
                                         .Int | .Bytes | .List(_) | .Map(_, _) | .Value => true
                                         _ => false
                                     }
@@ -3972,7 +3972,7 @@ priv fn Codegen.is_list_expr(g: Codegen, expr_id: u32) -> bool {
     }
     let ty = g.prog.modules[g.mod_idx].expr_meta[expr_id.to_u64()].ty
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .List(_) => true
         _ => false
     }
@@ -4367,7 +4367,7 @@ priv fn Codegen.try_hoist_list_in_stmts(
     }
     let m = g.mod_idx
     let src_ty = g.prog.modules[m].expr_meta[src_expr.to_u64()].ty
-    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
+    let elem_ty = match g.prog.types.ty(g.prog.types.underlying(src_ty)) {
         .List(e) => e
         _ => return .None
     }
@@ -4430,7 +4430,7 @@ priv fn Codegen.try_hoist_list_in_stmts_cps(
     }
     let m = g.mod_idx
     let src_ty = g.prog.modules[m].expr_meta[src_expr.to_u64()].ty
-    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
+    let elem_ty = match g.prog.types.ty(g.prog.types.underlying(src_ty)) {
         .List(e) => e
         _ => return .None
     }
@@ -4493,7 +4493,7 @@ priv fn Codegen.emit_expr_with_hoist(mut g: Codegen, expr_id: u32) -> (u32, ValR
         .Some((src_expr, root_var, root_slot, use_array)) => {
             let m = g.mod_idx
             let src_ty = g.prog.modules[m].expr_meta[src_expr.to_u64()].ty
-            let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
+            let elem_ty = match g.prog.types.ty(g.prog.types.underlying(src_ty)) {
                 .List(e) => e
                 _ => return g.emit_expr(expr_id)?
             }
@@ -4765,7 +4765,7 @@ priv fn Codegen.emit_assert_some_by_idx(
     let m = g.mod_idx
     let src_ty = g.prog.modules[m].expr_meta[source.to_u64()].ty
     let src_u = g.prog.types.underlying(src_ty)
-    let elem_ty = match g.prog.types.tys[src_u.to_u64()] {
+    let elem_ty = match g.prog.types.ty(src_u) {
         .List(e) => e
         .Array(e) => e
         _ => TY_NASH_DATA
@@ -4957,7 +4957,7 @@ priv fn Codegen.emit_stmt_chain(mut g: Codegen, stmts: [u32], idx: u64) -> (u32,
                 let start_call = g.emit_prof_trace(s_msg, g.emit_unit())
                 g.push_var("__prof_s", TY_NASH_UNIT, .Native)
                 let (ct, cr) = g.emit_expr(cond)?
-                let check_t = match g.prog.types.tys[cu.to_u64()] {
+                let check_t = match g.prog.types.ty(cu) {
                     .Bool => {
                         let (cb, _) = g.ensure_native(ct, TY_NASH_BOOL, cr)
                         let fail_t = g.emit_fail(err_text)
@@ -4981,7 +4981,7 @@ priv fn Codegen.emit_stmt_chain(mut g: Codegen, stmts: [u32], idx: u64) -> (u32,
                 g.pop_vars(1u64)
                 return (g.ast.add_apply(g.ast.add_lam(rest), wrapped), rrepr)
             }
-            match g.prog.types.tys[cu.to_u64()] {
+            match g.prog.types.ty(cu) {
                 .Bool => {
                     let (rest, rrepr) = if is_last {
                         (g.emit_unit(), ValRepr.Native)
@@ -5060,13 +5060,13 @@ priv fn Codegen.shift_term_dummy(g: Codegen, t: u32) -> u32 {
 
 priv fn Codegen.is_data_elem_ty(g: Codegen, ty: u32) -> bool {
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
         .Pair(a, b) => {
             let au = g.prog.types.underlying(a)
             let bu = g.prog.types.underlying(b)
-            let a_is_data = match g.prog.types.tys[au.to_u64()] { .Data => true, _ => false }
-            let b_is_data = match g.prog.types.tys[bu.to_u64()] { .Data => true, _ => false }
+            let a_is_data = match g.prog.types.ty(au) { .Data => true, _ => false }
+            let b_is_data = match g.prog.types.ty(bu) { .Data => true, _ => false }
             !(a_is_data && b_is_data)
         }
         _ => false
@@ -5076,7 +5076,7 @@ priv fn Codegen.is_data_elem_ty(g: Codegen, ty: u32) -> bool {
 /// Determine the expected parameter `ValRepr` for a first-class `.StdlibFn` lambda or partial-app hole.
 priv fn Codegen.stdlib_param_repr(g: Codegen, param_ty: u32) -> ValRepr {
     let u = g.prog.types.underlying(param_ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Data => .RawData
         .Map(_, _) => .DataPairList
         .List(elem_ty) => if g.is_data_elem_ty(elem_ty) { .DataElemList } else { .Native }
@@ -5155,7 +5155,7 @@ priv fn Codegen.emit_cb_arg(mut g: Codegen, term: u32, elem_ty: u32, elem_repr: 
     let (nt, nr) = g.ensure_native(term, elem_ty, elem_repr)
     if nr == .RawData {
         let eu = g.prog.types.underlying(elem_ty)
-        match g.prog.types.tys[eu.to_u64()] {
+        match g.prog.types.ty(eu) {
             .Option(inner_ty) => return g.emit_opt_to_native(nt, inner_ty, .RawData)
             .Pair(a_ty, b_ty) => return g.emit_pair_to_native(nt, a_ty, b_ty, .RawData)
             _ => {}
@@ -5233,10 +5233,10 @@ priv fn Codegen.emit_stdlib_lowered(
 /// Emit a first-class UPLC lambda value for a bare `.StdlibFn(std_idx)` reference (`.Var` or `.Field`).
 priv fn Codegen.emit_stdlib_fn_value(mut g: Codegen, std_idx: u32, fn_ty: u32) -> u32 fails { CompileError } {
     let fr = g.prog.types.resolve(fn_ty)
-    let (param_tys, ret_ty) = match g.prog.types.tys[fr.to_u64()] {
+    let (param_tys, ret_ty) = match g.prog.types.ty(fr) {
         .Fn { params, ret, failable: _ } => {
             let ps = Vec.with_capacity<u32>(params.len())
-            for i in 0..params.len() { ps.push(params[i]) }
+            for i in 0..params.len() { ps.push(g.prog.types.arg(params, i)) }
             (ps, ret)
         }
         _ => (Vec.new<u32>(), fn_ty)
@@ -5272,7 +5272,7 @@ priv fn Codegen.emit_stdlib_fn_value(mut g: Codegen, std_idx: u32, fn_ty: u32) -
 priv fn Codegen.cb_arg_result_repr(g: Codegen, elem_ty: u32, elem_repr: ValRepr) -> ValRepr {
     if elem_repr == .RawData {
         let u = g.prog.types.underlying(elem_ty)
-        return match g.prog.types.tys[u.to_u64()] {
+        return match g.prog.types.ty(u) {
             .Int | .Bytes | .String | .Bool | .Value | .Array(_) | .Unit | .Option(_) | .Pair(_, _) => .Native
             .Map(_, _) => .DataPairList
             .List(_) => .DataElemList
@@ -5299,10 +5299,10 @@ priv fn Codegen.emit_lambda_with_reprs(mut g: Codegen, expr_id: u32, param_reprs
         _ => return g.emit_expr(expr_id)?
     }
     let np = pnames.len()
-    let ptys = match g.prog.types.tys[g.prog.types.resolve(meta.ty).to_u64()] {
+    let ptys = match g.prog.types.ty(g.prog.types.resolve(meta.ty)) {
         .Fn { params: fp, ret: _, failable: _ } => {
             let out = Vec.with_capacity<u32>(fp.len())
-            for i in 0..fp.len() { out.push(fp[i]) }
+            for i in 0..fp.len() { out.push(g.prog.types.arg(fp, i)) }
             out
         }
         _ => Vec.new<u32>()
@@ -5328,14 +5328,14 @@ priv fn Codegen.stdlib_cb_param_reprs(g: Codegen, std_idx: u32, a_tys: [u32], a_
     match lower {
         .Special(sid) => {
             if (sid == SP_LIST_MAP || sid == SP_LIST_FILTER) && a_tys.len() >= 2u64 {
-                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                let elem_ty = match g.prog.types.ty(g.prog.types.underlying(a_tys[1])) {
                     .List(e) => e
                     _ => TY_NASH_DATA
                 }
                 let er: ValRepr = if a_reprs[1] == .DataElemList || a_reprs[1] == .RawData { .RawData } else { .Native }
                 out.push(g.cb_arg_result_repr(elem_ty, er))
             } else if (sid == SP_LIST_FOLDL || sid == SP_LIST_FOLDR) && a_tys.len() >= 3u64 {
-                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[2]).to_u64()] {
+                let elem_ty = match g.prog.types.ty(g.prog.types.underlying(a_tys[2])) {
                     .List(e) => e
                     _ => TY_NASH_DATA
                 }
@@ -5350,14 +5350,14 @@ priv fn Codegen.stdlib_cb_param_reprs(g: Codegen, std_idx: u32, a_tys: [u32], a_
                     out.push(acc_r)
                 }
             } else if sid == SP_ARRAY_MAP && a_tys.len() >= 2u64 {
-                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                let elem_ty = match g.prog.types.ty(g.prog.types.underlying(a_tys[1])) {
                     .Array(e) => e
                     _ => TY_NASH_DATA
                 }
                 let er: ValRepr = if g.is_data_elem_ty(elem_ty) { .RawData } else { .Native }
                 out.push(g.cb_arg_result_repr(elem_ty, er))
             } else if sid == SP_ARRAY_FOLDL && a_tys.len() >= 3u64 {
-                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[2]).to_u64()] {
+                let elem_ty = match g.prog.types.ty(g.prog.types.underlying(a_tys[2])) {
                     .Array(e) => e
                     _ => TY_NASH_DATA
                 }
@@ -5365,14 +5365,14 @@ priv fn Codegen.stdlib_cb_param_reprs(g: Codegen, std_idx: u32, a_tys: [u32], a_
                 out.push(g.cb_arg_result_repr(a_tys[0], a_reprs[0]))
                 out.push(g.cb_arg_result_repr(elem_ty, er))
             } else if (sid == SP_OPTION_MAP || sid == SP_OPTION_AND_THEN || sid == SP_OPTION_FILTER) && a_tys.len() >= 2u64 {
-                let inner_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                let inner_ty = match g.prog.types.ty(g.prog.types.underlying(a_tys[1])) {
                     .Option(e) => e
                     _ => TY_NASH_DATA
                 }
                 let er: ValRepr = if a_reprs[1] == .RawData { .RawData } else { .Native }
                 out.push(g.cb_arg_result_repr(inner_ty, er))
             } else if (sid == SP_PAIR_MAP_FST || sid == SP_PAIR_MAP_SND) && a_tys.len() >= 2u64 {
-                let (a_ty, b_ty) = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                let (a_ty, b_ty) = match g.prog.types.ty(g.prog.types.underlying(a_tys[1])) {
                     .Pair(a, b) => (a, b)
                     _ => (TY_NASH_DATA, TY_NASH_DATA)
                 }
@@ -5439,7 +5439,7 @@ priv fn Codegen.emit_option_special(
     let opt_term = terms[opt_idx]
     let opt_ty = tys[opt_idx]
     let opt_repr = reprs[opt_idx]
-    let inner_ty = match g.prog.types.tys[g.prog.types.underlying(opt_ty).to_u64()] {
+    let inner_ty = match g.prog.types.ty(g.prog.types.underlying(opt_ty)) {
         .Option(e) => e
         _ => TY_NASH_DATA
     }
@@ -5527,7 +5527,7 @@ priv fn Codegen.emit_option_special(
     }
 
     if sid == SP_OPTION_MAP {
-        let out_inner_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let out_inner_ty = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .Option(e) => e
             _ => TY_NASH_DATA
         }
@@ -5742,7 +5742,7 @@ priv fn Codegen.emit_option_special(
     let x_name = "__otlx_${lvl}"
     g.push_var(x_name, inner_ty, .Native)
     let item = if inner_is_data_elem {
-        let x_r: ValRepr = match g.prog.types.tys[g.prog.types.underlying(inner_ty).to_u64()] {
+        let x_r: ValRepr = match g.prog.types.ty(g.prog.types.underlying(inner_ty)) {
             .Map(_, _) => .DataPairList
             _ => .Native
         }
@@ -5768,7 +5768,7 @@ priv fn Codegen.emit_list_concat(
     rhs_r: ValRepr,
     list_ty: u32,
 ) -> (u32, ValRepr) fails { CompileError } {
-    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(list_ty).to_u64()] {
+    let elem_ty = match g.prog.types.ty(g.prog.types.underlying(list_ty)) {
         .List(e) => e
         _ => TY_NASH_DATA
     }
@@ -5878,7 +5878,7 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_PAIR_FST || sid == SP_PAIR_SND {
         let (p_raw, p_r) = g.ensure_native(terms[0], tys[0], reprs[0])
-        let p = match g.prog.types.tys[g.prog.types.underlying(tys[0]).to_u64()] {
+        let p = match g.prog.types.ty(g.prog.types.underlying(tys[0])) {
             .Pair(a_ty, b_ty) => g.emit_pair_to_native(p_raw, a_ty, b_ty, p_r)
             _ => p_raw
         }
@@ -5889,11 +5889,11 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_PAIR_SWAP {
         let (p_raw, p_r) = g.ensure_native(terms[0], tys[0], reprs[0])
-        let p = match g.prog.types.tys[g.prog.types.underlying(tys[0]).to_u64()] {
+        let p = match g.prog.types.ty(g.prog.types.underlying(tys[0])) {
             .Pair(a_ty, b_ty) => g.emit_pair_to_native(p_raw, a_ty, b_ty, p_r)
             _ => p_raw
         }
-        let is_data_pair = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let is_data_pair = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .Pair(oa, ob) => g.is_data_ty(oa) && g.is_data_ty(ob)
             _ => false
         }
@@ -5911,11 +5911,11 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_PAIR_MAP_FST || sid == SP_PAIR_MAP_SND {
         let cb_term = terms[0]
         let (p_raw, p_r) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let p = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let p = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .Pair(a_ty, b_ty) => g.emit_pair_to_native(p_raw, a_ty, b_ty, p_r)
             _ => p_raw
         }
-        let (out_a, out_b) = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let (out_a, out_b) = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .Pair(oa, ob) => (oa, ob)
             _ => (TY_NASH_DATA, TY_NASH_DATA)
         }
@@ -5959,7 +5959,7 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_LIST_TAKE {
         let (n_term, _) = g.ensure_native(terms[0], TY_NASH_INT, reprs[0])
         let (xs, lr) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
@@ -5996,7 +5996,7 @@ priv fn Codegen.emit_stdlib_special(
         let init = g.emit_cb_arg(terms[0], tys[0], reprs[0])
         let step_fn = terms[1]
         let (xs, lr) = g.ensure_native(terms[2], tys[2], reprs[2])
-        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[2]).to_u64()] {
+        let elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[2])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
@@ -6034,15 +6034,15 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_LIST_ZIP {
         let (xs, lr) = g.ensure_native(terms[0], tys[0], reprs[0])
         let (ys, rr) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let a_ty = match g.prog.types.tys[g.prog.types.underlying(tys[0]).to_u64()] {
+        let a_ty = match g.prog.types.ty(g.prog.types.underlying(tys[0])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
-        let b_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let b_ty = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
-        let pair_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let pair_ty = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .List(p) => p
             _ => TY_NASH_DATA
         }
@@ -6094,13 +6094,13 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_ARRAY_MAP {
         let cb_term = terms[0]
         let (arr, _) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let in_elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let in_elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .Array(e) => e
             _ => TY_NASH_DATA
         }
-        let out_elem_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let out_elem_ty = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .Array(e) => e
-            _ => match g.prog.types.tys[g.prog.types.resolve(tys[0]).to_u64()] {
+            _ => match g.prog.types.ty(g.prog.types.resolve(tys[0])) {
                 .Fn { params: _, ret, failable: _ } => ret
                 _ => TY_NASH_DATA
             }
@@ -6151,7 +6151,7 @@ priv fn Codegen.emit_stdlib_special(
         let init = g.emit_cb_arg(terms[0], tys[0], reprs[0])
         let step_fn = terms[1]
         let (arr, _) = g.ensure_native(terms[2], tys[2], reprs[2])
-        let in_elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[2]).to_u64()] {
+        let in_elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[2])) {
             .Array(e) => e
             _ => TY_NASH_DATA
         }
@@ -6219,7 +6219,7 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_LIST_REVERSE {
         let (xs, lr) = g.ensure_native(terms[0], tys[0], reprs[0])
-        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[0]).to_u64()] {
+        let elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[0])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
@@ -6251,13 +6251,13 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_LIST_MAP {
         let cb_term = terms[0]
         let (xs, lr) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let in_elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let in_elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
-        let out_elem_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+        let out_elem_ty = match g.prog.types.ty(g.prog.types.underlying(ret_ty)) {
             .List(e) => e
-            _ => match g.prog.types.tys[g.prog.types.resolve(tys[0]).to_u64()] {
+            _ => match g.prog.types.ty(g.prog.types.resolve(tys[0])) {
                 .Fn { params: _, ret, failable: _ } => ret
                 _ => TY_NASH_DATA
             }
@@ -6301,7 +6301,7 @@ priv fn Codegen.emit_stdlib_special(
     if sid == SP_LIST_FILTER {
         let pred_term = terms[0]
         let (xs, lr) = g.ensure_native(terms[1], tys[1], reprs[1])
-        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+        let elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[1])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
@@ -6367,7 +6367,7 @@ priv fn Codegen.emit_stdlib_special(
         let (init, _) = g.ensure_native(terms[0], tys[0], reprs[0])
         let step_fn = terms[1]
         let (xs, lr) = g.ensure_native(terms[2], tys[2], reprs[2])
-        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[2]).to_u64()] {
+        let elem_ty = match g.prog.types.ty(g.prog.types.underlying(tys[2])) {
             .List(e) => e
             _ => TY_NASH_DATA
         }
@@ -6417,7 +6417,7 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_MAP_HAS {
         let ku = g.prog.types.underlying(tys[0])
-        let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+        let k_kind: u8 = match g.prog.types.ty(ku) {
             .Int => 1u8
             .Bytes => 2u8
             _ => 0u8
@@ -6451,7 +6451,7 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_MAP_GET {
         let ku = g.prog.types.underlying(tys[0])
-        let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+        let k_kind: u8 = match g.prog.types.ty(ku) {
             .Int => 1u8
             .Bytes => 2u8
             _ => 0u8
@@ -6532,7 +6532,7 @@ priv fn Codegen.emit_map_get_terms_cps(
     k_fail: str,
 ) -> u32 fails { CompileError } {
     let ku = g.prog.types.underlying(k_ty)
-    let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+    let k_kind: u8 = match g.prog.types.ty(ku) {
         .Int => 1u8
         .Bytes => 2u8
         _ => 0u8
@@ -6793,10 +6793,10 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                 fvals.push(fields[i].value)
             }
             let u_rec = g.prog.types.underlying_mut(meta.ty)
-            let rec_targs = match g.prog.types.tys[u_rec.to_u64()] {
+            let rec_targs = match g.prog.types.ty(u_rec) {
                 .Named(_, args) => {
                     let ac = Vec.with_capacity<u32>(args.len())
-                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    for ai in 0..args.len() { ac.push(g.prog.types.arg(args, ai)) }
                     ac
                 }
                 _ => Vec.new<u32>()
@@ -6971,7 +6971,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
         .ListLit { elems, span: _ } => {
             let ecopy = Vec.with_capacity<u32>(elems.len())
             for i in 0..elems.len() { ecopy.push(elems[i]) }
-            let elem_ty = match g.prog.types.tys[g.prog.types.underlying(meta.ty).to_u64()] {
+            let elem_ty = match g.prog.types.ty(g.prog.types.underlying(meta.ty)) {
                 .List(e) => e
                 _ => TY_NASH_DATA
             }
@@ -7064,7 +7064,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             let (i_nat, _) = g.ensure_native(i_raw, TY_NASH_INT, i_r)
             let tu = g.prog.types.underlying(tty)
             let msg = "line ${std.text.show(span.line)}: index out of bounds"
-            let (picked, p_repr) = match g.prog.types.tys[tu.to_u64()] {
+            let (picked, p_repr) = match g.prog.types.ty(tu) {
                 .Bytes => {
                     let (t_raw, t_r) = g.emit_expr(target)?
                     let (bn, _) = g.ensure_native(t_raw, TY_NASH_BYTES, t_r)
@@ -7162,7 +7162,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     let eq = g.emit_eq(lt, lr, rt, rr, lty)?
                     (g.emit_case_bool(eq, g.emit_bool(true), g.emit_bool(false)), .Native)
                 }
-                .Add => match g.prog.types.tys[lu.to_u64()] {
+                .Add => match g.prog.types.ty(lu) {
                     .Value => {
                         let (ln, _) = g.ensure_native(lt, TY_NASH_VALUE, lr)
                         let (rn, _) = g.ensure_native(rt, TY_NASH_VALUE, rr)
@@ -7174,7 +7174,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         (g.emit_app2(uplc.BI_ADD_INTEGER, ln, rn), .Native)
                     }
                 }
-                .Sub => match g.prog.types.tys[lu.to_u64()] {
+                .Sub => match g.prog.types.ty(lu) {
                     .Value => {
                         let (ln, _) = g.ensure_native(lt, TY_NASH_VALUE, lr)
                         let (rn, _) = g.ensure_native(rt, TY_NASH_VALUE, rr)
@@ -7187,7 +7187,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         (g.emit_app2(uplc.BI_SUBTRACT_INTEGER, ln, rn), .Native)
                     }
                 }
-                .Mul => match g.prog.types.tys[g.prog.types.underlying(rty).to_u64()] {
+                .Mul => match g.prog.types.ty(g.prog.types.underlying(rty)) {
                     .Value => {
                         let (ln, _) = g.ensure_native(lt, TY_NASH_INT, lr)
                         let (rn, _) = g.ensure_native(rt, TY_NASH_VALUE, rr)
@@ -7209,7 +7209,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     let (rn, _) = g.ensure_native(rt, TY_NASH_INT, rr)
                     (g.emit_app2(uplc.BI_REMAINDER_INTEGER, ln, rn), .Native)
                 }
-                .Concat => match g.prog.types.tys[lu.to_u64()] {
+                .Concat => match g.prog.types.ty(lu) {
                     .Bytes => {
                         let (ln, _) = g.ensure_native(lt, TY_NASH_BYTES, lr)
                         let (rn, _) = g.ensure_native(rt, TY_NASH_BYTES, rr)
@@ -7223,7 +7223,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     .List(_) => g.emit_list_concat(lt, lr, rt, rr, lty)?
                     _ => fail diag_err(span, "nash::codegen::unsupported_concat", "codegen: unsupported `++` type", "`++` is only supported on `Bytes`, `String`, and `List<T>`")
                 }
-                .Lt | .LtEq | .Gt | .GtEq => match g.prog.types.tys[lu.to_u64()] {
+                .Lt | .LtEq | .Gt | .GtEq => match g.prog.types.ty(lu) {
                     .Int => {
                         let (ln, _) = g.ensure_native(lt, TY_NASH_INT, lr)
                         let (rn, _) = g.ensure_native(rt, TY_NASH_INT, rr)
@@ -7263,7 +7263,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     let (xs_term, xs_repr) = g.ensure_native(rt, rty, rr)
                     let elem_r = if xs_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
                     let lu = g.prog.types.underlying(lty)
-                    let unbox_needle_once = xs_repr == .DataElemList && match g.prog.types.tys[lu.to_u64()] {
+                    let unbox_needle_once = xs_repr == .DataElemList && match g.prog.types.ty(lu) {
                         .Int | .Bytes => true
                         _ => false
                     }
@@ -7329,10 +7329,10 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             let np = params.len()
             let pnames = Vec.with_capacity<str>(np)
             for i in 0..np { pnames.push(params[i].name.clone()) }
-            let ptys = match g.prog.types.tys[g.prog.types.resolve(meta.ty).to_u64()] {
+            let ptys = match g.prog.types.ty(g.prog.types.resolve(meta.ty)) {
                 .Fn { params: fp, ret: _, failable: _ } => {
                     let out = Vec.with_capacity<u32>(fp.len())
-                    for i in 0..fp.len() { out.push(fp[i]) }
+                    for i in 0..fp.len() { out.push(g.prog.types.arg(fp, i)) }
                     out
                 }
                 _ => Vec.new<u32>()
@@ -7412,10 +7412,10 @@ priv fn Codegen.emit_call_expr(
     if !hole_indices.is_empty() {
         // Extract concrete instantiated `(param_tys, ret_ty)` from callee's resolved `.Fn` type.
         let cty_res = g.prog.types.resolve(g.prog.modules[m].expr_meta[callee.to_u64()].ty)
-        let (param_tys, ret_ty) = match g.prog.types.tys[cty_res.to_u64()] {
+        let (param_tys, ret_ty) = match g.prog.types.ty(cty_res) {
             .Fn { params, ret, failable: _ } => {
                 let ps = Vec.with_capacity<u32>(params.len())
-                for i in 0..params.len() { ps.push(params[i]) }
+                for i in 0..params.len() { ps.push(g.prog.types.arg(params, i)) }
                 (ps, ret)
             }
             _ => (Vec.new<u32>(), TY_NASH_DATA)
@@ -7430,7 +7430,7 @@ priv fn Codegen.emit_call_expr(
             let h_ty = if arg_i < param_tys.len() { param_tys[arg_i] } else { TY_NASH_DATA }
             let h_repr = match target {
                 .StdlibFn(_) => g.stdlib_param_repr(h_ty)
-                _ => match g.prog.types.tys[g.prog.types.underlying(h_ty).to_u64()] {
+                _ => match g.prog.types.ty(g.prog.types.underlying(h_ty)) {
                     .Data => ValRepr.RawData
                     _ => ValRepr.Native
                 }
@@ -7500,7 +7500,7 @@ priv fn Codegen.emit_call_expr(
     match target {
         .StdlibFn(si) => {
             let cty_res = g.prog.types.resolve(g.prog.modules[m].expr_meta[callee.to_u64()].ty)
-            let ret_ty = match g.prog.types.tys[cty_res.to_u64()] {
+            let ret_ty = match g.prog.types.ty(cty_res) {
                 .Fn { params: _, ret, failable: _ } => ret
                 _ => TY_NASH_DATA
             }
@@ -7666,7 +7666,7 @@ priv fn Codegen.is_trivial_fail_expr(g: Codegen, expr_id: u32) -> bool {
 
 /// Number of constructor fields for variant `vi` of an `Option` or `Enum` underlying type `su`.
 priv fn Codegen.enum_variant_arity(g: Codegen, su: u32, vi: u64) -> u64 {
-    match g.prog.types.tys[su.to_u64()] {
+    match g.prog.types.ty(su) {
         .Option(_) => if vi == 0u64 { 1u64 } else { 0u64 }
         .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
             .Enum(vars) => if vi < vars.len() { vars[vi].fields.len() } else { 0u64 }
@@ -8058,7 +8058,7 @@ priv fn Codegen.emit_match_expr(
     let su = g.prog.types.underlying(scrut_ty)
 
     // Enum or Option match -> single outer UPLC 1.2 `case` jump table (handles BOTH flat AND nested patterns!)
-    let maybe_num_variants: Option<u64> = match g.prog.types.tys[su.to_u64()] {
+    let maybe_num_variants: Option<u64> = match g.prog.types.ty(su) {
         .Option(_) => .Some(2u64)
         .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
             .Enum(vars) => .Some(vars.len())
@@ -8130,7 +8130,7 @@ priv fn Codegen.emit_query(
 ) -> (u32, ValRepr) fails { CompileError } {
     let m = g.mod_idx
     let src_ty = g.prog.modules[m].expr_meta[source.to_u64()].ty
-    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
+    let elem_ty = match g.prog.types.ty(g.prog.types.underlying(src_ty)) {
         .List(e) => e
         _ => res_ty
     }
@@ -8445,7 +8445,7 @@ priv fn Codegen.after_ensure_native_repr(g: Codegen, ty: u32, repr: ValRepr) -> 
         return repr
     }
     let u = g.prog.types.underlying(ty)
-    match g.prog.types.tys[u.to_u64()] {
+    match g.prog.types.ty(u) {
         .Int | .Bytes | .String | .Bool | .Value | .Array(_) | .Unit => .Native
         .List(_) => .DataElemList
         .Map(_, _) => .DataPairList
@@ -9033,8 +9033,8 @@ priv fn Codegen.expr_may_fail(g: Codegen, expr_id: u32) -> bool {
             if op == .Add || op == .Sub || op == .Mul || op == .Lt || op == .LtEq || op == .Gt || op == .GtEq {
                 let lu = g.prog.types.underlying(g.prog.modules[m].expr_meta[lhs.to_u64()].ty)
                 let ru = g.prog.types.underlying(g.prog.modules[m].expr_meta[rhs.to_u64()].ty)
-                let l_val = match g.prog.types.tys[lu.to_u64()] { .Value => true, _ => false }
-                let r_val = match g.prog.types.tys[ru.to_u64()] { .Value => true, _ => false }
+                let l_val = match g.prog.types.ty(lu) { .Value => true, _ => false }
+                let r_val = match g.prog.types.ty(ru) { .Value => true, _ => false }
                 return l_val || r_val
             }
             false
@@ -9759,12 +9759,12 @@ priv fn Codegen.emit_call_args_cps(
             let total = nsp + ncp
             for i in 0..nsp {
                 let pn = g.prog.modules[tm].parsed.scripts[sidx.to_u64()].script_params[i].name.clone()
-                let pt = g.prog.modules[tm].script_param_tys[sidx.to_u64()][i]
+                let pt = g.prog.modules[tm].script_param_tys.get(sidx.to_u64(), i)
                 g.push_var(pn, pt, .RawData)
             }
             for i in 0..ncp {
                 let pn = g.prog.modules[tm].parsed.scripts[sidx.to_u64()].ctx_params[i].name.clone()
-                let pt = g.prog.modules[tm].script_ctx_tys[sidx.to_u64()][i]
+                let pt = g.prog.modules[tm].script_ctx_tys.get(sidx.to_u64(), i)
                 g.push_var(pn, pt, .RawData)
             }
             let body_id = g.prog.modules[tm].parsed.scripts[sidx.to_u64()].body
@@ -9916,8 +9916,8 @@ priv fn Codegen.emit_binary_cps(
     let rn = "__br_${lvl}"
     let l_repr = if g.expr_may_fail(lhs) { g.infer_cps_val_repr(lhs, lty) } else { g.infer_raw_repr(lhs) }
     let r_repr = if g.expr_may_fail(rhs) { g.infer_cps_val_repr(rhs, rty) } else { g.infer_raw_repr(rhs) }
-    let l_is_val = match g.prog.types.tys[lu.to_u64()] { .Value => true, _ => false }
-    let r_is_val = match g.prog.types.tys[ru.to_u64()] { .Value => true, _ => false }
+    let l_is_val = match g.prog.types.ty(lu) { .Value => true, _ => false }
+    let r_is_val = match g.prog.types.ty(ru) { .Value => true, _ => false }
 
     g.push_var(ln, lty, l_repr)
     g.push_var(rn, rty, r_repr)
@@ -9991,7 +9991,7 @@ priv fn Codegen.emit_binary_cps(
             }
             g.emit_cps_guard(ok_b, cmp, k_ok, k_fail)
         } else {
-            match g.prog.types.tys[lu.to_u64()] {
+            match g.prog.types.ty(lu) {
                 .Bytes => {
                     let (lt, _) = g.ensure_native(g.env_var(ln), TY_NASH_BYTES, l_repr)
                     let (rt, _) = g.ensure_native(g.env_var(rn), TY_NASH_BYTES, r_repr)
@@ -10016,7 +10016,7 @@ priv fn Codegen.emit_binary_cps(
                 }
             }
         }
-        .Concat => match g.prog.types.tys[lu.to_u64()] {
+        .Concat => match g.prog.types.ty(lu) {
             .Bytes => {
                 let (lt, _) = g.ensure_native(g.env_var(ln), TY_NASH_BYTES, l_repr)
                 let (rt, _) = g.ensure_native(g.env_var(rn), TY_NASH_BYTES, r_repr)
@@ -10206,7 +10206,7 @@ priv fn Codegen.emit_cps(
             let (i_raw, i_r) = g.emit_expr(index)?
             let (i_nat, _) = g.ensure_native(i_raw, TY_NASH_INT, i_r)
             let tu = g.prog.types.underlying(tty)
-            let idx_body = match g.prog.types.tys[tu.to_u64()] {
+            let idx_body = match g.prog.types.ty(tu) {
                 .List(elem_ty) => {
                     match g.lookup_hoisted_array(target) {
                         .Some(hi) => {
@@ -10539,7 +10539,7 @@ priv fn Codegen.emit_stmt_chain_cps(
                 let kf_lam = g.emit_cps_prof_kfail_wrap(k_fail, e_msg)
                 let kfp = "__pf_kf_${std.text.show(g.env.len())}"
                 g.push_var(kfp, TY_NASH_UNIT, .Native)
-                let inner = match g.prog.types.tys[cu.to_u64()] {
+                let inner = match g.prog.types.ty(cu) {
                     .Bool => {
                         if !g.expr_may_fail(cond) {
                             let (ct, cr) = g.emit_expr(cond)?
@@ -10601,7 +10601,7 @@ priv fn Codegen.emit_stmt_chain_cps(
                 let with_kf = g.ast.add_apply(g.ast.add_lam(inner), kf_lam)
                 return g.ast.add_apply(g.ast.add_lam(with_kf), start_call)
             }
-            match g.prog.types.tys[cu.to_u64()] {
+            match g.prog.types.ty(cu) {
                 .Bool => {
                     if !g.expr_may_fail(cond) {
                         let (ct, cr) = g.emit_expr(cond)?
@@ -10716,7 +10716,7 @@ priv fn Codegen.infer_stdlib_call_repr(g: Codegen, si: u32, arg_expr: u32, ty: u
                 return .Native
             }
             if sid == SP_LIST_MAP || sid == SP_LIST_ZIP {
-                return match g.prog.types.tys[g.prog.types.underlying(ty).to_u64()] {
+                return match g.prog.types.ty(g.prog.types.underlying(ty)) {
                     .List(e) => if g.is_data_elem_ty(e) { .DataElemList } else { .Native }
                     _ => .Native
                 }
@@ -10799,7 +10799,7 @@ priv fn Codegen.infer_cps_val_repr(g: Codegen, expr_id: u32, ty: u32) -> ValRepr
         }
         .Index { target, index: _, guard: _, span: _ } => {
             let tty = g.prog.modules[m].expr_meta[target.to_u64()].ty
-            match g.prog.types.tys[g.prog.types.underlying(tty).to_u64()] {
+            match g.prog.types.ty(g.prog.types.underlying(tty)) {
                 .List(_) => {
                     let sr = g.infer_raw_repr(target)
                     if sr == .RawData || sr == .DataElemList {
@@ -10835,7 +10835,7 @@ priv fn Codegen.infer_raw_repr(g: Codegen, expr_id: u32) -> ValRepr {
         }
         .ListLit { elems: _, span: _ } => {
             let mty = g.prog.modules[m].expr_meta[expr_id.to_u64()].ty
-            match g.prog.types.tys[g.prog.types.underlying(mty).to_u64()] {
+            match g.prog.types.ty(g.prog.types.underlying(mty)) {
                 .List(e) => if g.is_data_elem_ty(e) { .DataElemList } else { .Native }
                 _ => .Native
             }
@@ -10933,7 +10933,7 @@ priv fn Codegen.emit_bind_pat_cps(
         }
         .Pair { fst, snd, span: _ } => {
             let (p_term, _) = g.ensure_native(scrut, scrut_ty, scrut_repr)
-            let (a_ty, b_ty) = match g.prog.types.tys[g.prog.types.underlying(scrut_ty).to_u64()] {
+            let (a_ty, b_ty) = match g.prog.types.ty(g.prog.types.underlying(scrut_ty)) {
                 .Pair(a, b) => (a, b)
                 _ => (TY_NASH_DATA, TY_NASH_DATA)
             }
@@ -11048,7 +11048,7 @@ priv fn Codegen.emit_match_cps(
 ) -> u32 fails { CompileError } {
     let m = g.mod_idx
     let su = g.prog.types.underlying(scrut_ty)
-    let maybe_num_variants: Option<u64> = match g.prog.types.tys[su.to_u64()] {
+    let maybe_num_variants: Option<u64> = match g.prog.types.ty(su) {
         .Option(_) => .Some(2u64)
         .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
             .Enum(vars) => .Some(vars.len())
@@ -11162,7 +11162,7 @@ priv fn Codegen.emit_query_cps(
 ) -> u32 fails { CompileError } {
     let m = g.mod_idx
     let src_ty = g.prog.modules[m].expr_meta[source.to_u64()].ty
-    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
+    let elem_ty = match g.prog.types.ty(g.prog.types.underlying(src_ty)) {
         .List(e) => e
         _ => res_ty
     }
@@ -11366,7 +11366,7 @@ priv fn Codegen.bind_type_param_links(
     let pr = g.prog.types.resolve(pattern_ty)
     let cr = g.prog.types.resolve(concrete_ty)
     if pr == cr { return }
-    match g.prog.types.tys[pr.to_u64()] {
+    match g.prog.types.ty(pr) {
         .Var(vid) => {
             let is_tp = for k in 0..tp_vars.len() {
                 if tp_vars[k] == vid { break true }
@@ -11378,26 +11378,26 @@ priv fn Codegen.bind_type_param_links(
                 bound_vids.push(vid)
             }
         }
-        .List(pe) => match g.prog.types.tys[cr.to_u64()] {
+        .List(pe) => match g.prog.types.ty(cr) {
             .List(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
             _ => {}
         }
-        .Array(pe) => match g.prog.types.tys[cr.to_u64()] {
+        .Array(pe) => match g.prog.types.ty(cr) {
             .Array(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
             _ => {}
         }
-        .Option(pe) => match g.prog.types.tys[cr.to_u64()] {
+        .Option(pe) => match g.prog.types.ty(cr) {
             .Option(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
             _ => {}
         }
-        .Pair(pa, pb) => match g.prog.types.tys[cr.to_u64()] {
+        .Pair(pa, pb) => match g.prog.types.ty(cr) {
             .Pair(ca, cb) => {
                 g.bind_type_param_links(pa, ca, tp_vars, mut bound_vids)
                 g.bind_type_param_links(pb, cb, tp_vars, mut bound_vids)
             }
             _ => {}
         }
-        .Map(pk, pv) => match g.prog.types.tys[cr.to_u64()] {
+        .Map(pk, pv) => match g.prog.types.ty(cr) {
             .Map(ck, cv) => {
                 g.bind_type_param_links(pk, ck, tp_vars, mut bound_vids)
                 g.bind_type_param_links(pv, cv, tp_vars, mut bound_vids)
@@ -11406,11 +11406,11 @@ priv fn Codegen.bind_type_param_links(
         }
         .Named(pd, pargs) => {
             let p_copy = Vec.with_capacity<u32>(pargs.len())
-            for i in 0..pargs.len() { p_copy.push(pargs[i]) }
-            let c_copy = match g.prog.types.tys[cr.to_u64()] {
+            for i in 0..pargs.len() { p_copy.push(g.prog.types.arg(pargs, i)) }
+            let c_copy = match g.prog.types.ty(cr) {
                 .Named(cd, cargs) if cd == pd && cargs.len() == p_copy.len() => {
                     let out = Vec.with_capacity<u32>(cargs.len())
-                    for i in 0..cargs.len() { out.push(cargs[i]) }
+                    for i in 0..cargs.len() { out.push(g.prog.types.arg(cargs, i)) }
                     out
                 }
                 _ => Vec.new<u32>()
@@ -11421,11 +11421,11 @@ priv fn Codegen.bind_type_param_links(
         }
         .Fn { params: pp, ret: pret, failable: _ } => {
             let pp_copy = Vec.with_capacity<u32>(pp.len())
-            for i in 0..pp.len() { pp_copy.push(pp[i]) }
-            let (cp_copy, cret_opt): (Vec<u32>, Option<u32>) = match g.prog.types.tys[cr.to_u64()] {
+            for i in 0..pp.len() { pp_copy.push(g.prog.types.arg(pp, i)) }
+            let (cp_copy, cret_opt): (Vec<u32>, Option<u32>) = match g.prog.types.ty(cr) {
                 .Fn { params: cp, ret: cret, failable: _ } if cp.len() == pp_copy.len() => {
                     let out = Vec.with_capacity<u32>(cp.len())
-                    for i in 0..cp.len() { out.push(cp[i]) }
+                    for i in 0..cp.len() { out.push(g.prog.types.arg(cp, i)) }
                     (out, .Some(cret))
                 }
                 _ => (Vec.new<u32>(), .None)
@@ -11561,12 +11561,12 @@ priv fn Codegen.emit_script_lambda_in(mut g: Codegen, target_mod: u64, script_id
 
     for i in 0..nsp {
         let pn = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].script_params[i].name.clone()
-        let pt = g.prog.modules[m].script_param_tys[script_idx.to_u64()][i]
+        let pt = g.prog.modules[m].script_param_tys.get(script_idx.to_u64(), i)
         g.push_var(pn, pt, .RawData)
     }
     for i in 0..ncp {
         let pn = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].ctx_params[i].name.clone()
-        let pt = g.prog.modules[m].script_ctx_tys[script_idx.to_u64()][i]
+        let pt = g.prog.modules[m].script_ctx_tys.get(script_idx.to_u64(), i)
         g.push_var(pn, pt, .RawData)
     }
     let body_id = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].body
@@ -11850,7 +11850,7 @@ priv fn Codegen.emit_fuzz_item(
     let ptys = Vec.with_capacity<u32>(np)
     for pi in 0..np {
         pnames.push(g.prog.modules[m].parsed.fuzzes[fi].params[pi].name.clone())
-        ptys.push(g.prog.modules[m].fuzz_param_tys[fi][pi])
+        ptys.push(g.prog.modules[m].fuzz_param_tys.get(fi, pi))
     }
     g.begin_artifact()
     g.fuzz_mode = true

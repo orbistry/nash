@@ -1,6 +1,50 @@
 namespace nash
 
-/// Nash compiler internal type representation (flat indexed in `TypeEnv.tys`).
+/// Contiguous run of type ids in `TypeArena.args` (`Named` type arguments / `Fn` parameters).
+@derive(Copy)
+pub struct TyArgs {
+    pub off: u32,
+    pub n: u32,
+}
+
+pub fn TyArgs.len(r: TyArgs) -> u64 {
+    r.n.to_u64()
+}
+
+pub fn TyArgs.is_empty(r: TyArgs) -> bool {
+    r.n == 0u32
+}
+
+/// Compressed-sparse-row table of `u32` rows: row `i` is `vals[offs[i]..offs[i + 1]]`.
+pub struct CsrU32 {
+    offs: Vec<u32>,
+    vals: Vec<u32>,
+}
+
+pub fn CsrU32.new() -> CsrU32 {
+    let offs = Vec.new<u32>()
+    offs.push(0u32)
+    CsrU32 { offs, vals: Vec.new<u32>() }
+}
+
+/// Appends `row` as the next row.
+pub fn CsrU32.push_row(mut t: CsrU32, row: [u32]) {
+    t.vals.reserve(row.len())
+    for x in row { t.vals.push(x) }
+    t.offs.push(t.vals.len().to_u32())
+}
+
+pub fn CsrU32.row_len(t: CsrU32, i: u64) -> u64 {
+    (t.offs[i + 1u64] - t.offs[i]).to_u64()
+}
+
+pub fn CsrU32.get(t: CsrU32, i: u64, j: u64) -> u32 {
+    t.vals[t.offs[i].to_u64() + j]
+}
+
+/// Nash compiler internal type representation, decoded from `TypeArena` by `TypeArena.ty`.
+/// `Copy`: list payloads are `TyArgs` ranges into the arena's shared `args` buffer.
+@derive(Copy)
 pub enum Ty {
     Int,
     Bytes,
@@ -18,10 +62,10 @@ pub enum Ty {
     Map(u32, u32),
     Option(u32),
     /// User-defined record, enum, or `distinct` newtype (indexed into `TypeEnv.defs`).
-    Named(u32, Vec<u32>),
+    Named(u32, TyArgs),
     /// Function type with 1-bit failure effect (`total` vs `fail`).
     Fn {
-        params: Vec<u32>,
+        params: TyArgs,
         ret: u32,
         failable: bool,
     },
@@ -116,7 +160,7 @@ pub fn ExprMeta.empty() -> ExprMeta {
     }
 }
 
-/// Pre-allocated primitive type indices in `TypeEnv.tys`.
+/// Pre-allocated primitive type indices in `TypeArena`.
 pub const TY_NASH_INT: u32 = 0u32
 pub const TY_NASH_BYTES: u32 = 1u32
 pub const TY_NASH_BOOL: u32 = 2u32
@@ -128,37 +172,210 @@ pub const TY_NASH_BLS_G1: u32 = 7u32
 pub const TY_NASH_BLS_G2: u32 = 8u32
 pub const TY_NASH_BLS_ML: u32 = 9u32
 
+priv const TT_INT: u8 = 0u8
+priv const TT_BYTES: u8 = 1u8
+priv const TT_BOOL: u8 = 2u8
+priv const TT_STRING: u8 = 3u8
+priv const TT_DATA: u8 = 4u8
+priv const TT_UNIT: u8 = 5u8
+priv const TT_VALUE: u8 = 6u8
+priv const TT_BLS_G1: u8 = 7u8
+priv const TT_BLS_G2: u8 = 8u8
+priv const TT_BLS_ML: u8 = 9u8
+priv const TT_LIST: u8 = 10u8
+priv const TT_ARRAY: u8 = 11u8
+priv const TT_PAIR: u8 = 12u8
+priv const TT_MAP: u8 = 13u8
+priv const TT_OPTION: u8 = 14u8
+priv const TT_NAMED: u8 = 15u8
+priv const TT_FN: u8 = 16u8
+priv const TT_FN_FAIL: u8 = 17u8
+priv const TT_VAR: u8 = 18u8
+
+/// One type node. Payload by tag: `a`/`b` = child ids (`List`..`Option`), `Named`: `a` = def id,
+/// `Fn`: `a` = ret; `Named`/`Fn` list payloads are `(off, n)` into `TypeArena.args`; `Var`: `a` = vid.
+/// `has_var` is true iff the node syntactically contains a `Var` (bound or not).
+@derive(Copy, std.SoA)
+priv struct TyNode {
+    pub tag: u8,
+    pub a: u32,
+    pub b: u32,
+    pub off: u32,
+    pub n: u32,
+    pub has_var: bool,
+}
+
 /// Arena of Nash types + Hindley-Milner union-find table.
+///
+/// Layout: SoA `TyNode` records, one shared `args` buffer for type-argument / parameter lists, and a
+/// structural hash-cons (`intern`) so equal compound types share one id. Primitive and `Var` nodes
+/// are never hash-consed (each `fresh_var` is a distinct variable).
 pub struct TypeArena {
-    pub tys: Vec<Ty>,
+    nodes: TyNode.SoA,
+    args: Vec<u32>,
+    intern: Map<u64, u32>,
     /// Unification links for `Ty.Var(vid)`: `NO_NODE` means unbound, else target `TyId`.
     pub var_links: Vec<u32>,
     pub defs: Vec<ResolvedTypeDef>,
 }
 
 pub fn TypeArena.new() -> TypeArena {
-    let tys = Vec.with_capacity<Ty>(128)
-    tys.push(.Int)    // 0
-    tys.push(.Bytes)  // 1
-    tys.push(.Bool)   // 2
-    tys.push(.String) // 3
-    tys.push(.Data)   // 4
-    tys.push(.Unit)   // 5
-    tys.push(.Value)  // 6
-    tys.push(.BlsG1)  // 7
-    tys.push(.BlsG2)  // 8
-    tys.push(.BlsMl)  // 9
-    TypeArena {
-        tys,
+    let a = TypeArena {
+        nodes: TyNode.SoA.with_capacity(128),
+        args: Vec.with_capacity<u32>(64),
+        intern: Map.with_capacity<u64, u32>(64),
         var_links: Vec.with_capacity<u32>(64),
         defs: Vec.new<ResolvedTypeDef>(),
     }
+    // Pre-allocated primitives `TY_NASH_INT` (0) ..= `TY_NASH_BLS_ML` (9).
+    for t in 0..10u64 {
+        a.nodes.push(TyNode { tag: t.to_u8(), a: 0u32, b: 0u32, off: 0u32, n: 0u32, has_var: false })
+    }
+    a
 }
 
-pub fn TypeArena.alloc(mut a: TypeArena, move ty: Ty) -> u32 {
-    let id = a.tys.len().to_u32()
-    a.tys.push(move ty)
+/// Decode type node `tid`.
+pub fn TypeArena.ty(a: TypeArena, tid: u32) -> Ty {
+    let v = a.nodes.view_of()
+    let i = tid.to_u64()
+    match v.tag[i] {
+        0 => .Int
+        1 => .Bytes
+        2 => .Bool
+        3 => .String
+        4 => .Data
+        5 => .Unit
+        6 => .Value
+        7 => .BlsG1
+        8 => .BlsG2
+        9 => .BlsMl
+        10 => .List(v.a[i])
+        11 => .Array(v.a[i])
+        12 => .Pair(v.a[i], v.b[i])
+        13 => .Map(v.a[i], v.b[i])
+        14 => .Option(v.a[i])
+        15 => .Named(v.a[i], TyArgs { off: v.off[i], n: v.n[i] })
+        16 => .Fn { params: TyArgs { off: v.off[i], n: v.n[i] }, ret: v.a[i], failable: false }
+        17 => .Fn { params: TyArgs { off: v.off[i], n: v.n[i] }, ret: v.a[i], failable: true }
+        _ => .Var(v.a[i])
+    }
+}
+
+/// `i`-th id of an argument / parameter range.
+pub fn TypeArena.arg(a: TypeArena, r: TyArgs, i: u64) -> u32 {
+    a.args[r.off.to_u64() + i]
+}
+
+/// Owned copy of an argument / parameter range.
+pub fn TypeArena.args_vec(a: TypeArena, r: TyArgs) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(r.len())
+    for i in 0..r.len() {
+        out.push(a.args[r.off.to_u64() + i])
+    }
+    out
+}
+
+/// True iff type `tid` syntactically contains a type variable.
+pub fn TypeArena.has_var(a: TypeArena, tid: u32) -> bool {
+    a.nodes.view_of().has_var[tid.to_u64()]
+}
+
+priv fn ty_mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x100000001b3u64)
+}
+
+/// Hash-cons a compound node (`args` payload already sitting at `args[off..off+n]` for `Named`/`Fn`).
+/// On a hit the freshly pushed payload is dropped again.
+priv fn TypeArena.intern_node(mut a: TypeArena, tag: u8, x: u32, y: u32, off: u32, n: u32) -> u32 {
+    let h = ty_mix(ty_mix(ty_mix(0xcbf29ce484222325u64, tag.to_u64()), x.to_u64()), y.to_u64())
+    for i in 0..n.to_u64() {
+        h = ty_mix(h, a.args[off.to_u64() + i].to_u64())
+    }
+    h = ty_mix(h, n.to_u64())
+    let v = a.nodes.view_of()
+    let fresh_key = match a.intern.get_cloned(h) {
+        .Some(id) => {
+            let j = id.to_u64()
+            if v.tag[j] == tag && v.a[j] == x && v.b[j] == y && v.n[j] == n {
+                let same = for i in 0..n.to_u64() {
+                    if a.args[v.off[j].to_u64() + i] != a.args[off.to_u64() + i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if same {
+                    if n > 0u32 { a.args.truncate(off.to_u64()) }
+                    return id
+                }
+            }
+            false
+        }
+        .None => true,
+    }
+    let is_list = tag == TT_NAMED || tag == TT_FN || tag == TT_FN_FAIL
+    let hv = (!is_list && x != NO_NODE && v.has_var[x.to_u64()])
+        || ((tag == TT_PAIR || tag == TT_MAP) && v.has_var[y.to_u64()])
+        || (tag != TT_NAMED && is_list && v.has_var[x.to_u64()])
+    for i in 0..n.to_u64() {
+        if v.has_var[a.args[off.to_u64() + i].to_u64()] { hv = true }
+    }
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(TyNode { tag, a: x, b: y, off, n, has_var: hv })
+    if fresh_key {
+        a.intern.insert(h, id)
+    }
     id
+}
+
+priv fn TypeArena.push_args(mut a: TypeArena, xs: [u32]) -> u32 {
+    let off = a.args.len().to_u32()
+    a.args.reserve(xs.len())
+    for i in 0..xs.len() {
+        a.args.push(xs[i])
+    }
+    off
+}
+
+/// Store `ty`: compound types are hash-consed; primitives get a fresh node (as before).
+pub fn TypeArena.alloc(mut a: TypeArena, ty: Ty) -> u32 {
+    match ty {
+        .Var(vid) => {
+            let id = a.nodes.len().to_u32()
+            a.nodes.push(TyNode { tag: TT_VAR, a: vid, b: 0u32, off: 0u32, n: 0u32, has_var: true })
+            id
+        }
+        .List(e) => a.intern_node(TT_LIST, e, 0u32, 0u32, 0u32)
+        .Array(e) => a.intern_node(TT_ARRAY, e, 0u32, 0u32, 0u32)
+        .Option(e) => a.intern_node(TT_OPTION, e, 0u32, 0u32, 0u32)
+        .Pair(x, y) => a.intern_node(TT_PAIR, x, y, 0u32, 0u32)
+        .Map(k, v) => a.intern_node(TT_MAP, k, v, 0u32, 0u32)
+        .Named(did, r) => {
+            let xs = a.args_vec(r)
+            a.mk_named(did, xs.view_of())
+        }
+        .Fn { params, ret, failable } => {
+            let xs = a.args_vec(params)
+            a.mk_fn(xs, ret, failable)
+        }
+        _ => {
+            let tag: u8 = match ty {
+                .Int => TT_INT
+                .Bytes => TT_BYTES
+                .Bool => TT_BOOL
+                .String => TT_STRING
+                .Data => TT_DATA
+                .Unit => TT_UNIT
+                .Value => TT_VALUE
+                .BlsG1 => TT_BLS_G1
+                .BlsG2 => TT_BLS_G2
+                _ => TT_BLS_ML
+            }
+            let id = a.nodes.len().to_u32()
+            a.nodes.push(TyNode { tag, a: 0u32, b: 0u32, off: 0u32, n: 0u32, has_var: false })
+            id
+        }
+    }
 }
 
 pub fn TypeArena.fresh_var(mut a: TypeArena) -> u32 {
@@ -168,43 +385,51 @@ pub fn TypeArena.fresh_var(mut a: TypeArena) -> u32 {
 }
 
 pub fn TypeArena.mk_list(mut a: TypeArena, elem: u32) -> u32 {
-    a.alloc(.List(elem))
+    a.intern_node(TT_LIST, elem, 0u32, 0u32, 0u32)
 }
 
 pub fn TypeArena.mk_array(mut a: TypeArena, elem: u32) -> u32 {
-    a.alloc(.Array(elem))
+    a.intern_node(TT_ARRAY, elem, 0u32, 0u32, 0u32)
 }
 
 pub fn TypeArena.mk_pair(mut a: TypeArena, fst: u32, snd: u32) -> u32 {
-    a.alloc(.Pair(fst, snd))
+    a.intern_node(TT_PAIR, fst, snd, 0u32, 0u32)
 }
 
 pub fn TypeArena.mk_map(mut a: TypeArena, key: u32, val: u32) -> u32 {
-    a.alloc(.Map(key, val))
+    a.intern_node(TT_MAP, key, val, 0u32, 0u32)
 }
 
 pub fn TypeArena.mk_option(mut a: TypeArena, inner: u32) -> u32 {
-    a.alloc(.Option(inner))
+    a.intern_node(TT_OPTION, inner, 0u32, 0u32, 0u32)
+}
+
+/// User-defined `Named(did, args)` type.
+pub fn TypeArena.mk_named(mut a: TypeArena, did: u32, args: [u32]) -> u32 {
+    let off = a.push_args(args)
+    a.intern_node(TT_NAMED, did, 0u32, off, args.len().to_u32())
 }
 
 pub fn TypeArena.mk_fn(mut a: TypeArena, params: Vec<u32>, ret: u32, failable: bool) -> u32 {
-    a.alloc(.Fn { params: params.clone(), ret, failable })
+    let off = a.push_args(params.view_of())
+    let tag = if failable { TT_FN_FAIL } else { TT_FN }
+    a.intern_node(tag, ret, 0u32, off, params.len().to_u32())
 }
 
 /// Follow unification links to the canonical `TyId`.
 pub fn TypeArena.resolve(a: TypeArena, tid: u32) -> u32 {
+    let v = a.nodes.view_of()
     let cur = tid
     loop {
-        match a.tys[cur.to_u64()] {
-            .Var(vid) => {
-                let link = a.var_links[vid.to_u64()]
-                if link == NO_NODE {
-                    return cur
-                }
-                cur = link
-            }
-            _ => return cur,
+        let i = cur.to_u64()
+        if v.tag[i] != TT_VAR {
+            return cur
         }
+        let link = a.var_links[v.a[i].to_u64()]
+        if link == NO_NODE {
+            return cur
+        }
+        cur = link
     }
 }
 
@@ -233,17 +458,17 @@ pub fn TypeArena.subst_def_ty(mut a: TypeArena, did: u32, args: [u32], tid: u32)
 pub fn TypeArena.underlying(a: TypeArena, tid: u32) -> u32 {
     let cur = a.resolve(tid)
     loop {
-        match a.tys[cur.to_u64()] {
+        match a.ty(cur) {
             .Named(did, args) => {
                 match a.defs[did.to_u64()].kind {
                     .Distinct(base) => {
                         let br = a.resolve(base)
                         if !args.is_empty() && !a.defs[did.to_u64()].type_param_vars.is_empty() {
-                            match a.tys[br.to_u64()] {
+                            match a.ty(br) {
                                 .Var(vid) => {
                                     let mapped: Option<u32> = for k in 0..a.defs[did.to_u64()].type_param_vars.len() {
                                         if k < args.len() && a.defs[did.to_u64()].type_param_vars[k] == vid {
-                                            break .Some(a.resolve(args[k]))
+                                            break .Some(a.resolve(a.arg(args, k)))
                                         }
                                     } else {
                                         .None
@@ -273,14 +498,14 @@ pub fn TypeArena.underlying(a: TypeArena, tid: u32) -> u32 {
 pub fn TypeArena.underlying_mut(mut a: TypeArena, tid: u32) -> u32 {
     let cur = a.resolve(tid)
     loop {
-        let next_opt: Option<u32> = match a.tys[cur.to_u64()] {
+        let next_opt: Option<u32> = match a.ty(cur) {
             .Named(did, args) => match a.defs[did.to_u64()].kind {
                 .Distinct(base) => {
                     if args.is_empty() || a.defs[did.to_u64()].type_param_vars.is_empty() {
                         .Some(a.resolve(base))
                     } else {
                         let ac = Vec.with_capacity<u32>(args.len())
-                        for i in 0..args.len() { ac.push(args[i]) }
+                        for i in 0..args.len() { ac.push(a.arg(args, i)) }
                         .Some(a.resolve(a.subst_def_ty(did, ac.view_of(), base)))
                     }
                 }
@@ -298,7 +523,7 @@ pub fn TypeArena.underlying_mut(mut a: TypeArena, tid: u32) -> u32 {
 /// Pretty-print a resolved Nash type for diagnostics.
 pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
     let r = a.resolve(tid)
-    match a.tys[r.to_u64()] {
+    match a.ty(r) {
         .Int => "Int"
         .Bytes => "Bytes"
         .Bool => "Bool"
@@ -322,7 +547,7 @@ pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
                 let s = "${base}<"
                 for i in 0..args.len() {
                     if i > 0u64 { s = "${s}, " }
-                    s = "${s}${a.format_ty(args[i])}"
+                    s = "${s}${a.format_ty(a.arg(args, i))}"
                 }
                 "${s}>"
             }
@@ -345,14 +570,14 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
     if r1 == r2 {
         return
     }
-    match a.tys[r1.to_u64()] {
+    match a.ty(r1) {
         .Var(v1) => {
             a.var_links[v1.to_u64()] = r2
             return
         }
         _ => {}
     }
-    match a.tys[r2.to_u64()] {
+    match a.ty(r2) {
         .Var(v2) => {
             a.var_links[v2.to_u64()] = r1
             return
@@ -361,39 +586,39 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
     }
 
     // Structural comparison
-    match a.tys[r1.to_u64()] {
-        .Int => match a.tys[r2.to_u64()] { .Int => return, _ => {} }
-        .Bytes => match a.tys[r2.to_u64()] { .Bytes => return, _ => {} }
-        .Bool => match a.tys[r2.to_u64()] { .Bool => return, _ => {} }
-        .String => match a.tys[r2.to_u64()] { .String => return, _ => {} }
-        .Data => match a.tys[r2.to_u64()] { .Data => return, _ => {} }
-        .Unit => match a.tys[r2.to_u64()] { .Unit => return, _ => {} }
-        .Value => match a.tys[r2.to_u64()] { .Value => return, _ => {} }
-        .BlsG1 => match a.tys[r2.to_u64()] { .BlsG1 => return, _ => {} }
-        .BlsG2 => match a.tys[r2.to_u64()] { .BlsG2 => return, _ => {} }
-        .BlsMl => match a.tys[r2.to_u64()] { .BlsMl => return, _ => {} }
-        .List(e1) => match a.tys[r2.to_u64()] {
+    match a.ty(r1) {
+        .Int => match a.ty(r2) { .Int => return, _ => {} }
+        .Bytes => match a.ty(r2) { .Bytes => return, _ => {} }
+        .Bool => match a.ty(r2) { .Bool => return, _ => {} }
+        .String => match a.ty(r2) { .String => return, _ => {} }
+        .Data => match a.ty(r2) { .Data => return, _ => {} }
+        .Unit => match a.ty(r2) { .Unit => return, _ => {} }
+        .Value => match a.ty(r2) { .Value => return, _ => {} }
+        .BlsG1 => match a.ty(r2) { .BlsG1 => return, _ => {} }
+        .BlsG2 => match a.ty(r2) { .BlsG2 => return, _ => {} }
+        .BlsMl => match a.ty(r2) { .BlsMl => return, _ => {} }
+        .List(e1) => match a.ty(r2) {
             .List(e2) => {
                 a.unify(e1, e2, span)?
                 return
             }
             _ => {}
         }
-        .Array(e1) => match a.tys[r2.to_u64()] {
+        .Array(e1) => match a.ty(r2) {
             .Array(e2) => {
                 a.unify(e1, e2, span)?
                 return
             }
             _ => {}
         }
-        .Option(e1) => match a.tys[r2.to_u64()] {
+        .Option(e1) => match a.ty(r2) {
             .Option(e2) => {
                 a.unify(e1, e2, span)?
                 return
             }
             _ => {}
         }
-        .Pair(a1, b1) => match a.tys[r2.to_u64()] {
+        .Pair(a1, b1) => match a.ty(r2) {
             .Pair(a2, b2) => {
                 a.unify(a1, a2, span)?
                 a.unify(b1, b2, span)?
@@ -401,7 +626,7 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
             }
             _ => {}
         }
-        .Map(k1, v1) => match a.tys[r2.to_u64()] {
+        .Map(k1, v1) => match a.ty(r2) {
             .Map(k2, v2) => {
                 a.unify(k1, k2, span)?
                 a.unify(v1, v2, span)?
@@ -409,15 +634,15 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
             }
             _ => {}
         }
-        .Named(d1, args1) => match a.tys[r2.to_u64()] {
+        .Named(d1, args1) => match a.ty(r2) {
             .Named(d2, args2) => {
                 if d1 == d2 && args1.len() == args2.len() {
                     let n = args1.len()
                     let c1 = Vec.with_capacity<u32>(n)
                     let c2 = Vec.with_capacity<u32>(n)
                     for i in 0..n {
-                        c1.push(args1[i])
-                        c2.push(args2[i])
+                        c1.push(a.arg(args1, i))
+                        c2.push(a.arg(args2, i))
                     }
                     for i in 0..n {
                         a.unify(c1[i], c2[i], span)?
@@ -427,15 +652,15 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
             }
             _ => {}
         }
-        .Fn { params: p1, ret: ret1, failable: _ } => match a.tys[r2.to_u64()] {
+        .Fn { params: p1, ret: ret1, failable: _ } => match a.ty(r2) {
             .Fn { params: p2, ret: ret2, failable: _ } => {
                 if p1.len() == p2.len() {
                     let n = p1.len()
                     let c1 = Vec.with_capacity<u32>(n)
                     let c2 = Vec.with_capacity<u32>(n)
                     for i in 0..n {
-                        c1.push(p1[i])
-                        c2.push(p2[i])
+                        c1.push(a.arg(p1, i))
+                        c2.push(a.arg(p2, i))
                     }
                     for i in 0..n {
                         a.unify(c1[i], c2[i], span)?
@@ -462,7 +687,11 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
 /// with fresh type variables, leaving all other types unchanged.
 pub fn TypeArena.instantiate_ty(mut a: TypeArena, tid: u32, subst: Map<u32, u32>) -> u32 {
     let r = a.resolve(tid)
-    match a.tys[r.to_u64()] {
+    if !a.has_var(r) {
+        // Variable-free types are hash-consed, so rebuilding would return `r` itself.
+        return r
+    }
+    match a.ty(r) {
         .Var(vid) => match subst.get_cloned(vid) {
             .Some(fresh) => fresh
             .None => r
@@ -495,15 +724,15 @@ pub fn TypeArena.instantiate_ty(mut a: TypeArena, tid: u32, subst: Map<u32, u32>
                 return r
             }
             let ac = Vec.with_capacity<u32>(n)
-            for i in 0..n { ac.push(args[i]) }
+            for i in 0..n { ac.push(a.arg(args, i)) }
             let out = Vec.with_capacity<u32>(n)
             for i in 0..n { out.push(a.instantiate_ty(ac[i], subst)) }
-            a.alloc(.Named(did, out))
+            a.mk_named(did, out.view_of())
         }
         .Fn { params, ret, failable } => {
             let n = params.len()
             let pc = Vec.with_capacity<u32>(n)
-            for i in 0..n { pc.push(params[i]) }
+            for i in 0..n { pc.push(a.arg(params, i)) }
             let out = Vec.with_capacity<u32>(n)
             for i in 0..n { out.push(a.instantiate_ty(pc[i], subst)) }
             let ir = a.instantiate_ty(ret, subst)
