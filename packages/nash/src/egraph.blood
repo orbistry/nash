@@ -192,48 +192,6 @@ pub fn ENode.clone_node(n: ENode) -> ENode {
     }
 }
 
-/// Canonical string key for hash-consing an already slot-normalized `ENode`.
-priv fn enode_hash_key(n: ENode) -> str {
-    match n {
-        .Var(s) => "V:${std.text.show(s)}"
-        .Const(c) => "C:${std.text.show(c)}"
-        .Builtin(b) => "B:${std.text.show(b)}"
-        .Error => "E"
-        .Delay(a) => "D:${applied_key(a)}"
-        .Force(a) => "F:${applied_key(a)}"
-        .Lam(b, body) => "L:${std.text.show(b)}:${applied_key(body)}"
-        .Apply(f, x) => "A:${applied_key(f)},${applied_key(x)}"
-        .Constr(tag, fs) => {
-            let s = "K:${std.text.show(tag)}["
-            for i in 0..fs.len() {
-                if i > 0u64 { s.push(",") }
-                s.push(applied_key(fs[i]))
-            }
-            s.push("]")
-            s
-        }
-        .Case(sc, brs) => {
-            let s = "S:${applied_key(sc)}["
-            for i in 0..brs.len() {
-                if i > 0u64 { s.push(",") }
-                s.push(applied_key(brs[i]))
-            }
-            s.push("]")
-            s
-        }
-    }
-}
-
-priv fn applied_key(a: AppliedId) -> str {
-    let s = "${std.text.show(a.id)}("
-    for i in 0..a.map.keys.len() {
-        if i > 0u64 { s.push(";") }
-        s.push("${std.text.show(a.map.keys[i])}=${std.text.show(a.map.vals[i])}")
-    }
-    s.push(")")
-    s
-}
-
 /// Equivalence class parameterized by its canonical public `slots` (`0, 1, ..., k-1`).
 pub struct EClass {
     pub id: u32,
@@ -258,29 +216,36 @@ pub struct UfEntry {
 pub struct SlottedEGraph {
     pub classes: Vec<EClass>,
     pub uf: Vec<UfEntry>,
-    /// Hash-cons table: canonicalized `enode_hash_key` -> index in `hashcons_entries`.
-    pub hashcons: Map<str, u32>,
+    /// Hash-cons table: structural word encoding of a normalized e-node -> index in `hashcons_entries`.
+    hashcons: KeyTable,
     /// Exact `(eclass_id, eclass_slot -> norm_slot)` entry for every hash-consed e-node.
     pub hashcons_entries: Vec<AppliedId>,
     /// Constant values owned by the paired `VmArena`, deduplicated by structural key.
     pub consts: Vec<uplc.Val>,
-    pub const_keys: Map<str, u32>,
+    const_keys: KeyTable,
     /// Dirty e-classes pending congruence rebuild.
     pub dirty: Vec<u32>,
     /// Next fresh slot ID for temporary operations.
     pub next_slot: u32,
+    /// Reusable key-encoding buffers / raw-node set (taken with `std.mem.replace` while in use).
+    key_buf: Vec<u32>,
+    union_buf: Vec<u32>,
+    union_keys: KeyTable,
 }
 
 pub fn SlottedEGraph.new() -> SlottedEGraph {
     SlottedEGraph {
         classes: Vec.with_capacity<EClass>(256),
         uf: Vec.with_capacity<UfEntry>(256),
-        hashcons: Map.new<str, u32>(),
+        hashcons: KeyTable.with_capacity(256),
         hashcons_entries: Vec.with_capacity<AppliedId>(256),
         consts: Vec.with_capacity<uplc.Val>(64),
-        const_keys: Map.new<str, u32>(),
+        const_keys: KeyTable.with_capacity(64),
         dirty: Vec.with_capacity<u32>(32),
         next_slot: 1000u32,
+        key_buf: Vec.with_capacity<u32>(64),
+        union_buf: Vec.with_capacity<u32>(64),
+        union_keys: KeyTable.with_capacity(16),
     }
 }
 
@@ -293,44 +258,23 @@ pub fn SlottedEGraph.fresh_slot(mut eg: SlottedEGraph) -> u32 {
 /// Intern a `uplc.Val` constant with structural deduplication (so identical `Int`/`Bytes`/`Bool`/`Str`
 /// constants across modules automatically share the exact same `const_id`!).
 pub fn SlottedEGraph.intern_const(mut eg: SlottedEGraph, arena: uplc.VmArena, v: uplc.Val) -> u32 {
-    let key = val_const_key(arena, v)
-    if key != "" {
-        match eg.const_keys.get_cloned(key) {
-            .Some(cid) => return cid
-            .None => {}
+    let kb = std.mem.replace(mut eg.key_buf, Vec.new<u32>())
+    let keyed = encode_const_key(arena, v, mut kb)
+    let h: u64 = if keyed { hash_words(kb) } else { 0u64 }
+    if keyed {
+        let hit = eg.const_keys.get(kb, h)
+        if hit != EG_NONE {
+            eg.key_buf = kb
+            return hit
         }
     }
     let cid = eg.consts.len().to_u32()
     eg.consts.push(v)
-    if key != "" {
-        eg.const_keys.insert(move key, cid)
+    if keyed {
+        let _ = eg.const_keys.put(kb, h, cid, true)
     }
+    eg.key_buf = kb
     cid
-}
-
-priv fn val_const_key(arena: uplc.VmArena, v: uplc.Val) -> str {
-    let t = v.tag()
-    if t == uplc.VAL_UNIT {
-        return "U"
-    }
-    if t == uplc.VAL_BOOL {
-        return if v.as_bool() { "b:1" } else { "b:0" }
-    }
-    if t == uplc.VAL_SMALL_INT {
-        return "i:${std.text.show(v.as_small_int())}"
-    }
-    if t == uplc.VAL_BYTESTRING {
-        let bs = arena.bytes_of(v)
-        let s = "B:"
-        for i in 0..bs.len() {
-            s.push("${std.text.show(bs[i])}.")
-        }
-        return s
-    }
-    if t == uplc.VAL_STRING {
-        return "S:${arena.str_of(v)}"
-    }
-    ""
 }
 
 /// Find the canonical root `AppliedId` of `a`, composing union-find slot permutations.
@@ -601,26 +545,27 @@ priv fn SlottedEGraph.canon_children_only(eg: SlottedEGraph, n: ENode) -> ENode 
     }
 }
 
-priv fn SlottedEGraph.put_hashcons(mut eg: SlottedEGraph, move key: str, move entry: AppliedId) {
+priv fn SlottedEGraph.put_hashcons(mut eg: SlottedEGraph, key: Vec<u32>, h: u64, move entry: AppliedId) {
     let hidx = eg.hashcons_entries.len().to_u32()
     eg.hashcons_entries.push(move entry)
-    eg.hashcons.insert(move key, hidx)
+    let _ = eg.hashcons.put(key, h, hidx, true)
 }
 
 /// Insert an `ENode` into the Slotted E-Graph with automatic alpha-canonicalization and hash-consing!
 pub fn SlottedEGraph.add(mut eg: SlottedEGraph, n: ENode) -> AppliedId {
     let (norm, ext_map) = eg.normalize_enode(n)
-    let key = enode_hash_key(norm)
-    match eg.hashcons.get_cloned(key) {
-        .Some(hidx) => {
-            let hc = eg.hashcons_entries[hidx.to_u64()]
-            let raw = AppliedId {
-                id: hc.id,
-                map: SlotMap.compose(hc.map, ext_map),
-            }
-            return eg.find(raw)
+    let kb = std.mem.replace(mut eg.key_buf, Vec.new<u32>())
+    encode_enode(norm, mut kb)
+    let h = hash_words(kb)
+    let hidx = eg.hashcons.get(kb, h)
+    if hidx != EG_NONE {
+        eg.key_buf = kb
+        let hc = eg.hashcons_entries[hidx.to_u64()]
+        let raw = AppliedId {
+            id: hc.id,
+            map: SlotMap.compose(hc.map, ext_map),
         }
-        .None => {}
+        return eg.find(raw)
     }
 
     let cid = eg.classes.len().to_u32()
@@ -648,7 +593,8 @@ pub fn SlottedEGraph.add(mut eg: SlottedEGraph, n: ENode) -> AppliedId {
         parent: cid,
         to_parent: id_map.clone_map(),
     })
-    eg.put_hashcons(move key, AppliedId { id: cid, map: id_map })
+    eg.put_hashcons(kb, h, AppliedId { id: cid, map: id_map })
+    eg.key_buf = kb
     AppliedId { id: cid, map: ext_map }
 }
 
@@ -709,28 +655,31 @@ pub fn SlottedEGraph.union(mut eg: SlottedEGraph, a: AppliedId, b: AppliedId) ->
     for i in 0..eg.classes[fid].nodes.len() {
         fnodes.push(eg.classes[fid].nodes[i].clone_node())
     }
-    let existing_keys = Set.new<str>()
+    let existing_keys = std.mem.replace(mut eg.union_keys, KeyTable.empty())
+    let kb = std.mem.replace(mut eg.union_buf, Vec.new<u32>())
+    existing_keys.clear()
     for i in 0..eg.classes[lid].nodes.len() {
-        let ek = enode_hash_key(eg.classes[lid].nodes[i])
-        existing_keys.insert(move ek)
+        encode_enode(eg.classes[lid].nodes[i], mut kb)
+        let _ = existing_keys.put(kb, hash_words(kb), 0u32, false)
     }
     for i in 0..fnodes.len() {
         match try_remap_enode_slots(fnodes[i], f_to_l, mut eg.next_slot) {
             .Some(translated) => {
                 let canon_t = eg.canon_children_only(translated)
-                let raw_key = enode_hash_key(canon_t)
-                if !existing_keys.contains(raw_key) {
-                    existing_keys.insert(move raw_key)
+                encode_enode(canon_t, mut kb)
+                if existing_keys.put(kb, hash_words(kb), 0u32, false) {
                     let (norm, ext_map) = eg.normalize_enode(canon_t)
-                    let hkey = enode_hash_key(norm)
+                    encode_enode(norm, mut kb)
                     let hc_entry = AppliedId { id: leader.id, map: ext_map.invert() }
-                    eg.put_hashcons(move hkey, move hc_entry)
+                    eg.put_hashcons(kb, hash_words(kb), move hc_entry)
                     eg.classes[lid].nodes.push(canon_t)
                 }
             }
             .None => {}
         }
     }
+    eg.union_keys = existing_keys
+    eg.union_buf = kb
     eg.dirty.push(leader.id)
     true
 }
@@ -820,12 +769,14 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
         return
     }
     eg.dirty.clear()
+    let kb = Vec.with_capacity<u32>(64)
+    let seen_raw = KeyTable.with_capacity(16)
     let changed = true
     let guard: u32 = 0u32
     while changed && guard < 16u32 {
         changed = false
         guard += 1u32
-        eg.hashcons = Map.new<str, u32>()
+        eg.hashcons.clear()
         eg.hashcons_entries.clear()
         let nc = eg.classes.len()
         for cid in 0..nc {
@@ -834,7 +785,7 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
             }
             let nn = eg.classes[cid].nodes.len()
             let new_nodes = Vec.with_capacity<ENode>(nn)
-            let seen_raw = Set.new<str>()
+            seen_raw.clear()
             for ni in 0..nn {
                 if eg.uf[cid].parent != cid.to_u32() {
                     break
@@ -845,24 +796,22 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
                     eg.classes[cid].is_value = true
                 }
                 let (norm, ext_map) = eg.normalize_enode(canon_raw)
-                let key = enode_hash_key(norm)
+                encode_enode(norm, mut kb)
+                let h = hash_words(kb)
                 let cur_in_norm = AppliedId { id: cid.to_u32(), map: ext_map.invert() }
-                match eg.hashcons.get_cloned(key) {
-                    .Some(hidx) => {
-                        let other_in_norm = eg.hashcons_entries[hidx.to_u64()].clone_id()
-                        if eg.find_id(other_in_norm.id) != eg.find_id(cid.to_u32()) {
-                            if eg.union(cur_in_norm, other_in_norm) {
-                                changed = true
-                            }
+                let hidx = eg.hashcons.get(kb, h)
+                if hidx != EG_NONE {
+                    let other_in_norm = eg.hashcons_entries[hidx.to_u64()].clone_id()
+                    if eg.find_id(other_in_norm.id) != eg.find_id(cid.to_u32()) {
+                        if eg.union(cur_in_norm, other_in_norm) {
+                            changed = true
                         }
                     }
-                    .None => {
-                        eg.put_hashcons(move key, move cur_in_norm)
-                    }
+                } else {
+                    eg.put_hashcons(kb, h, move cur_in_norm)
                 }
-                let rkey = enode_hash_key(canon_raw)
-                if !seen_raw.contains(rkey) {
-                    seen_raw.insert(move rkey)
+                encode_enode(canon_raw, mut kb)
+                if seen_raw.put(kb, hash_words(kb), 0u32, false) {
                     new_nodes.push(canon_raw)
                 }
             }
@@ -870,9 +819,8 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
                 let k = nn
                 while k < eg.classes[cid].nodes.len() {
                     let extra = eg.canon_children_only(eg.classes[cid].nodes[k].clone_node())
-                    let ekey = enode_hash_key(extra)
-                    if !seen_raw.contains(ekey) {
-                        seen_raw.insert(move ekey)
+                    encode_enode(extra, mut kb)
+                    if seen_raw.put(kb, hash_words(kb), 0u32, false) {
                         new_nodes.push(extra)
                     }
                     k += 1u64
@@ -880,6 +828,25 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
                 eg.classes[cid].nodes = new_nodes
             }
         }
+    }
+    eg.compress_paths()
+}
+
+/// Point every non-canonical e-class directly at its root with the composed slot map.
+/// `SlotMap.compose` is associative (same keys, order and values), so `find` results are unchanged.
+priv fn SlottedEGraph.compress_paths(mut eg: SlottedEGraph) {
+    for c in 0..eg.uf.len() {
+        let p = eg.uf[c].parent
+        if p == c.to_u32() || eg.uf[p.to_u64()].parent == p {
+            continue
+        }
+        let cur_map = eg.uf[c].to_parent.clone_map()
+        let cur = p
+        while eg.uf[cur.to_u64()].parent != cur {
+            cur_map = SlotMap.compose(eg.uf[cur.to_u64()].to_parent, cur_map)
+            cur = eg.uf[cur.to_u64()].parent
+        }
+        eg.uf[c] = UfEntry { parent: cur, to_parent: cur_map }
     }
 }
 
@@ -1168,7 +1135,35 @@ priv fn enode_step_cost(
     (weighted, bits)
 }
 
+/// Push the canonical e-class of every child of `n`, left to right.
+priv fn SlottedEGraph.push_kid_roots(eg: SlottedEGraph, n: ENode, mut out: Vec<u32>) {
+    match n {
+        .Var(_) | .Const(_) | .Builtin(_) | .Error => {}
+        .Delay(a) | .Force(a) | .Lam(_, a) => out.push(eg.find_id(a.id))
+        .Apply(f, x) => {
+            out.push(eg.find_id(f.id))
+            out.push(eg.find_id(x.id))
+        }
+        .Constr(_, fs) => {
+            for k in 0..fs.len() {
+                out.push(eg.find_id(fs[k].id))
+            }
+        }
+        .Case(sc, brs) => {
+            out.push(eg.find_id(sc.id))
+            for k in 0..brs.len() {
+                out.push(eg.find_id(brs[k].id))
+            }
+        }
+    }
+}
+
 /// Fixed-point bottom-up CostModel extraction computing optimal e-node for every canonical e-class.
+///
+/// Gauss-Seidel sweeps over canonical classes in ascending id order (first strictly cheaper node
+/// wins). Node self costs and canonical child classes are flattened once (CSR), and a class is
+/// re-evaluated only if one of its children changed since its last evaluation: skipped classes
+/// could not have changed, so the result and sweep count equal the naive sweep exactly.
 pub fn SlottedEGraph.compute_best_choices(
     eg: SlottedEGraph,
     arena: uplc.VmArena,
@@ -1182,6 +1177,33 @@ pub fn SlottedEGraph.compute_best_choices(
         choices.push(ExtractChoice { best_node_idx: EG_NONE, cost: inf, flat_bits: inf })
     }
 
+    // Flatten: class -> node range, node -> (self cost, self bits, child range in `kids`).
+    let node_off = Vec.with_capacity<u32>(nc + 1u64)
+    let self_cost = Vec.with_capacity<u64>(nc * 2u64)
+    let self_bits = Vec.with_capacity<u64>(nc * 2u64)
+    let kid_off = Vec.with_capacity<u32>(nc * 2u64 + 1u64)
+    let kids = Vec.with_capacity<u32>(nc * 4u64)
+    for cid in 0..nc {
+        node_off.push(self_cost.len().to_u32())
+        if eg.uf[cid].parent != cid.to_u32() {
+            continue
+        }
+        let nodes = eg.classes[cid].nodes.view_of()
+        for ni in 0..nodes.len() {
+            let (sc, sb) = enode_step_cost(eg, arena, cm, profile, nodes[ni])
+            self_cost.push(sc)
+            self_bits.push(sb)
+            kid_off.push(kids.len().to_u32())
+            eg.push_kid_roots(nodes[ni], mut kids)
+        }
+    }
+    node_off.push(self_cost.len().to_u32())
+    kid_off.push(kids.len().to_u32())
+
+    // `eval_t[c]`: stamp of c's last evaluation (0 = never); `changed_t[c]`: stamp at which c last improved.
+    let eval_t = Vec.filled(nc, 0u64)
+    let changed_t = Vec.filled(nc, 0u64)
+    let stamp: u64 = 0u64
     let changed = true
     let iter: u32 = 0u32
     while changed && iter < 64u32 {
@@ -1191,68 +1213,174 @@ pub fn SlottedEGraph.compute_best_choices(
             if eg.uf[cid].parent != cid.to_u32() {
                 continue
             }
-            let nn = eg.classes[cid].nodes.len()
-            for ni in 0..nn {
-                let node = eg.classes[cid].nodes[ni]
-                let (self_c, self_b) = enode_step_cost(eg, arena, cm, profile, node)
-                let total_c = self_c
-                let total_b = self_b
-                let ok = true
-                match node {
-                    .Var(_) | .Const(_) | .Builtin(_) | .Error => {}
-                    .Delay(a) | .Force(a) | .Lam(_, a) => {
-                        let r = eg.find_id(a.id).to_u64()
-                        if choices[r].cost >= inf { ok = false } else {
-                            total_c += choices[r].cost
-                            total_b += choices[r].flat_bits
-                        }
+            let n0 = node_off[cid].to_u64()
+            let n1 = node_off[cid + 1u64].to_u64()
+            let last = eval_t[cid]
+            if last > 0u64 {
+                let k0 = kid_off[n0].to_u64()
+                let k1 = kid_off[n1].to_u64()
+                let stale = for kk in k0..k1 {
+                    if changed_t[kids[kk].to_u64()] >= last {
+                        break true
                     }
-                    .Apply(f, x) => {
-                        let rf = eg.find_id(f.id).to_u64()
-                        let rx = eg.find_id(x.id).to_u64()
-                        if choices[rf].cost >= inf || choices[rx].cost >= inf {
-                            ok = false
-                        } else {
-                            total_c += choices[rf].cost + choices[rx].cost
-                            total_b += choices[rf].flat_bits + choices[rx].flat_bits
-                        }
+                } else {
+                    false
+                }
+                if !stale {
+                    continue
+                }
+            }
+            stamp += 1u64
+            eval_t[cid] = stamp
+            for ni in n0..n1 {
+                let total_c = self_cost[ni]
+                let total_b = self_bits[ni]
+                let ok = for kk in kid_off[ni].to_u64()..kid_off[ni + 1u64].to_u64() {
+                    let r = kids[kk].to_u64()
+                    if choices[r].cost >= inf {
+                        break false
                     }
-                    .Constr(_, fs) => {
-                        for k in 0..fs.len() {
-                            let rk = eg.find_id(fs[k].id).to_u64()
-                            if choices[rk].cost >= inf { ok = false; break }
-                            total_c += choices[rk].cost
-                            total_b += choices[rk].flat_bits
-                        }
-                    }
-                    .Case(sc, brs) => {
-                        let rsc = eg.find_id(sc.id).to_u64()
-                        if choices[rsc].cost >= inf {
-                            ok = false
-                        } else {
-                            total_c += choices[rsc].cost
-                            total_b += choices[rsc].flat_bits
-                            for k in 0..brs.len() {
-                                let rk = eg.find_id(brs[k].id).to_u64()
-                                if choices[rk].cost >= inf { ok = false; break }
-                                total_c += choices[rk].cost
-                                total_b += choices[rk].flat_bits
-                            }
-                        }
-                    }
+                    total_c += choices[r].cost
+                    total_b += choices[r].flat_bits
+                } else {
+                    true
                 }
                 if ok && total_c < choices[cid].cost {
                     choices[cid] = ExtractChoice {
-                        best_node_idx: ni.to_u32(),
+                        best_node_idx: (ni - n0).to_u32(),
                         cost: total_c,
                         flat_bits: total_b,
                     }
                     changed = true
+                    changed_t[cid] = stamp
                 }
             }
         }
     }
     choices
+}
+
+/// Chosen-node DAG of an extraction: canonical child classes of every class's best e-node (CSR),
+/// plus a post-order of the classes reachable from the root and its height (longest edge path).
+priv struct ChoiceDag {
+    pub kid_off: Vec<u32>,
+    pub kids: Vec<u32>,
+    pub post: Vec<u32>,
+    pub height: u32,
+}
+
+priv fn SlottedEGraph.choice_dag(eg: SlottedEGraph, choices: [ExtractChoice], root: u32) -> ChoiceDag {
+    let nc = eg.classes.len()
+    let kid_off = Vec.with_capacity<u32>(nc + 1u64)
+    let kids = Vec.with_capacity<u32>(nc * 2u64)
+    for c in 0..nc {
+        kid_off.push(kids.len().to_u32())
+        let ni = choices[c].best_node_idx
+        if ni != EG_NONE && eg.uf[c].parent == c.to_u32() {
+            eg.push_kid_roots(eg.classes[c].nodes[ni.to_u64()], mut kids)
+        }
+    }
+    kid_off.push(kids.len().to_u32())
+
+    // Iterative DFS post-order with per-class heights (the chosen graph is acyclic: every
+    // chosen child is strictly cheaper than its parent).
+    let state = Vec.filled(nc, 0u8)
+    let height = Vec.filled(nc, 0u32)
+    let post = Vec.with_capacity<u32>(nc)
+    let stack_c = Vec.with_capacity<u32>(64)
+    let stack_i = Vec.with_capacity<u32>(64)
+    stack_c.push(root)
+    stack_i.push(kid_off[root.to_u64()])
+    state[root.to_u64()] = 1u8
+    while !stack_c.is_empty() {
+        let top = stack_c.len() - 1u64
+        let c = stack_c[top].to_u64()
+        let i = stack_i[top]
+        if i < kid_off[c + 1u64] {
+            stack_i[top] = i + 1u32
+            let k = kids[i.to_u64()]
+            if state[k.to_u64()] == 0u8 {
+                state[k.to_u64()] = 1u8
+                stack_c.push(k)
+                stack_i.push(kid_off[k.to_u64()])
+            }
+        } else {
+            let _ = stack_c.pop() catch { NotFound => 0u32 }
+            let _ = stack_i.pop() catch { NotFound => 0u32 }
+            state[c] = 2u8
+            post.push(c.to_u32())
+            let h: u32 = 0u32
+            for kk in kid_off[c].to_u64()..kid_off[c + 1u64].to_u64() {
+                let kh = height[kids[kk].to_u64()] + 1u32
+                if kh > h {
+                    h = kh
+                }
+            }
+            height[c] = h
+        }
+    }
+    ChoiceDag { kid_off, kids, post, height: height[root.to_u64()] }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let s = a.wrapping_add(b)
+    if s < a { 0xFFFF_FFFF_FFFF_FFFFu64 } else { s }
+}
+
+priv fn clamp_u32(x: u64) -> u32 {
+    if x > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { x.to_u32() }
+}
+
+/// Exact replacement for `count_closed_uses(root, depth 0)` when the chosen DAG height is within
+/// its depth cap: arrival counts propagated in topological order (closed classes forward a single
+/// descent, matching the first-visit-only recursion).
+priv fn count_closed_uses_dag(eg: SlottedEGraph, dag: ChoiceDag, root: u32, mut counts: Vec<u32>) {
+    let arr = Vec.filled(eg.classes.len(), 0u64)
+    arr[root.to_u64()] = 1u64
+    let i = dag.post.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = dag.post[i].to_u64()
+        let a = arr[c]
+        if a == 0u64 {
+            continue
+        }
+        let desc = if eg.classes[c].slots.is_empty() {
+            counts[c] = clamp_u32(a)
+            1u64
+        } else {
+            a
+        }
+        for kk in dag.kid_off[c].to_u64()..dag.kid_off[c + 1u64].to_u64() {
+            let k = dag.kids[kk].to_u64()
+            arr[k] = sat_add_u64(arr[k], desc)
+        }
+    }
+}
+
+/// Exact replacement for one prune round of `count_hoist_uses_in(root)` plus
+/// `count_hoist_uses_children(h)` for every hoisted `h`, when the DAG height is within the cap.
+priv fn count_hoist_uses_dag(dag: ChoiceDag, root: u32, hoist_set: Set<u32>, mut counts: Vec<u32>) {
+    let arr = Vec.filled(counts.len(), 0u64)
+    arr[root.to_u64()] = 1u64
+    let i = dag.post.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = dag.post[i]
+        let desc = if hoist_set.contains(c) {
+            counts[c.to_u64()] = clamp_u32(arr[c.to_u64()])
+            1u64
+        } else {
+            arr[c.to_u64()]
+        }
+        if desc == 0u64 {
+            continue
+        }
+        for kk in dag.kid_off[c.to_u64()].to_u64()..dag.kid_off[c.to_u64() + 1u64].to_u64() {
+            let k = dag.kids[kk].to_u64()
+            arr[k] = sat_add_u64(arr[k], desc)
+        }
+    }
 }
 
 /// Count how many times each closed (0-slot) e-class is reached in the extracted DAG
@@ -1370,6 +1498,7 @@ priv fn eff_hoist_bits(
     self_root: u32,
     hoist_set: Set<u32>,
     depth: u32,
+    mut memo: Map<u64, u64>,
 ) -> u64 {
     if depth > 64u32 {
         return 12u64
@@ -1378,6 +1507,30 @@ priv fn eff_hoist_bits(
     if root != self_root && hoist_set.contains(root) {
         return 12u64
     }
+    // Pure in `(root, depth)` for a fixed `(self_root, hoist_set)`: memoize to avoid
+    // re-walking shared sub-DAGs (the depth cap is reproduced exactly).
+    let mkey = (root.to_u64() << 8u64) | depth.to_u64()
+    match memo.get_cloned(mkey) {
+        .Some(v) => return v
+        .None => {}
+    }
+    let res = eff_hoist_bits_node(eg, arena, cm, profile, choices, root, self_root, hoist_set, depth, mut memo)
+    memo.insert(mkey, res)
+    res
+}
+
+priv fn eff_hoist_bits_node(
+    eg: SlottedEGraph,
+    arena: uplc.VmArena,
+    cm: uplc.CostModel,
+    profile: OptimizeProfile,
+    choices: [ExtractChoice],
+    root: u32,
+    self_root: u32,
+    hoist_set: Set<u32>,
+    depth: u32,
+    mut memo: Map<u64, u64>,
+) -> u64 {
     let r = root.to_u64()
     let ni = choices[r].best_node_idx
     if ni == EG_NONE {
@@ -1388,24 +1541,24 @@ priv fn eff_hoist_bits(
     match node {
         .Var(_) | .Const(_) | .Builtin(_) | .Error => self_b
         .Delay(a) | .Force(a) | .Lam(_, a) => {
-            self_b + eff_hoist_bits(eg, arena, cm, profile, choices, a.id, self_root, hoist_set, depth + 1u32)
+            self_b + eff_hoist_bits(eg, arena, cm, profile, choices, a.id, self_root, hoist_set, depth + 1u32, mut memo)
         }
         .Apply(f, x) => {
             self_b
-                + eff_hoist_bits(eg, arena, cm, profile, choices, f.id, self_root, hoist_set, depth + 1u32)
-                + eff_hoist_bits(eg, arena, cm, profile, choices, x.id, self_root, hoist_set, depth + 1u32)
+                + eff_hoist_bits(eg, arena, cm, profile, choices, f.id, self_root, hoist_set, depth + 1u32, mut memo)
+                + eff_hoist_bits(eg, arena, cm, profile, choices, x.id, self_root, hoist_set, depth + 1u32, mut memo)
         }
         .Constr(_, fs) => {
             let sum = self_b
             for i in 0..fs.len() {
-                sum += eff_hoist_bits(eg, arena, cm, profile, choices, fs[i].id, self_root, hoist_set, depth + 1u32)
+                sum += eff_hoist_bits(eg, arena, cm, profile, choices, fs[i].id, self_root, hoist_set, depth + 1u32, mut memo)
             }
             sum
         }
         .Case(sc, brs) => {
-            let sum = self_b + eff_hoist_bits(eg, arena, cm, profile, choices, sc.id, self_root, hoist_set, depth + 1u32)
+            let sum = self_b + eff_hoist_bits(eg, arena, cm, profile, choices, sc.id, self_root, hoist_set, depth + 1u32, mut memo)
             for i in 0..brs.len() {
-                sum += eff_hoist_bits(eg, arena, cm, profile, choices, brs[i].id, self_root, hoist_set, depth + 1u32)
+                sum += eff_hoist_bits(eg, arena, cm, profile, choices, brs[i].id, self_root, hoist_set, depth + 1u32, mut memo)
             }
             sum
         }
@@ -1427,7 +1580,14 @@ pub fn SlottedEGraph.extract_to_uplc(
     let counts = Vec.with_capacity<u32>(nc)
     for _ in 0..nc { counts.push(0u32) }
     let root_f = eg.find(root)
-    count_closed_uses(eg, choices, root_f.id, mut counts, 0u32)
+    let dag = eg.choice_dag(choices, root_f.id)
+    // The DAG passes are exact whenever no path can reach the recursive walkers' depth cap.
+    let dag_exact = dag.height <= 256u32
+    if dag_exact {
+        count_closed_uses_dag(eg, dag, root_f.id, mut counts)
+    } else {
+        count_closed_uses(eg, choices, root_f.id, mut counts, 0u32)
+    }
 
     // Pick closed (0-slot), CBV-pure e-classes referenced >= 2 times whose Flat bit savings beat hoisting overhead!
     // Never hoist tiny terms like `(lam v0 [v0 v0])` (32 bits) whose lam+app+var overhead exceeds inline cost.
@@ -1454,14 +1614,19 @@ pub fn SlottedEGraph.extract_to_uplc(
     // Iteratively prune any hoisted candidate whose ACTUAL post-hoist reference count drops < 2
     // or whose effective Flat-bit saving (after sharing earlier hoisted defs) is non-positive!
     let prune_iter: u32 = 0u32
+    let memo = Map.new<u64, u64>()
     while prune_iter < 8u32 && !hoist_set.is_empty() {
         prune_iter += 1u32
         for i in 0..nc { counts[i] = 0u32 }
-        count_hoist_uses_in(eg, choices, root_f.id, hoist_set, mut counts, 0u32)
-        for i in 0..cand_ids.len() {
-            let h = cand_ids[i]
-            if hoist_set.contains(h) {
-                count_hoist_uses_children(eg, choices, h, hoist_set, mut counts, 0u32)
+        if dag_exact {
+            count_hoist_uses_dag(dag, root_f.id, hoist_set, mut counts)
+        } else {
+            count_hoist_uses_in(eg, choices, root_f.id, hoist_set, mut counts, 0u32)
+            for i in 0..cand_ids.len() {
+                let h = cand_ids[i]
+                if hoist_set.contains(h) {
+                    count_hoist_uses_children(eg, choices, h, hoist_set, mut counts, 0u32)
+                }
             }
         }
         let pruned = false
@@ -1471,7 +1636,8 @@ pub fn SlottedEGraph.extract_to_uplc(
                 continue
             }
             let k = counts[h.to_u64()]
-            let eff_b = eff_hoist_bits(eg, arena, cm, profile, choices, h, h, hoist_set, 0u32)
+            memo.clear()
+            let eff_b = eff_hoist_bits(eg, arena, cm, profile, choices, h, h, hoist_set, 0u32, mut memo)
             let saves_bits = k >= 2u32
                 && eff_b >= min_bits
                 && (k.to_u64() - 1u64) * eff_b > k.to_u64() * 14u64 + 18u64
@@ -1633,4 +1799,253 @@ priv fn lookup_slot_db(slot_env: [u32], target: u32) -> u32 {
         }
     }
     0u32
+}
+
+// ---------------------------------------------------------------------------
+// Structural hash-consing for the Slotted E-Graph
+// ---------------------------------------------------------------------------
+
+/// One [`KeyTable`] entry: mixed 64-bit hash of the key, its `{off, len}` word range in
+/// `KeyTable.words`, and the mapped value.
+@derive(Copy, std.SoA)
+priv struct KeyEntry {
+    pub hash: u64,
+    pub off: u32,
+    pub len: u32,
+    pub val: u32,
+}
+
+/// Open-addressing (linear probing) hash table keyed by variable-length `u32` word strings: the
+/// structural encodings of e-nodes and constants. Keys are compared exactly on hash match, so
+/// collisions are harmless. `clear` is O(1) because slots are tagged with a generation.
+priv struct KeyTable {
+    /// `(gen << 32) | (entry_idx + 1)`; a slot tagged with any other generation is empty.
+    pub slots: Vec<u64>,
+    pub gen: u64,
+    pub entries: KeyEntry.SoA,
+    pub words: Vec<u32>,
+}
+
+priv fn KeyTable.with_capacity(n: u64) -> KeyTable {
+    let cap: u64 = 16u64
+    while cap < n * 2u64 {
+        cap *= 2u64
+    }
+    KeyTable {
+        slots: Vec.filled(cap, 0u64),
+        gen: 1u64,
+        entries: KeyEntry.SoA.with_capacity(n),
+        words: Vec.with_capacity<u32>(n * 8u64),
+    }
+}
+
+/// Empty table that owns no memory yet (placeholder for `std.mem.replace`).
+priv fn KeyTable.empty() -> KeyTable {
+    KeyTable {
+        slots: Vec.new<u64>(),
+        gen: 1u64,
+        entries: KeyEntry.SoA.new(),
+        words: Vec.new<u32>(),
+    }
+}
+
+priv fn KeyTable.clear(mut t: KeyTable) {
+    t.gen += 1u64
+    t.entries.clear()
+    t.words.clear()
+}
+
+/// FNV-1a over the key words followed by a splitmix64 finalizer, so the low bits used for
+/// slot selection are well mixed.
+priv fn hash_words(w: [u32]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..w.len() {
+        h = (h ^ w[i].to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    h = (h ^ (h >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    h = (h ^ (h >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    h ^ (h >> 31u64)
+}
+
+/// Find `key` (with precomputed hash `h`): returns `(slot_pos, entry_idx)`, where `entry_idx` is
+/// `EG_NONE` and `slot_pos` is the first free slot when the key is absent.
+priv fn KeyTable.probe(t: KeyTable, key: [u32], h: u64) -> (u64, u32) {
+    let mask = t.slots.len() - 1u64
+    let pos = h & mask
+    let ev = t.entries.view_of()
+    let klen = key.len()
+    loop {
+        let s = t.slots[pos]
+        if (s >> 32u64) != t.gen {
+            return (pos, EG_NONE)
+        }
+        let ei = (s & 0xFFFF_FFFFu64) - 1u64
+        if ev.hash[ei] == h && ev.len[ei].to_u64() == klen {
+            let off = ev.off[ei].to_u64()
+            if std.slice.eq(t.words[off..off + klen], key) {
+                return (pos, ei.to_u32())
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+/// Value mapped to `key`, or `EG_NONE`.
+priv fn KeyTable.get(t: KeyTable, key: Vec<u32>, h: u64) -> u32 {
+    if t.slots.is_empty() {
+        return EG_NONE
+    }
+    let (_, ei) = t.probe(key, h)
+    if ei == EG_NONE {
+        return EG_NONE
+    }
+    t.entries.view_of().val[ei.to_u64()]
+}
+
+priv fn KeyTable.grow(mut t: KeyTable) {
+    let cap: u64 = if t.slots.is_empty() { 16u64 } else { t.slots.len() * 2u64 }
+    t.slots = Vec.filled(cap, 0u64)
+    let mask = cap - 1u64
+    let ev = t.entries.view_of()
+    for ei in 0..t.entries.len() {
+        let pos = ev.hash[ei] & mask
+        while (t.slots[pos] >> 32u64) == t.gen {
+            pos = (pos + 1u64) & mask
+        }
+        t.slots[pos] = (t.gen << 32u64) | (ei + 1u64)
+    }
+}
+
+/// Insert `key -> val`. If the key is present its value is overwritten when `overwrite` is set.
+/// Returns `true` iff the key was new.
+priv fn KeyTable.put(mut t: KeyTable, key: Vec<u32>, h: u64, val: u32, overwrite: bool) -> bool {
+    if (t.entries.len() + 1u64) * 2u64 > t.slots.len() {
+        t.grow()
+    }
+    let (pos, ei) = t.probe(key, h)
+    if ei != EG_NONE {
+        if overwrite {
+            let vm = t.entries.view_of_mut()
+            vm.val[ei.to_u64()] = val
+        }
+        return false
+    }
+    let idx = t.entries.len()
+    let off = t.words.len().to_u32()
+    t.words.append_copy(key)
+    t.entries.push(KeyEntry { hash: h, off, len: key.len().to_u32(), val })
+    t.slots[pos] = (t.gen << 32u64) | (idx + 1u64)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Injective word encodings
+// ---------------------------------------------------------------------------
+
+priv fn push_applied_words(mut w: Vec<u32>, a: AppliedId) {
+    let n = a.map.keys.len()
+    w.push(a.id)
+    w.push(n.to_u32())
+    for i in 0..n {
+        w.push(a.map.keys[i])
+        w.push(a.map.vals[i])
+    }
+}
+
+/// Encode `n` into `w` (cleared first). Injective: equal encodings iff structurally equal e-nodes
+/// (tag, payload, child ids and exact child slot maps), which is the identity the hash-cons needs.
+priv fn encode_enode(n: ENode, mut w: Vec<u32>) {
+    w.clear()
+    match n {
+        .Var(s) => {
+            w.push(0u32)
+            w.push(s)
+        }
+        .Const(c) => {
+            w.push(1u32)
+            w.push(c)
+        }
+        .Builtin(b) => {
+            w.push(2u32)
+            w.push(b.to_u32())
+        }
+        .Error => w.push(3u32)
+        .Delay(a) => {
+            w.push(4u32)
+            push_applied_words(mut w, a)
+        }
+        .Force(a) => {
+            w.push(5u32)
+            push_applied_words(mut w, a)
+        }
+        .Lam(b, body) => {
+            w.push(6u32)
+            w.push(b)
+            push_applied_words(mut w, body)
+        }
+        .Apply(f, x) => {
+            w.push(7u32)
+            push_applied_words(mut w, f)
+            push_applied_words(mut w, x)
+        }
+        .Constr(tag, fs) => {
+            w.push(8u32)
+            w.push((tag & 0xFFFF_FFFFu64).to_u32())
+            w.push((tag >> 32u64).to_u32())
+            w.push(fs.len().to_u32())
+            for i in 0..fs.len() {
+                push_applied_words(mut w, fs[i])
+            }
+        }
+        .Case(sc, brs) => {
+            w.push(9u32)
+            push_applied_words(mut w, sc)
+            w.push(brs.len().to_u32())
+            for i in 0..brs.len() {
+                push_applied_words(mut w, brs[i])
+            }
+        }
+    }
+}
+
+/// Encode the structural dedup key of constant `v` into `w` (cleared first). Returns `false` for
+/// constant kinds that are never deduplicated (big ints, data, values, ...).
+priv fn encode_const_key(arena: uplc.VmArena, v: uplc.Val, mut w: Vec<u32>) -> bool {
+    w.clear()
+    let t = v.tag()
+    if t == uplc.VAL_UNIT {
+        w.push(0u32)
+        return true
+    }
+    if t == uplc.VAL_BOOL {
+        w.push(1u32)
+        w.push(if v.as_bool() { 1u32 } else { 0u32 })
+        return true
+    }
+    if t == uplc.VAL_SMALL_INT {
+        let x = v.as_small_int().cast_unsigned()
+        w.push(2u32)
+        w.push((x & 0xFFFF_FFFFu64).to_u32())
+        w.push((x >> 32u64).to_u32())
+        return true
+    }
+    if t == uplc.VAL_BYTESTRING {
+        let bs = arena.bytes_of(v)
+        w.push(3u32)
+        w.push(bs.len().to_u32())
+        for i in 0..bs.len() {
+            w.push(bs[i].to_u32())
+        }
+        return true
+    }
+    if t == uplc.VAL_STRING {
+        let bs = arena.str_bytes_of(v)
+        w.push(4u32)
+        w.push(bs.len().to_u32())
+        for i in 0..bs.len() {
+            w.push(bs[i].to_u32())
+        }
+        return true
+    }
+    false
 }
