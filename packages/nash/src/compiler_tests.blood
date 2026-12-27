@@ -4315,3 +4315,82 @@ test "project scaffolding: nash new and nash init (validator, --lib, .gitignore,
     assert(err_empty == "nash::init::invalid_path")
     }
 }
+
+// ---------------------------------------------------------------------------
+// Source-level convenience wrappers (test support): check + lint/compile/run in one call.
+// The CLI checks once per invocation and drives the checked-program APIs directly.
+// ---------------------------------------------------------------------------
+
+priv fn lint_source(src: str) -> Vec<Diag> fails { CompileError } {
+    let prog = check_source(src)?
+    lint_program(prog)
+}
+
+priv fn lint_sources(units: [SourceUnit]) -> Vec<Diag> fails { CompileError } {
+    let prog = check_sources(units)?
+    lint_program(prog)
+}
+
+priv fn compile_source_scripts(src: str, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
+    let prog = check_source(src)?
+    compile_all_scripts(move prog, opts)?
+}
+
+priv fn compile_sources_scripts(units: [SourceUnit], opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
+    let prog = check_sources(units)?
+    compile_all_scripts(move prog, opts)?
+}
+
+priv fn compile_sources_scripts_cached(
+    units: [SourceUnit],
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<CompiledArtifact> needs { std.sys.Fs } fails { CompileError } {
+    let prog = check_sources(units)?
+    compile_all_scripts_cached(move prog, opts, mut store)?
+}
+
+priv fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
+    let s = TestSession.new(move prog, opts)
+    s.compile_tests(opts)?
+}
+
+priv fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
+    let units = Vec.with_capacity<SourceUnit>(1)
+    units.push(SourceUnit { module_path: "~", src: src.clone() })
+    run_sources_tests(units, opts)?
+}
+
+priv fn run_sources_tests(units: [SourceUnit], opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
+    let prog = check_sources(units)?
+    let compiled = compile_all_tests(move prog, opts)?
+    execute_compiled_tests(compiled, opts.profile_constraints)
+}
+
+priv fn run_sources_tests_cached(
+    units: [SourceUnit],
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<TestRunResult> needs { std.sys.Fs } fails { CompileError } {
+    if opts.profile_constraints {
+        return run_sources_tests(units, opts)?
+    }
+    let prog = check_sources(units)?
+    let s = TestSession.new(move prog, opts)
+    let compiled = s.compile_tests_cached(opts, mut store)?
+    execute_compiled_tests_cached(compiled, opts, mut store)?
+}
+
+priv fn run_source_fuzzes(src: str, opts: CodegenOpts, cfg: FuzzConfig) -> Vec<FuzzRunResult> fails { CompileError } {
+    let units = Vec.with_capacity<SourceUnit>(1)
+    units.push(SourceUnit { module_path: "~", src: src.clone() })
+    run_sources_fuzzes(units, opts, cfg)?
+}
+
+priv fn run_sources_fuzzes(units: [SourceUnit], opts: CodegenOpts, cfg: FuzzConfig) -> Vec<FuzzRunResult> fails { CompileError } {
+    let prog = check_sources(units)?
+    let s = TestSession.new(move prog, opts)
+    let compiled = s.compile_fuzzes(opts)?
+    let types = s.into_types()
+    execute_compiled_fuzzes(mut types, compiled, cfg)
+}

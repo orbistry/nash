@@ -11592,9 +11592,11 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
     let mpath = g.prog.modules[target_mod].parsed.module_path.clone()
     let sname = g.prog.modules[target_mod].parsed.scripts[script_idx.to_u64()].name.clone()
     let key = "${mpath}::${sname}"
+    // `fuzz_mode` changes `assume` lowering, so tests and fuzzes sharing a session memoize separately.
+    let cache_key = if g.fuzz_mode { "${key}#fuzz" } else { key.clone() }
 
     // Memoization hit
-    match g.script_bytes_cache.get_cloned(key) {
+    match g.script_bytes_cache.get_cloned(cache_key) {
         .Some(cached) => return cached
         .None => {}
     }
@@ -11670,7 +11672,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
 
     let dep_art = finalize_artifact(sname, move dep_ast, move dep_arena, dep_opts, dep_fused, dep_hoisted)?
     let out = dep_art.flat_bytes.clone()
-    g.script_bytes_cache.insert(move key, dep_art.flat_bytes)
+    g.script_bytes_cache.insert(move cache_key, dep_art.flat_bytes)
     out
 }
 
@@ -11800,6 +11802,72 @@ priv fn is_root_pkg_module(mpath: str) -> bool {
     mpath == "~" || mpath.starts_with("~/")
 }
 
+/// Reset per-artifact emission state. `g.ast`/`g.arena` are already fresh here: `new_state` and
+/// `take_emitted` always leave a newly allocated pair behind, so each artifact allocates one pair.
+priv fn Codegen.begin_artifact(mut g: Codegen) {
+    g.env.clear()
+    g.fused_query_count = 0u32
+    g.hoisted_array_count = 0u32
+    g.hoisted_seq = 0u32
+    g.hoisted_arrays.clear()
+    g.hoisted_exprs.clear()
+}
+
+/// Move the emitted program (rooted at `root`) out of the session, leaving a fresh AST/arena pair.
+priv fn Codegen.take_emitted(mut g: Codegen, root: u32) -> (uplc.ProgramAst, uplc.VmArena) {
+    g.ast.root = root
+    let ast = std.mem.replace(mut g.ast, uplc.ProgramAst.new(uplc.Version.v1_2_0()))
+    let arena = std.mem.replace(mut g.arena, uplc.VmArena.new())
+    (ast, arena)
+}
+
+priv fn Codegen.emit_script_item(mut g: Codegen, si: u64, key: str) -> (uplc.ProgramAst, uplc.VmArena) fails { CompileError } {
+    g.script_stack.push(key.clone())
+    g.begin_artifact()
+    let root = g.emit_script_lambda(si.to_u32())?
+    if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
+    g.take_emitted(root)
+}
+
+priv fn Codegen.emit_test_item(mut g: Codegen, m: u64, ti: u64) -> (uplc.ProgramAst, uplc.VmArena) fails { CompileError } {
+    let body_id = g.prog.modules[m].parsed.tests[ti].body
+    g.begin_artifact()
+    g.pending_prof_end = ""
+    g.pending_prof_end_cps = ""
+    g.pending_prof_restore_kfail = ""
+    let (root, _) = g.emit_expr(body_id)?
+    g.take_emitted(root)
+}
+
+priv fn Codegen.emit_fuzz_item(
+    mut g: Codegen,
+    m: u64,
+    fi: u64,
+) -> (Vec<str>, Vec<u32>, uplc.ProgramAst, uplc.VmArena) fails { CompileError } {
+    let body_id = g.prog.modules[m].parsed.fuzzes[fi].body
+    let np = g.prog.modules[m].parsed.fuzzes[fi].params.len()
+    let pnames = Vec.with_capacity<str>(np)
+    let ptys = Vec.with_capacity<u32>(np)
+    for pi in 0..np {
+        pnames.push(g.prog.modules[m].parsed.fuzzes[fi].params[pi].name.clone())
+        ptys.push(g.prog.modules[m].fuzz_param_tys[fi][pi])
+    }
+    g.begin_artifact()
+    g.fuzz_mode = true
+    for pi in 0..np {
+        g.push_var(pnames[pi], ptys[pi], .RawData)
+    }
+    let (body_t, _) = g.emit_expr(body_id)?
+    g.pop_vars(np)
+    g.fuzz_mode = false
+    let lam = body_t
+    for _ in 0..np {
+        lam = g.ast.add_lam(lam)
+    }
+    let (ast, arena) = g.take_emitted(lam)
+    (pnames, ptys, ast, arena)
+}
+
 /// Compile every `script` across all root-package modules in a `CheckedProgram` (single ownership, zero clones).
 pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
     let g = Codegen.new_state(move prog, 0u64, opts)
@@ -11813,22 +11881,7 @@ pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<
         for si in 0..ns {
             let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
             let key = "${mpath}::${sname}"
-            g.script_stack.push(key.clone())
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            g.env = Vec.with_capacity<EnvEntry>(32)
-            g.fused_query_count = 0u32
-            g.hoisted_array_count = 0u32
-            g.hoisted_seq = 0u32
-            g.hoisted_arrays.clear()
-            g.hoisted_exprs.clear()
-            let root = g.emit_script_lambda(si.to_u32())?
-            if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
-            g.ast.root = root
-            let ast_out = move g.ast
-            let arena_out = move g.arena
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
+            let (ast_out, arena_out) = g.emit_script_item(si, key)?
             let art = finalize_artifact(sname, move ast_out, move arena_out, opts, g.fused_query_count, g.hoisted_array_count)?
             g.script_bytes_cache.insert(move key, art.flat_bytes.clone())
             out.push(move art)
@@ -11855,22 +11908,7 @@ pub fn compile_all_scripts_cached(
         for si in 0..ns {
             let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
             let key = "${mpath}::${sname}"
-            g.script_stack.push(key.clone())
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            g.env = Vec.with_capacity<EnvEntry>(32)
-            g.fused_query_count = 0u32
-            g.hoisted_array_count = 0u32
-            g.hoisted_seq = 0u32
-            g.hoisted_arrays.clear()
-            g.hoisted_exprs.clear()
-            let root = g.emit_script_lambda(si.to_u32())?
-            if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
-            g.ast.root = root
-            let ast_out = move g.ast
-            let arena_out = move g.arena
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
+            let (ast_out, arena_out) = g.emit_script_item(si, key)?
             let art = finalize_artifact_cached(sname, move ast_out, move arena_out, opts, g.fused_query_count, g.hoisted_array_count, mut store)?
             g.script_bytes_cache.insert(move key, art.flat_bytes.clone())
             out.push(move art)
@@ -11885,37 +11923,31 @@ pub struct CompiledTest {
     pub budget: BudgetConstraint,
 }
 
-/// Compile every `test` block across all root-package modules in a `CheckedProgram`.
-pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
-    let g = Codegen.new_state(move prog, 0u64, opts)
+/// One codegen session shared by the `test` and `fuzz` compilations of a single CLI invocation, so
+/// `script_bytes(...)` dependencies are compiled once (memoized per `fuzz_mode`).
+pub struct TestSession {
+    g: Codegen,
+}
+
+/// Start a shared test/fuzz codegen session over an already-checked program.
+pub fn TestSession.new(move prog: CheckedProgram, opts: CodegenOpts) -> TestSession {
+    TestSession { g: Codegen.new_state(move prog, 0u64, opts) }
+}
+
+/// Compile every `test` block across all root-package modules.
+pub fn TestSession.compile_tests(mut s: TestSession, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
+    s.g.opts = opts
     let out = Vec.new<CompiledTest>()
-    let nm = g.prog.modules.len()
+    let nm = s.g.prog.modules.len()
     for m in 0..nm {
-        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
-        g.mod_idx = m
-        let nt = g.prog.modules[m].parsed.tests.len()
+        if !is_root_pkg_module(s.g.prog.modules[m].parsed.module_path) { continue }
+        s.g.mod_idx = m
+        let nt = s.g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
-            let tname = g.prog.modules[m].parsed.tests[ti].name.clone()
-            let budget = g.prog.modules[m].parsed.tests[ti].budget
-            let body_id = g.prog.modules[m].parsed.tests[ti].body
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            g.env = Vec.with_capacity<EnvEntry>(32)
-            g.fused_query_count = 0u32
-            g.hoisted_array_count = 0u32
-            g.hoisted_seq = 0u32
-            g.hoisted_arrays.clear()
-            g.hoisted_exprs.clear()
-            g.pending_prof_end = ""
-            g.pending_prof_end_cps = ""
-            g.pending_prof_restore_kfail = ""
-            let (root, _) = g.emit_expr(body_id)?
-            g.ast.root = root
-            let ast_out = move g.ast
-            let arena_out = move g.arena
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            let art = finalize_artifact(tname, move ast_out, move arena_out, opts, g.fused_query_count, g.hoisted_array_count)?
+            let tname = s.g.prog.modules[m].parsed.tests[ti].name.clone()
+            let budget = s.g.prog.modules[m].parsed.tests[ti].budget
+            let (ast_out, arena_out) = s.g.emit_test_item(m, ti)?
+            let art = finalize_artifact(tname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count)?
             out.push(CompiledTest {
                 artifact: art,
                 budget,
@@ -11926,40 +11958,23 @@ pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<Co
 }
 
 /// Compile every `test` block in root-package modules backed by `.nash/store.db`.
-pub fn compile_all_tests_cached(
-    move prog: CheckedProgram,
+pub fn TestSession.compile_tests_cached(
+    mut s: TestSession,
     opts: CodegenOpts,
     mut store: ContentStore,
 ) -> Vec<CompiledTest> needs { std.sys.Fs } fails { CompileError } {
-    let g = Codegen.new_state(move prog, 0u64, opts)
+    s.g.opts = opts
     let out = Vec.new<CompiledTest>()
-    let nm = g.prog.modules.len()
+    let nm = s.g.prog.modules.len()
     for m in 0..nm {
-        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
-        g.mod_idx = m
-        let nt = g.prog.modules[m].parsed.tests.len()
+        if !is_root_pkg_module(s.g.prog.modules[m].parsed.module_path) { continue }
+        s.g.mod_idx = m
+        let nt = s.g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
-            let tname = g.prog.modules[m].parsed.tests[ti].name.clone()
-            let budget = g.prog.modules[m].parsed.tests[ti].budget
-            let body_id = g.prog.modules[m].parsed.tests[ti].body
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            g.env = Vec.with_capacity<EnvEntry>(32)
-            g.fused_query_count = 0u32
-            g.hoisted_array_count = 0u32
-            g.hoisted_seq = 0u32
-            g.hoisted_arrays.clear()
-            g.hoisted_exprs.clear()
-            g.pending_prof_end = ""
-            g.pending_prof_end_cps = ""
-            g.pending_prof_restore_kfail = ""
-            let (root, _) = g.emit_expr(body_id)?
-            g.ast.root = root
-            let ast_out = move g.ast
-            let arena_out = move g.arena
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            let art = finalize_artifact_cached(tname, move ast_out, move arena_out, opts, g.fused_query_count, g.hoisted_array_count, mut store)?
+            let tname = s.g.prog.modules[m].parsed.tests[ti].name.clone()
+            let budget = s.g.prog.modules[m].parsed.tests[ti].budget
+            let (ast_out, arena_out) = s.g.emit_test_item(m, ti)?
+            let art = finalize_artifact_cached(tname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count, mut store)?
             out.push(CompiledTest {
                 artifact: art,
                 budget,
@@ -11976,57 +11991,26 @@ pub struct CompiledFuzz {
     pub param_tys: Vec<u32>,
 }
 
-/// Compile every `fuzz` property across all root-package modules in a `CheckedProgram`.
+/// Compile every `fuzz` property across all root-package modules.
 /// Each fuzz compiles to a UPLC lambda accepting CBOR `Data` arguments matching its parameters:
 /// - `assume cond` emits `Constr(1, [])` (Discard) when false
 /// - normal completion returns `Unit` or `Constr(0, [])` (Pass)
 /// - violated `assert` / `let?` / query / error emits `(error)` (Counterexample)
-pub fn compile_all_fuzzes(
-    move prog: CheckedProgram,
-    opts: CodegenOpts,
-) -> (TypeArena, Vec<CompiledFuzz>) fails { CompileError } {
-    let g = Codegen.new_state(move prog, 0u64, opts)
+pub fn TestSession.compile_fuzzes(mut s: TestSession, opts: CodegenOpts) -> Vec<CompiledFuzz> fails { CompileError } {
+    s.g.opts = opts
+    s.g.pending_prof_end = ""
+    s.g.pending_prof_end_cps = ""
+    s.g.pending_prof_restore_kfail = ""
     let out = Vec.new<CompiledFuzz>()
-    let nm = g.prog.modules.len()
+    let nm = s.g.prog.modules.len()
     for m in 0..nm {
-        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
-        g.mod_idx = m
-        let nf = g.prog.modules[m].parsed.fuzzes.len()
+        if !is_root_pkg_module(s.g.prog.modules[m].parsed.module_path) { continue }
+        s.g.mod_idx = m
+        let nf = s.g.prog.modules[m].parsed.fuzzes.len()
         for fi in 0..nf {
-            let fname = g.prog.modules[m].parsed.fuzzes[fi].name.clone()
-            let body_id = g.prog.modules[m].parsed.fuzzes[fi].body
-            let np = g.prog.modules[m].parsed.fuzzes[fi].params.len()
-            let pnames = Vec.with_capacity<str>(np)
-            let ptys = Vec.with_capacity<u32>(np)
-            for pi in 0..np {
-                pnames.push(g.prog.modules[m].parsed.fuzzes[fi].params[pi].name.clone())
-                ptys.push(g.prog.modules[m].fuzz_param_tys[fi][pi])
-            }
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            g.env = Vec.with_capacity<EnvEntry>(32)
-            g.fused_query_count = 0u32
-            g.hoisted_array_count = 0u32
-            g.hoisted_seq = 0u32
-            g.hoisted_arrays.clear()
-            g.hoisted_exprs.clear()
-            g.fuzz_mode = true
-            for pi in 0..np {
-                g.push_var(pnames[pi].clone(), ptys[pi], .RawData)
-            }
-            let (body_t, _) = g.emit_expr(body_id)?
-            g.pop_vars(np)
-            g.fuzz_mode = false
-            let lam = body_t
-            for _ in 0..np {
-                lam = g.ast.add_lam(lam)
-            }
-            g.ast.root = lam
-            let ast_out = move g.ast
-            let arena_out = move g.arena
-            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
-            g.arena = uplc.VmArena.new()
-            let art = finalize_artifact(fname, move ast_out, move arena_out, opts, g.fused_query_count, g.hoisted_array_count)?
+            let fname = s.g.prog.modules[m].parsed.fuzzes[fi].name.clone()
+            let (pnames, ptys, ast_out, arena_out) = s.g.emit_fuzz_item(m, fi)?
+            let art = finalize_artifact(fname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count)?
             out.push(CompiledFuzz {
                 artifact: art,
                 param_names: pnames,
@@ -12034,7 +12018,11 @@ pub fn compile_all_fuzzes(
             })
         }
     }
-    let types = move g.prog.types
-    (types, out)
+    out
+}
+
+/// End the session, keeping the type arena (fuzz input generation interns types).
+pub fn TestSession.into_types(move s: TestSession) -> TypeArena {
+    move s.g.prog.types
 }
 

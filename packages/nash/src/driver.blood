@@ -87,40 +87,6 @@ pub fn check_sources(units: [SourceUnit]) -> CheckedProgram fails { CompileError
     check_modules(move mods)?
 }
 
-/// Typecheck and run smart-contract query lints on a single Nash source string.
-pub fn lint_source(src: str) -> Vec<Diag> fails { CompileError } {
-    let prog = check_source(src)?
-    lint_program(prog)
-}
-
-/// Typecheck and run smart-contract query lints across multiple Nash modules.
-pub fn lint_sources(units: [SourceUnit]) -> Vec<Diag> fails { CompileError } {
-    let prog = check_sources(units)?
-    lint_program(prog)
-}
-
-/// Compile every `script` in a single Nash source string to UPLC 1.2 + Flat bytes.
-pub fn compile_source_scripts(src: str, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
-    let prog = check_source(src)?
-    compile_all_scripts(move prog, opts)?
-}
-
-/// Compile every `script` across multiple Nash modules to UPLC 1.2 + Flat bytes.
-pub fn compile_sources_scripts(units: [SourceUnit], opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
-    let prog = check_sources(units)?
-    compile_all_scripts(move prog, opts)?
-}
-
-/// Compile every `script` across multiple Nash modules backed by `.nash/store.db` (`bsqlite`).
-pub fn compile_sources_scripts_cached(
-    units: [SourceUnit],
-    opts: CodegenOpts,
-    mut store: ContentStore,
-) -> Vec<CompiledArtifact> needs { std.sys.Fs } fails { CompileError } {
-    let prog = check_sources(units)?
-    compile_all_scripts_cached(move prog, opts, mut store)?
-}
-
 /// Default Plutus V4 (Dijkstra) execution budget (mainnet per-tx cap: 10B CPU / 14M Mem).
 pub fn default_eval_budget() -> uplc.ExBudget {
     uplc.ExBudget { cpu: 10_000_000_000i64, mem: 14_000_000i64 }
@@ -546,34 +512,12 @@ priv fn execute_compiled_tests(compiled: [CompiledTest], profile_constraints: bo
     results
 }
 
-/// Compile and execute all `test "..."` declarations in a single Nash source string.
-pub fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
-    let units = Vec.with_capacity<SourceUnit>(1)
-    units.push(SourceUnit { module_path: "~", src: src.clone() })
-    run_sources_tests(units, opts)?
-}
-
-/// Compile and execute all `test "..."` declarations across multiple Nash modules.
-pub fn run_sources_tests(units: [SourceUnit], opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
-    let prog = check_sources(units)?
-    let compiled = compile_all_tests(move prog, opts)?
-    execute_compiled_tests(compiled, opts.profile_constraints)
-}
-
-/// Compile and execute all `test "..."` declarations backed by `.nash/store.db`:
-/// - Cache hit on `(test_name, semantic_hash, profile, release)` skips VM execution!
-/// - Cache miss records the run and computes live `delta: cpu ..., mem ..., size ...` vs previous run!
-/// - When `opts.profile_constraints` is true, bypasses the cache so live per-constraint ExBudget spans are collected.
-pub fn run_sources_tests_cached(
-    units: [SourceUnit],
+/// Execute compiled tests through `.nash/store.db`: cache hits skip the VM, misses record the run.
+priv fn execute_compiled_tests_cached(
+    compiled: [CompiledTest],
     opts: CodegenOpts,
     mut store: ContentStore,
 ) -> Vec<TestRunResult> needs { std.sys.Fs } fails { CompileError } {
-    if opts.profile_constraints {
-        return run_sources_tests(units, opts)?
-    }
-    let prog = check_sources(units)?
-    let compiled = compile_all_tests_cached(move prog, opts, mut store)?
     let results = Vec.with_capacity<TestRunResult>(compiled.len())
 
     for i in 0..compiled.len() {
@@ -665,26 +609,43 @@ priv fn execute_compiled_fuzzes(
     out
 }
 
-/// Compile and run all `fuzz` properties in a single Nash source string.
-pub fn run_source_fuzzes(
-    src: str,
-    opts: CodegenOpts,
+/// Run all tests, then all fuzzes, of an already-checked program through one shared codegen
+/// session (tests use the content store unless `test_opts.profile_constraints` is set).
+pub fn run_checked_tests_and_fuzzes(
+    move prog: CheckedProgram,
+    test_opts: CodegenOpts,
+    fuzz_opts: CodegenOpts,
     cfg: FuzzConfig,
-) -> Vec<FuzzRunResult> fails { CompileError } {
-    let prog = check_source(src)?
-    let (types, compiled) = compile_all_fuzzes(move prog, opts)?
-    execute_compiled_fuzzes(mut types, compiled, cfg)
+    mut store: ContentStore,
+) -> (Vec<TestRunResult>, Vec<FuzzRunResult>) needs { std.sys.Fs } fails { CompileError } {
+    let sess = TestSession.new(move prog, test_opts)
+    let t_res = if test_opts.profile_constraints {
+        let compiled = sess.compile_tests(test_opts)?
+        execute_compiled_tests(compiled, true)
+    } else {
+        let compiled = sess.compile_tests_cached(test_opts, mut store)?
+        execute_compiled_tests_cached(compiled, test_opts, mut store)?
+    }
+    let f_compiled = sess.compile_fuzzes(fuzz_opts)?
+    let types = sess.into_types()
+    let f_res = execute_compiled_fuzzes(mut types, f_compiled, cfg)
+    (t_res, f_res)
 }
 
-/// Compile and run all `fuzz` properties across multiple Nash modules.
-pub fn run_sources_fuzzes(
-    units: [SourceUnit],
-    opts: CodegenOpts,
+/// Run all tests, then all fuzzes, of an already-checked program without a content store.
+pub fn run_checked_tests_and_fuzzes_uncached(
+    move prog: CheckedProgram,
+    test_opts: CodegenOpts,
+    fuzz_opts: CodegenOpts,
     cfg: FuzzConfig,
-) -> Vec<FuzzRunResult> fails { CompileError } {
-    let prog = check_sources(units)?
-    let (types, compiled) = compile_all_fuzzes(move prog, opts)?
-    execute_compiled_fuzzes(mut types, compiled, cfg)
+) -> (Vec<TestRunResult>, Vec<FuzzRunResult>) fails { CompileError } {
+    let sess = TestSession.new(move prog, test_opts)
+    let compiled = sess.compile_tests(test_opts)?
+    let t_res = execute_compiled_tests(compiled, test_opts.profile_constraints)
+    let f_compiled = sess.compile_fuzzes(fuzz_opts)?
+    let types = sess.into_types()
+    let f_res = execute_compiled_fuzzes(mut types, f_compiled, cfg)
+    (t_res, f_res)
 }
 
 // ---------------------------------------------------------------------------

@@ -321,24 +321,6 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v
 }
 
-/// Look up a bundled stdlib function by `(module_path, fn_name)`.
-pub fn lookup_stdlib_fn(module: str, name: str) -> Option<StdFnSpec> {
-    let all = bundled_stdlib_specs()
-    for i in 0..all.len() {
-        if all[i].module == module && all[i].name == name {
-            return .Some(StdFnSpec {
-                module: all[i].module.clone(),
-                name: all[i].name.clone(),
-                param_codes: all[i].param_codes.clone(),
-                ret_code: all[i].ret_code.clone(),
-                failable: all[i].failable,
-                lower: all[i].lower,
-            })
-        }
-    }
-    .None
-}
-
 /// Return the embedded Nash source for bundled stdlib modules written in Nash itself.
 /// Provides granular Plutus V3/V4 Cardano modules (`cardano/address`, `cardano/assets`,
 /// `cardano/certificate`, `cardano/context`, `cardano/governance`, `cardano/interval`,

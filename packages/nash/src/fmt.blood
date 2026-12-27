@@ -589,7 +589,8 @@ pub fn format_source(src: str) -> str fails { CompileError } {
 
     let out = ""
     for li in 0..final_lines.len() {
-        out = "${out}${final_lines[li]}\n"
+        out.push(final_lines[li])
+        out.push("\n")
     }
     out
 }

@@ -4,47 +4,16 @@ namespace nash
 /// open so compiler upgrades cleanly wipe and rebuild stale caches.
 pub const STORE_SCHEMA_VERSION: str = "nash-v4-uplc12"
 
-priv fn hex_digit_str(nibble: u8) -> str {
-    match nibble {
-        0 => "0"
-        1 => "1"
-        2 => "2"
-        3 => "3"
-        4 => "4"
-        5 => "5"
-        6 => "6"
-        7 => "7"
-        8 => "8"
-        9 => "9"
-        10 => "a"
-        11 => "b"
-        12 => "c"
-        13 => "d"
-        14 => "e"
-        _ => "f"
-    }
-}
-
 /// Format raw bytes as lowercase hex string.
 pub fn bytes_to_hex(data: [u8]) -> str {
-    let out = ""
-    for i in 0..data.len() {
-        let b = data[i]
-        out.push(hex_digit_str((b >> 4u8) & 0x0Fu8))
-        out.push(hex_digit_str(b & 0x0Fu8))
-    }
-    out
+    std.enc.hex_str(data)
 }
 
 /// Compute a 32-byte BLAKE2b-256 digest as a 64-character lowercase hex string.
 pub fn blake2b_256_hex(data: [u8]) -> str {
     provide { uplc.PureCrypto } {
         let digest = uplc.Crypto.blake2b_256(data)
-        let v = Vec.with_capacity<u8>(32)
-        for i in 0..32 {
-            v.push(digest[i])
-        }
-        bytes_to_hex(v)
+        std.enc.hex_str(digest)
     }
 }
 
@@ -52,11 +21,7 @@ pub fn blake2b_256_hex(data: [u8]) -> str {
 pub fn blake2b_224_hex(data: [u8]) -> str {
     provide { uplc.PureCrypto } {
         let digest = uplc.Crypto.blake2b_224(data)
-        let v = Vec.with_capacity<u8>(28)
-        for i in 0..28 {
-            v.push(digest[i])
-        }
-        bytes_to_hex(v)
+        std.enc.hex_str(digest)
     }
 }
 
@@ -67,11 +32,10 @@ pub fn semantic_hash_ast(ast: uplc.ProgramAst, mut arena: uplc.VmArena) -> str f
     let raw_flat = uplc.flat_encode(ast, mut arena) catch {
         _ => fail .Error(Diag.new(Span.empty(), "failed to encode canonical IR for semantic hashing").with_code("nash::codegen::hash_encode_failed"))
     }
-    let tag = std.bytes.of_str(STORE_SCHEMA_VERSION)
-    let buf = Vec.with_capacity<u8>(tag.len() + 1u64 + raw_flat.len())
-    for i in 0..tag.len() { buf.push(tag[i]) }
+    let buf = Vec.with_capacity<u8>(STORE_SCHEMA_VERSION.len() + 1u64 + raw_flat.len())
+    buf.push_str(STORE_SCHEMA_VERSION)
     buf.push(0u8)
-    for i in 0..raw_flat.len() { buf.push(raw_flat[i]) }
+    buf.append_move(move raw_flat)
     blake2b_256_hex(buf)
 }
 

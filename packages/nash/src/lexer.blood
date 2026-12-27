@@ -43,41 +43,78 @@ pub fn hex_nibble(c: u8) -> u8 {
     c - 65u8 + 10u8
 }
 
+/// Classify a lower-case identifier slice as a keyword (dispatching on length and first byte so
+/// ordinary identifiers are rejected with at most a couple of byte compares).
 priv fn keyword_kind(s: str) -> u8 {
-    if s == "import" { return TK_KW_IMPORT }
-    if s == "pub" { return TK_KW_PUB }
-    if s == "as" { return TK_KW_AS }
-    if s == "type" { return TK_KW_TYPE }
-    if s == "distinct" { return TK_KW_DISTINCT }
-    if s == "const" { return TK_KW_CONST }
-    if s == "fn" { return TK_KW_FN }
-    if s == "script" { return TK_KW_SCRIPT }
-    if s == "test" { return TK_KW_TEST }
-    if s == "fuzz" { return TK_KW_FUZZ }
-    if s == "let" { return TK_KW_LET }
-    if s == "assert" { return TK_KW_ASSERT }
-    if s == "match" { return TK_KW_MATCH }
-    if s == "if" { return TK_KW_IF }
-    if s == "else" { return TK_KW_ELSE }
-    if s == "and" { return TK_KW_AND }
-    if s == "or" { return TK_KW_OR }
-    if s == "not" { return TK_KW_NOT }
-    if s == "in" { return TK_KW_IN }
-    if s == "true" { return TK_KW_TRUE }
-    if s == "false" { return TK_KW_FALSE }
-    if s == "some" { return TK_KW_SOME }
-    if s == "only" { return TK_KW_ONLY }
-    if s == "all" { return TK_KW_ALL }
-    if s == "none" { return TK_KW_NONE }
-    if s == "sum" { return TK_KW_SUM }
-    if s == "count" { return TK_KW_COUNT }
-    if s == "fold" { return TK_KW_FOLD }
-    if s == "for" { return TK_KW_FOR }
-    if s == "by" { return TK_KW_BY }
-    if s == "where" { return TK_KW_WHERE }
-    if s == "with" { return TK_KW_WITH }
-    if s == "assume" { return TK_KW_ASSUME }
-    if s == "_" { return TK_UNDERSCORE }
+    let w = std.bytes.of_str(s)
+    let n = w.len()
+    if n == 0u64 || n > 8u64 {
+        return TK_LOWER_IDENT
+    }
+    let c0 = w[0]
+    if n == 1u64 {
+        return if c0 == 95u8 { TK_UNDERSCORE } else { TK_LOWER_IDENT }
+    }
+    if n == 2u64 {
+        if s == "as" { return TK_KW_AS }
+        if s == "fn" { return TK_KW_FN }
+        if s == "if" { return TK_KW_IF }
+        if s == "or" { return TK_KW_OR }
+        if s == "in" { return TK_KW_IN }
+        if s == "by" { return TK_KW_BY }
+        return TK_LOWER_IDENT
+    }
+    if n == 3u64 {
+        if c0 == 112u8 && s == "pub" { return TK_KW_PUB }
+        if c0 == 108u8 && s == "let" { return TK_KW_LET }
+        if c0 == 97u8 {
+            if s == "and" { return TK_KW_AND }
+            if s == "all" { return TK_KW_ALL }
+        }
+        if c0 == 110u8 && s == "not" { return TK_KW_NOT }
+        if c0 == 115u8 && s == "sum" { return TK_KW_SUM }
+        if c0 == 102u8 && s == "for" { return TK_KW_FOR }
+        return TK_LOWER_IDENT
+    }
+    if n == 4u64 {
+        if c0 == 116u8 {
+            if s == "type" { return TK_KW_TYPE }
+            if s == "test" { return TK_KW_TEST }
+            if s == "true" { return TK_KW_TRUE }
+        }
+        if c0 == 102u8 {
+            if s == "fuzz" { return TK_KW_FUZZ }
+            if s == "fold" { return TK_KW_FOLD }
+        }
+        if c0 == 101u8 && s == "else" { return TK_KW_ELSE }
+        if c0 == 115u8 && s == "some" { return TK_KW_SOME }
+        if c0 == 111u8 && s == "only" { return TK_KW_ONLY }
+        if c0 == 110u8 && s == "none" { return TK_KW_NONE }
+        if c0 == 119u8 && s == "with" { return TK_KW_WITH }
+        return TK_LOWER_IDENT
+    }
+    if n == 5u64 {
+        if c0 == 99u8 {
+            if s == "const" { return TK_KW_CONST }
+            if s == "count" { return TK_KW_COUNT }
+        }
+        if c0 == 109u8 && s == "match" { return TK_KW_MATCH }
+        if c0 == 102u8 && s == "false" { return TK_KW_FALSE }
+        if c0 == 119u8 && s == "where" { return TK_KW_WHERE }
+        return TK_LOWER_IDENT
+    }
+    if n == 6u64 {
+        if c0 == 105u8 && s == "import" { return TK_KW_IMPORT }
+        if c0 == 115u8 && s == "script" { return TK_KW_SCRIPT }
+        if c0 == 97u8 {
+            if s == "assert" { return TK_KW_ASSERT }
+            if s == "assume" { return TK_KW_ASSUME }
+        }
+        return TK_LOWER_IDENT
+    }
+    if n == 8u64 && c0 == 100u8 && s == "distinct" {
+        return TK_KW_DISTINCT
+    }
     TK_LOWER_IDENT
 }
 
@@ -93,15 +130,10 @@ priv fn push_tok(mut toks: Vec<Token>, kind: u8, off: u64, len: u64, line: u32, 
     })
 }
 
-/// Extract the exact source slice for a token.
+/// Extract the exact source slice for a token (owned copy, for names stored in the AST).
 pub fn token_text(src: str, tok: Token) -> str {
-    let bytes = std.bytes.of_str(src)
     let start = tok.off.to_u64()
     let end = start + tok.len.to_u64()
-    let sub = Vec.with_capacity<u8>(end - start)
-    for i in start..end {
-        sub.push(bytes[i])
-    }
     src[start..end].clone()
 }
 
@@ -432,12 +464,7 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
                 i += 1u64
                 col += 1u32
             }
-            let sub = Vec.with_capacity<u8>(i - start)
-            for k in start..i {
-                sub.push(bytes[k])
-            }
-            let word = src[start..i].clone()
-            let kk = keyword_kind(word)
+            let kk = keyword_kind(src[start..i])
             push_tok(mut toks, kk, start, i - start, line, start_col)
             continue
         }

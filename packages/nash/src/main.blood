@@ -363,12 +363,12 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let warns = lint_source(src) catch {
+                let prog = check_source(src) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
-                emit_file_warnings(warns.view_of(), path, src, quiet)
+                emit_file_warnings(lint_program(prog).view_of(), path, src, quiet)
                 if semantic_hash {
-                    let arts = compile_source_scripts(src, opts) catch {
+                    let arts = compile_all_scripts(move prog, opts) catch {
                         CompileError.Error(d) => return report_file_err(d, path, src)
                     }
                     for k in 0..arts.len() {
@@ -381,12 +381,12 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
-            let warns = lint_sources(units) catch {
+            let prog = check_sources(units) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
-            emit_units_warnings(warns.view_of(), units, quiet)
+            emit_units_warnings(lint_program(prog).view_of(), units, quiet)
             if semantic_hash {
-                let arts = compile_sources_scripts(units, opts) catch {
+                let arts = compile_all_scripts(move prog, opts) catch {
                     CompileError.Error(d) => return report_units_err(d, units)
                 }
                 for k in 0..arts.len() {
@@ -402,11 +402,11 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let warns = lint_source(src) catch {
+                let prog = check_source(src) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
-                emit_file_warnings(warns.view_of(), path, src, quiet)
-                let arts = compile_source_scripts(src, opts) catch {
+                emit_file_warnings(lint_program(prog).view_of(), path, src, quiet)
+                let arts = compile_all_scripts(move prog, opts) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
                 emit_build_artifacts(arts)
@@ -414,13 +414,13 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
-            let warns = lint_sources(units) catch {
+            let prog = check_sources(units) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
-            emit_units_warnings(warns.view_of(), units, quiet)
+            emit_units_warnings(lint_program(prog).view_of(), units, quiet)
             let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let arts = compile_sources_scripts_cached(units, opts, mut store) catch {
+            let arts = compile_all_scripts_cached(move prog, opts, mut store) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
             let _ = store.prune_scripts(256i64) catch {
@@ -437,14 +437,11 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
                 let base_opts = make_opts(release, no_opt, optimize, .Balanced)
                 let test_opts = base_opts
                 test_opts.profile_constraints = profile
-                let warns = lint_source(src) catch {
+                let prog = check_source(src) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
-                emit_file_warnings(warns.view_of(), path, src, quiet)
-                let t_res = run_source_tests(src, test_opts) catch {
-                    CompileError.Error(d) => return report_file_err(d, path, src)
-                }
-                let f_res = run_source_fuzzes(src, base_opts, fcfg) catch {
+                emit_file_warnings(lint_program(prog).view_of(), path, src, quiet)
+                let (t_res, f_res) = run_checked_tests_and_fuzzes_uncached(move prog, test_opts, base_opts, fcfg) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
                 return emit_test_and_fuzz_results(t_res, f_res)
@@ -453,16 +450,13 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             let base_opts = make_opts(release, no_opt, optimize, cfg.optimize)
             let test_opts = base_opts
             test_opts.profile_constraints = profile
-            let warns = lint_sources(units) catch {
+            let prog = check_sources(units) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
-            emit_units_warnings(warns.view_of(), units, quiet)
+            emit_units_warnings(lint_program(prog).view_of(), units, quiet)
             let store = open_project_store(path, no_cache || profile) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let t_res = run_sources_tests_cached(units, test_opts, mut store) catch {
-                CompileError.Error(d) => return report_units_err(d, units)
-            }
-            let f_res = run_sources_fuzzes(units, base_opts, fcfg) catch {
+            let (t_res, f_res) = run_checked_tests_and_fuzzes(move prog, test_opts, base_opts, fcfg, mut store) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
             emit_test_and_fuzz_results(t_res, f_res)
