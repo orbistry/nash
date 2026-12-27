@@ -51,33 +51,66 @@ priv struct Checker {
     pub modules: Vec<CheckedModule>,
     pub cur_mod: u64,
     pub allow_fail: bool,
-    pub scopes: Vec<Vec<LocalBinding>>,
+    /// Flat local bindings of all open scopes (innermost last); `scope_marks[k]` is the length
+    /// of `locals` when scope `k` was opened, so closing a scope is a `truncate`.
+    pub locals: Vec<LocalBinding>,
+    pub scope_marks: Vec<u64>,
+    /// `pair_key(module_path, name)` -> first matching index in `types.defs` / `stdlib`
+    /// (verified on hit; a hash collision falls back to the linear scan).
+    pub type_def_index: Map<u64, u32>,
+    pub stdlib_index: Map<u64, u32>,
+}
+
+/// FNV-1a over `a`, a `0xFF` separator (never valid UTF-8), then `b`.
+priv fn pair_key(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..ab.len() {
+        h = (h ^ ab[i].to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    h = (h ^ 0xFFu64).wrapping_mul(0x100000001b3u64)
+    for i in 0..bb.len() {
+        h = (h ^ bb[i].to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+/// Record `i` under `k` unless an earlier index already owns the key.
+priv fn index_first(mut idx: Map<u64, u32>, k: u64, i: u32) {
+    if !idx.contains(k) {
+        idx.insert(k, i)
+    }
+}
+
+priv fn build_stdlib_index(specs: [StdFnSpec]) -> Map<u64, u32> {
+    let idx = Map.with_capacity<u64, u32>(specs.len())
+    for i in 0..specs.len() {
+        index_first(mut idx, pair_key(specs[i].module, specs[i].name), i.to_u32())
+    }
+    idx
 }
 
 priv fn Checker.push_scope(mut c: Checker) {
-    c.scopes.push(Vec.new<LocalBinding>())
+    c.scope_marks.push(c.locals.len())
 }
 
 priv fn Checker.pop_scope(mut c: Checker) {
-    let _ = c.scopes.pop() catch { NotFound => Vec.new<LocalBinding>() }
+    let mark = c.scope_marks.pop() catch { NotFound => c.locals.len() }
+    c.locals.truncate(mark)
 }
 
 priv fn Checker.bind(mut c: Checker, name: str, ty: u32) {
-    let top = c.scopes.len() - 1u64
-    c.scopes[top].push(LocalBinding { name: name.clone(), ty })
+    c.locals.push(LocalBinding { name: name.clone(), ty })
 }
 
 priv fn Checker.lookup_local(c: Checker, name: str) -> Option<u32> {
-    let i = c.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let sc = c.scopes[i].view_of()
-        let j = sc.len()
-        while j > 0u64 {
-            j -= 1u64
-            if sc[j].name == name {
-                return .Some(sc[j].ty)
-            }
+    let ls = c.locals.view_of()
+    let j = ls.len()
+    while j > 0u64 {
+        j -= 1u64
+        if ls[j].name == name {
+            return .Some(ls[j].ty)
         }
     }
     .None
@@ -177,6 +210,14 @@ priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32, tv
 }
 
 priv fn Checker.find_stdlib_index(c: Checker, mod_path: str, name: str) -> Option<u32> {
+    match c.stdlib_index.get_cloned(pair_key(mod_path, name)) {
+        .Some(i) => {
+            if c.stdlib[i.to_u64()].module == mod_path && c.stdlib[i.to_u64()].name == name {
+                return .Some(i)
+            }
+        }
+        .None => return .None
+    }
     for i in 0..c.stdlib.len() {
         if c.stdlib[i].module == mod_path && c.stdlib[i].name == name {
             return .Some(i.to_u32())
@@ -214,6 +255,14 @@ priv fn Checker.find_module_by_path(c: Checker, path: str) -> Option<u64> {
 
 /// Find a resolved type definition by `(module_path, type_name)`.
 priv fn Checker.find_type_def(c: Checker, mod_path: str, name: str) -> Option<u32> {
+    match c.type_def_index.get_cloned(pair_key(mod_path, name)) {
+        .Some(i) => {
+            if c.types.defs[i.to_u64()].module_path == mod_path && c.types.defs[i.to_u64()].name == name {
+                return .Some(i)
+            }
+        }
+        .None => return .None
+    }
     for i in 0..c.types.defs.len() {
         if c.types.defs[i].module_path == mod_path && c.types.defs[i].name == name {
             return .Some(i.to_u32())
@@ -747,13 +796,18 @@ pub fn check_modules(move parsed_mods: Vec<ParsedModule>) -> CheckedProgram fail
         idx += 1u64
     }
 
+    let specs = bundled_stdlib_specs()
+    let stdlib_index = build_stdlib_index(specs.view_of())
     let c = Checker {
         types: TypeArena.new(),
-        stdlib: bundled_stdlib_specs(),
+        stdlib: specs,
         modules: checked,
         cur_mod: 0u64,
         allow_fail: false,
-        scopes: Vec.new<Vec<LocalBinding>>(),
+        locals: Vec.with_capacity<LocalBinding>(32),
+        scope_marks: Vec.with_capacity<u64>(16),
+        type_def_index: Map.new<u64, u32>(),
+        stdlib_index,
     }
 
     // Pass 1: Resolve 3-root imports & register all type headers
@@ -1091,6 +1145,7 @@ priv fn Checker.register_type_headers(mut c: Checker) {
                 tps.push(c.modules[m].parsed.types[ti].type_params[k].clone())
             }
             let did = c.types.defs.len().to_u32()
+            index_first(mut c.type_def_index, pair_key(mpath, tname), did)
             c.types.defs.push(ResolvedTypeDef {
                 id: did,
                 module_path: mpath.clone(),
