@@ -71,10 +71,7 @@ pub layer PureCrypto: Crypto {
     }
 
     fn verify_ed25519(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool {
-        if sig.len() != 64u64 {
-            return false
-        }
-        std.crypto.ed25519_verify_bytes(pk, msg, sig) is .Valid
+        ed25519_verify_cardano(pk, msg, sig)
     }
 
     fn verify_ecdsa_secp256k1(vk: [u8], msg_hash: [u8], sig: [u8]) -> Option<bool> {
