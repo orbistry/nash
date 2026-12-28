@@ -1550,13 +1550,15 @@ pub fn Codegen.nash_ty_to_uplc_ty(mut g: Codegen, ty: u32, elem_is_data: bool) -
         .BlsG2 => uplc.TY_BLS_G2
         .BlsMl => uplc.TY_BLS_ML
         .List(e) => {
-            let ue = g.nash_ty_to_uplc_ty(e, false)
+            let ue = g.nash_ty_to_uplc_ty(e, g.is_data_elem_ty(e))
             g.arena.types.intern_list(ue)
         }
         .Pair(a, b) => {
-            let ua = g.nash_ty_to_uplc_ty(a, false)
-            let ub = g.nash_ty_to_uplc_ty(b, false)
-            g.arena.types.intern_pair(ua, ub)
+            if g.is_data_ty(a) && g.is_data_ty(b) {
+                g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+            } else {
+                uplc.TY_DATA
+            }
         }
         .Map(_, _) => {
             let p = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
