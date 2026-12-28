@@ -200,6 +200,68 @@ pub fn Codegen.after_decode_outer_repr(g: Codegen, ty: u32, repr: ValRepr) -> Va
     }
 }
 
+priv fn Codegen.ty_size(g: Codegen, ty: u32) -> u64 {
+    match g.prog.types.ty(g.prog.types.resolve(ty)) {
+        .List(e) | .Option(e) | .Array(e) => 1u64 + g.ty_size(e)
+        .Pair(a, b) | .Map(a, b) => 1u64 + g.ty_size(a) + g.ty_size(b)
+        .Named(_, args) => {
+            let n: u64 = 1u64
+            for i in 0..args.len() { n += g.ty_size(g.prog.types.arg(args, i)) }
+            n
+        }
+        _ => 1u64
+    }
+}
+
+/// True if DFS ancestor stack `seen` already contains `did` at a smaller size (non-regular growth) or deep repetition.
+priv fn Codegen.seen_growing_did(g: Codegen, seen: [u32], did: u32, u: u32) -> bool {
+    let sz = g.ty_size(u)
+    let same: u64 = 0u64
+    for i in 0..seen.len() {
+        match g.prog.types.ty(seen[i]) {
+            .Named(d, _) if d == did => {
+                if sz > g.ty_size(seen[i]) { return true }
+                same += 1u64
+            }
+            _ => {}
+        }
+    }
+    same >= 8u64
+}
+
+priv fn Codegen.ty_has_non_regular(mut g: Codegen, ty: u32, mut seen: Vec<u32>) -> bool {
+    let u = g.concrete_ty(ty)
+    match g.prog.types.ty(u) {
+        .List(e) | .Option(e) | .Array(e) => g.ty_has_non_regular(e, mut seen)
+        .Pair(a, b) | .Map(a, b) => g.ty_has_non_regular(a, mut seen) || g.ty_has_non_regular(b, mut seen)
+        .Named(did, args) => {
+            if visited_contains(seen.view_of(), u) { return false }
+            if g.seen_growing_did(seen.view_of(), did, u) { return true }
+            seen.push(u)
+            let targs = g.named_targs(args)
+            let ftys = g.def_all_inst_field_tys(did, targs.view_of())
+            let bad = for i in 0..ftys.len() {
+                if g.ty_has_non_regular(ftys[i], mut seen) { break true }
+            } else { false }
+            seen.truncate(seen.len() - 1u64)
+            bad
+        }
+        _ => false
+    }
+}
+
+pub fn Codegen.reject_non_regular_ty(mut g: Codegen, ty: u32, span: Span) fails { CompileError } {
+    let seen = Vec.new<u32>()
+    if g.ty_has_non_regular(ty, mut seen) {
+        fail diag_err(
+            span,
+            "nash::codegen::non_regular_type",
+            "codegen: non-regular recursive type cannot cross a Data boundary",
+            "recursive generic types whose type arguments grow at each step cannot be encoded or decoded as CBOR Data",
+        )
+    }
+}
+
 priv fn Codegen.ty_encodable(mut g: Codegen, ty: u32, mut seen: Vec<u32>) -> bool {
     let u = g.concrete_ty(ty)
     match g.prog.types.ty(u) {
@@ -207,18 +269,24 @@ priv fn Codegen.ty_encodable(mut g: Codegen, ty: u32, mut seen: Vec<u32>) -> boo
         .List(e) | .Option(e) => g.ty_encodable(e, mut seen)
         .Pair(a, b) => g.ty_encodable(a, mut seen) && g.ty_encodable(b, mut seen)
         .Named(did, args) => {
-            if visited_contains(seen.view_of(), u) || seen.len() >= 64u64 {
+            if visited_contains(seen.view_of(), u) {
                 return true
+            }
+            if g.seen_growing_did(seen.view_of(), did, u) {
+                return false
             }
             seen.push(u)
             let targs = g.named_targs(args)
             let ftys = g.def_all_inst_field_tys(did, targs.view_of())
-            for i in 0..ftys.len() {
+            let ok = for i in 0..ftys.len() {
                 if !g.ty_encodable(ftys[i], mut seen) {
-                    return false
+                    break false
                 }
+            } else {
+                true
             }
-            true
+            seen.truncate(seen.len() - 1u64)
+            ok
         }
         _ => true
     }
@@ -235,18 +303,21 @@ priv fn Codegen.ty_embeds(mut g: Codegen, ty: u32, target: u32, mut seen: Vec<u3
             if u == target {
                 return true
             }
-            if visited_contains(seen.view_of(), u) || seen.len() >= 64u64 {
+            if visited_contains(seen.view_of(), u) || g.seen_growing_did(seen.view_of(), did, u) {
                 return false
             }
             seen.push(u)
             let targs = g.named_targs(args)
             let ftys = g.def_all_inst_field_tys(did, targs.view_of())
-            for i in 0..ftys.len() {
+            let found = for i in 0..ftys.len() {
                 if g.ty_embeds(ftys[i], target, mut seen) {
-                    return true
+                    break true
                 }
+            } else {
+                false
             }
-            false
+            seen.truncate(seen.len() - 1u64)
+            found
         }
         _ => false
     }
@@ -476,6 +547,10 @@ priv fn Codegen.emit_named_to_native(mut g: Codegen, term: u32, u: u32, did: u32
         .Some(f) => return g.ast.add_apply(g.ast.add_apply(g.env_var(f), g.env_var(f)), term)
         .None => {}
     }
+    let seen_nr = Vec.new<u32>()
+    if g.ty_has_non_regular(u, mut seen_nr) {
+        return g.emit_fail("non-regular recursive type cannot be decoded from Data")
+    }
     let cyclic = g.ty_is_cyclic(u)
     let lvl = std.text.show(g.env.len())
     let fn_name = "__dnf_${lvl}"
@@ -590,32 +665,11 @@ priv fn Codegen.emit_opt_to_native(mut g: Codegen, term: u32, inner_ty: u32, opt
 }
 
 pub fn Codegen.emit_cb_arg(mut g: Codegen, v: RVal) -> u32 {
-    let d = g.decode_outer(v)
-    if d.repr == .RawData {
-        let eu = g.prog.types.underlying(d.ty)
-        match g.prog.types.ty(eu) {
-            .Option(inner_ty) => return g.emit_opt_to_native(d.term, inner_ty, ValRepr.RawData)
-            .Pair(a_ty, b_ty) => return g.emit_pair_to_native(d.term, a_ty, b_ty, ValRepr.RawData)
-            _ => {}
-        }
-    }
-    d.term
+    g.decode_outer(v).term
 }
 
 pub fn Codegen.cb_arg_result_repr(g: Codegen, elem_ty: u32, elem_repr: ValRepr) -> ValRepr {
-    if elem_repr == .RawData {
-        let eu = g.prog.types.underlying(elem_ty)
-        return match g.prog.types.ty(eu) {
-            .Int | .Bytes | .String | .Bool | .Value | .Array(_) | .Unit | .Option(_) | .Pair(_, _) => ValRepr.Native
-            .List(_) => ValRepr.DataElemList
-            .Map(_, _) => ValRepr.DataPairList
-            _ => ValRepr.RawData
-        }
-    }
-    if elem_repr == .DataElemList || elem_repr == .DataPairList {
-        return elem_repr
-    }
-    g.canonical_repr(elem_ty)
+    g.after_decode_outer_repr(elem_ty, elem_repr)
 }
 
 /// Encode `v` into CBOR `Data`, emitting a fixpoint keyed by concrete `u` for cyclic types.
@@ -633,6 +687,7 @@ pub fn Codegen.to_data(mut g: Codegen, v: RVal) -> u32 fails { CompileError } {
                 .Some(f) => return g.ast.add_apply(g.ast.add_apply(g.env_var(f), g.env_var(f)), v.term)
                 .None => {}
             }
+            g.reject_non_regular_ty(u, Span.empty())?
             if g.ty_is_cyclic(u) {
                 let fn_name = "__enf_${std.text.show(g.env.len())}"
                 g.push_var(fn_name, TY_NASH_UNIT, .Native)
@@ -1321,7 +1376,8 @@ pub fn Codegen.emit_rec_callback(
     fn_ty: u32,
     ptys: [u32],
     reprs: [ValRepr],
-) -> u32 fails { CompileError } {
+    raw_ret: bool,
+) -> RVal fails { CompileError } {
     let lvl = std.text.show(g.env.len())
     let np = ptys.len()
     let ret_ty = g.fn_ret_ty(fn_ty)
@@ -1333,12 +1389,17 @@ pub fn Codegen.emit_rec_callback(
         args.push(RVal.new(g.env_var("__rcb_${lvl}_${std.text.show(k)}"), ptys[k], reprs[k]))
     }
     let call_v = g.emit_rec_fn_call(target_mod, fn_idx, args.view_of(), ret_ty)?
-    let body = g.to_canon(call_v)
+    let (body, out_r) = if raw_ret {
+        let d = g.decode_outer(call_v)
+        (d.term, d.repr)
+    } else {
+        (g.to_canon(call_v), g.canonical_repr(ret_ty))
+    }
     g.pop_vars(np)
     for _ in 0..np {
         body = g.ast.add_lam(body)
     }
-    body
+    RVal.new(body, ret_ty, out_r)
 }
 
 pub fn Codegen.adapt_callbacks(

@@ -2012,6 +2012,7 @@ priv fn Codegen.emit_bind_typed_data(
     err_msg: str,
     mode: DecodeMode,
 ) -> (u32, ValRepr) fails { CompileError } {
+    g.reject_non_regular_ty(target_ty, Span.empty())?
     let is_cps = fail_var != ""
     let tu = g.prog.types.underlying(target_ty)
     let lvl = std.text.show(g.env.len())
@@ -2308,6 +2309,7 @@ priv fn Codegen.emit_pat_work(
                 return g.emit_bind_typed_data(bname, target_ty, scrut_var, tail, fail_var, err_msg, mode)?
             }
             if mode == .Strict && (scrut_repr == .DataElemList || scrut_repr == .DataPairList) {
+                g.reject_non_regular_ty(target_ty, Span.empty())?
                 let is_cps = fail_var != ""
                 g.push_var(bname, target_ty, scrut_repr)
                 let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), target_ty, scrut_repr, is_cps)
@@ -5104,10 +5106,15 @@ priv fn Codegen.emit_stdlib_call(mut g: Codegen, std_idx: u32, arg_exprs: [u32],
                     let cb_reprs = g.stdlib_cb_param_reprs(std_idx, a_tys.view_of(), a_reprs.view_of())
                     let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys.len()
                     if ptys.len() == np && ptys.len() == cb_reprs.len() && g.any_raw_parts(ptys.view_of(), cb_reprs.view_of()) {
-                        a_terms[i] = if fn_is_recursive(g.prog, tm, fidx) {
-                            g.emit_rec_callback(tm, fidx, a_tys[i], ptys.view_of(), cb_reprs.view_of())?
+                        if fn_is_recursive(g.prog, tm, fidx) {
+                            let cb_v = g.emit_rec_callback(tm, fidx, a_tys[i], ptys.view_of(), cb_reprs.view_of(), raw_ret)?
+                            a_terms[i] = cb_v.term
+                            a_reprs[i] = cb_v.repr
                         } else {
-                            g.emit_fn_specialized_in(tm, fidx, ptys.view_of(), cb_reprs.view_of(), .CanonRet)?.term
+                            let mode: FnSpecMode = if raw_ret { .Natural } else { .CanonRet }
+                            let fn_v = g.emit_fn_specialized_in(tm, fidx, ptys.view_of(), cb_reprs.view_of(), mode)?
+                            a_terms[i] = fn_v.term
+                            a_reprs[i] = fn_v.repr
                         }
                         is_lam[i] = true
                         continue
@@ -11167,6 +11174,7 @@ priv fn Codegen.emit_script_lambda_in(mut g: Codegen, target_mod: u64, script_id
     for i in 0..nsp {
         let pn = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].script_params[i].name.clone()
         let pt = g.prog.modules[m].script_param_tys.get(script_idx.to_u64(), i)
+        g.reject_non_regular_ty(pt, g.prog.modules[m].parsed.scripts[script_idx.to_u64()].span)?
         g.push_var(pn, pt, .RawData)
     }
     for i in 0..ncp {
