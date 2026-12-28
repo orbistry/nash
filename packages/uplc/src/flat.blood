@@ -1,6 +1,9 @@
 namespace uplc
 
-/// Errors raised during Appendix C Flat binary decoding or encoding.
+pub const FLAT_MAX_TYPE_HEADER_SIZE: u64 = 32u64
+pub const FLAT_MAX_CONSTR_FIELDS: u64 = 1024u64
+pub const FLAT_MAX_CONST_DEPTH: u64 = 128u64
+
 @derive(Copy, Eq, Show)
 pub enum FlatError {
     UnexpectedEof,
@@ -15,14 +18,17 @@ pub enum FlatError {
     TrailingBytes,
     NotClosed,
     Overflow,
+    NestingTooDeep,
+    NonCanonicalValue,
+    FeatureNotAvailableInVersion,
+    UnsupportedConstantType,
 }
 
-/// Fast 64-bit MSB-aligned shift-register Flat reader over a borrowed `[u8]` slice.
 @derive(Copy)
 priv struct BitReader {
-    pub buf: u64,      // top `avail` bits are unread (MSB-aligned)
-    pub avail: u8,     // 0..=64 valid bits in `buf`
-    pub byte_pos: u64, // next unread byte index in `data`
+    pub buf: u64,
+    pub avail: u8,
+    pub byte_pos: u64,
 }
 
 @inline
@@ -30,7 +36,6 @@ priv fn br_new() -> BitReader {
     BitReader { buf: 0u64, avail: 0u8, byte_pos: 0u64 }
 }
 
-/// Refill `br.buf` so it holds as many bits as possible (57..64 bits unless near EOF).
 @inline
 priv fn br_refill(mut br: BitReader, data: [u8]) {
     let n = data.len()
@@ -52,7 +57,6 @@ priv fn br_refill(mut br: BitReader, data: [u8]) {
     }
 }
 
-/// Read `count` bits (`1..=8`) MSB-first from the bit stream.
 @inline
 priv fn br_read_bits(mut br: BitReader, data: [u8], count: u8) -> u8 fails { FlatError } {
     if br.avail < count {
@@ -82,8 +86,6 @@ priv fn br_read_bit(mut br: BitReader, data: [u8]) -> bool fails { FlatError } {
     bit
 }
 
-/// Appendix C.1.1: consume `0*1` filler padding up to next byte boundary in O(1) bits read,
-/// then rewind `byte_pos` so direct byte-slice reads start cleanly at the next byte!
 @inline
 priv fn br_skip_filler_align(mut br: BitReader, data: [u8]) fails { FlatError } {
     let rem = br.avail & 7u8
@@ -92,13 +94,11 @@ priv fn br_skip_filler_align(mut br: BitReader, data: [u8]) fails { FlatError } 
     if filler != 1u8 {
         fail .InvalidFiller
     }
-    // `br.avail` is now a multiple of 8; rewind buffered whole bytes back to `byte_pos`.
     br.byte_pos -= (br.avail >> 3u8).to_u64()
     br.buf = 0u64
     br.avail = 0u8
 }
 
-/// Appendix C.2.4: decode arbitrary-precision unsigned natural (7-bit LEB128 chunks).
 @inline
 priv fn br_read_nat_u64(mut br: BitReader, data: [u8]) -> u64 fails { FlatError } {
     let b0 = br_read_bits(mut br, data, 8u8)?
@@ -122,9 +122,7 @@ priv fn br_read_nat_u64(mut br: BitReader, data: [u8]) -> u64 fails { FlatError 
     acc
 }
 
-/// Appendix C.2.5: zigzag decode arbitrary-precision signed integer into `Val`.
 priv fn br_read_int_val(mut br: BitReader, data: [u8], mut arena: VmArena) -> Val fails { FlatError } {
-    // Fast path: 1-byte small integer (-64..=63)
     let b0 = br_read_bits(mut br, data, 8u8)?
     if (b0 & 0x80u8) == 0u8 {
         let u = b0.to_u64()
@@ -147,7 +145,6 @@ priv fn br_read_int_val(mut br: BitReader, data: [u8], mut arena: VmArena) -> Va
             }
             shift += 7u64
         } else {
-            // Spill to BigInt
             let big = std.bigint.BigInt.from_u64(acc)
             if chunk != 0u64 {
                 big = big.add(std.bigint.BigInt.from_u64(chunk).shl(shift))
@@ -172,7 +169,6 @@ priv fn br_read_int_val(mut br: BitReader, data: [u8], mut arena: VmArena) -> Va
     Val.from_small_int(0)
 }
 
-/// Appendix C.2.6: read Flat chunked bytestring directly into `arena.byte_slab` (ZERO heap Vec!).
 priv fn br_read_bytes_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena) -> Val fails { FlatError } {
     br_skip_filler_align(mut br, data)?
     let start_off = arena.byte_slab.len().to_u32()
@@ -190,6 +186,9 @@ priv fn br_read_bytes_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena)
         if br.byte_pos + len > n {
             fail .UnexpectedEof
         }
+        if total + len > MAX_U28.to_u64() {
+            fail .Overflow
+        }
         arena.byte_slab.reserve(len)
         let p = br.byte_pos
         for i in 0..len {
@@ -201,7 +200,6 @@ priv fn br_read_bytes_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena)
     Val.from_bytestring(start_off, total.to_u32())
 }
 
-/// Appendix C.2.7: read Flat chunked UTF-8 string directly into `arena.str_slab` (ZERO heap Vec!).
 priv fn br_read_str_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena) -> Val fails { FlatError } {
     br_skip_filler_align(mut br, data)?
     let start_off = arena.str_slab.len().to_u32()
@@ -219,6 +217,9 @@ priv fn br_read_str_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena) -
         if br.byte_pos + len > n {
             fail .UnexpectedEof
         }
+        if total + len > MAX_U28.to_u64() {
+            fail .Overflow
+        }
         arena.str_slab.reserve(len)
         let p = br.byte_pos
         for i in 0..len {
@@ -235,8 +236,6 @@ priv fn br_read_str_to_slab(mut br: BitReader, data: [u8], mut arena: VmArena) -
     Val.from_string(start_off, total.to_u32())
 }
 
-/// Decode a Flat-encoded CBOR `Data` constant with zero copy for single-chunk (<=255B)
-/// and reusable `scratch_bytes` for multi-chunk payloads!
 priv fn br_read_data_val(
     mut br: BitReader,
     data: [u8],
@@ -260,7 +259,6 @@ priv fn br_read_data_val(
     if br.byte_pos + len0 >= n {
         fail .UnexpectedEof
     }
-    // Single-chunk fast path (next chunk header is 0x00): decode directly from borrowed `data`!
     if data[br.byte_pos + len0] == 0u8 {
         let chunk = data[br.byte_pos..br.byte_pos + len0]
         br.byte_pos += len0 + 1u64
@@ -269,7 +267,6 @@ priv fn br_read_data_val(
         }
         return Val.from_data(did)
     }
-    // Multi-chunk path: assemble into reusable `scratch_bytes` (zero per-constant malloc!)
     scratch_bytes.clear()
     let p = br.byte_pos
     for i in 0..len0 {
@@ -300,9 +297,26 @@ priv fn br_read_data_val(
     Val.from_data(did)
 }
 
-/// Map a single atomic Flat type tag (`0..=13`) directly to its pre-interned `TypeId`.
 @inline
-priv fn flat_atomic_type(t: u8) -> u32 fails { FlatError } {
+priv fn flat_bls_min_proto(plutus_ver: PlutusVersion) -> u32 {
+    match plutus_ver {
+        .V1 | .V2 => PROTO_VAN_ROSSEM
+        .V3 => PROTO_CHANG
+        .V4 => PROTO_DIJKSTRA
+    }
+}
+
+@inline
+priv fn flat_pv11_type_min_proto(plutus_ver: PlutusVersion) -> u32 {
+    if plutus_ver == .V4 { PROTO_DIJKSTRA } else { PROTO_VAN_ROSSEM }
+}
+
+@inline
+priv fn flat_atomic_type(
+    t: u8,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> u32 fails { FlatError } {
     match t {
         0 => TY_INTEGER
         1 => TY_BYTESTRING
@@ -310,129 +324,349 @@ priv fn flat_atomic_type(t: u8) -> u32 fails { FlatError } {
         3 => TY_UNIT
         4 => TY_BOOL
         8 => TY_DATA
-        9 => TY_BLS_G1
-        10 => TY_BLS_G2
-        11 => TY_BLS_ML
-        13 => TY_VALUE
+        9 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_G1
+        }
+        10 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_G2
+        }
+        11 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_ML
+        }
+        13 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_pv11_type_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_VALUE
+        }
         _ => fail .InvalidTypeTag(t)
     }
 }
 
-/// Decode a Flat type tag list (4-bit tags, Appendix C.3.3) into an interned `TypeId`.
-priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> u32 fails { FlatError } {
-    if pos >= tags.len() {
-        fail .UnexpectedEof
-    }
-    let t = tags[pos]
-    pos += 1u64
-    if t == 7u8 {
-        // Type application: [7, 5, T] = list(T), [7, 12, T] = array(T), [7, 7, 6, T1, T2] = pair(T1, T2)
-        if pos >= tags.len() {
-            fail .UnexpectedEof
-        }
-        let next = tags[pos]
-        if next == 5u8 {
-            pos += 1u64
-            let elem = flat_decode_type_tags(tags, mut pos, mut types)?
-            return types.intern_list(elem)
-        } else if next == 12u8 {
-            pos += 1u64
-            let elem = flat_decode_type_tags(tags, mut pos, mut types)?
-            return types.intern_array(elem)
-        } else if next == 7u8 {
-            pos += 1u64
-            if pos >= tags.len() || tags[pos] != 6u8 {
-                fail .InvalidTypeTag(next)
+@derive(Copy)
+priv enum TypeDecodeFrame {
+    List,
+    Array,
+    PairFst,
+    PairSnd { fst: u32 },
+}
+
+priv fn flat_decode_type_tags(
+    tags: [u8],
+    mut pos: u64,
+    mut types: TypePool,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> u32 fails { FlatError } {
+    let frames = Vec.with_capacity<TypeDecodeFrame>(16)
+    let reading = true
+    let produced = 0u32
+    loop {
+        if reading {
+            if pos >= tags.len() {
+                fail .UnexpectedEof
             }
+            let t = tags[pos]
             pos += 1u64
-            let fst = flat_decode_type_tags(tags, mut pos, mut types)?
-            let snd = flat_decode_type_tags(tags, mut pos, mut types)?
-            return types.intern_pair(fst, snd)
+            if t == 7u8 {
+                if pos >= tags.len() {
+                    fail .UnexpectedEof
+                }
+                let next = tags[pos]
+                if next == 5u8 {
+                    pos += 1u64
+                    frames.push(.List)
+                } else if next == 12u8 {
+                    if proto_major != PROTO_UNRESTRICTED && proto_major < flat_pv11_type_min_proto(plutus_ver) {
+                        fail .UnsupportedConstantType
+                    }
+                    pos += 1u64
+                    frames.push(.Array)
+                } else if next == 7u8 {
+                    pos += 1u64
+                    if pos >= tags.len() || tags[pos] != 6u8 {
+                        fail .InvalidTypeTag(next)
+                    }
+                    pos += 1u64
+                    frames.push(.PairFst)
+                } else {
+                    fail .InvalidTypeTag(next)
+                }
+            } else {
+                produced = flat_atomic_type(t, plutus_ver, proto_major)?
+                reading = false
+            }
         } else {
-            fail .InvalidTypeTag(next)
+            if frames.is_empty() {
+                return produced
+            }
+            let fr = frames.pop() catch { NotFound => break }
+            match fr {
+                .List => {
+                    produced = types.intern_list(produced)
+                }
+                .Array => {
+                    produced = types.intern_array(produced)
+                }
+                .PairFst => {
+                    frames.push(.PairSnd { fst: produced })
+                    reading = true
+                }
+                .PairSnd { fst } => {
+                    produced = types.intern_pair(fst, produced)
+                }
+            }
         }
     }
-    flat_atomic_type(t)?
+    produced
+}
+
+@inline
+priv fn cmp_slab_lex(slab: [u8], a_off: u32, a_len: u8, b_off: u32, b_len: u8) -> i8 {
+    let al = a_len.to_u64()
+    let bl = b_len.to_u64()
+    let min_l = if al < bl { al } else { bl }
+    let ao = a_off.to_u64()
+    let bo = b_off.to_u64()
+    for i in 0..min_l {
+        let ab = slab[ao + i]
+        let bb = slab[bo + i]
+        if ab < bb {
+            return -1i8
+        }
+        if ab > bb {
+            return 1i8
+        }
+    }
+    if al < bl {
+        -1i8
+    } else if al > bl {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+priv fn br_read_mary_value(mut br: BitReader, data: [u8], mut arena: VmArena) -> Val fails { FlatError } {
+    let entries = Vec.with_capacity<ValueEntry>(8)
+    let has_prev_cur = false
+    let prev_cur_off = 0u32
+    let prev_cur_len = 0u8
+    while br_read_bit(mut br, data)? {
+        let cur_v = br_read_bytes_to_slab(mut br, data, mut arena)?
+        let cur_off = cur_v.handle()
+        let cur_len_u32 = cur_v.hi28()
+        if cur_len_u32 > 32u32 {
+            fail .NonCanonicalValue
+        }
+        let cur_len = cur_len_u32.to_u8()
+        if has_prev_cur {
+            if cmp_slab_lex(arena.byte_slab.view_of(), prev_cur_off, prev_cur_len, cur_off, cur_len) >= 0i8 {
+                fail .NonCanonicalValue
+            }
+        }
+        has_prev_cur = true
+        prev_cur_off = cur_off
+        prev_cur_len = cur_len
+
+        let tok_count = 0u64
+        let has_prev_tok = false
+        let prev_tok_off = 0u32
+        let prev_tok_len = 0u8
+        while br_read_bit(mut br, data)? {
+            let tok_v = br_read_bytes_to_slab(mut br, data, mut arena)?
+            let tok_off = tok_v.handle()
+            let tok_len_u32 = tok_v.hi28()
+            if tok_len_u32 > 32u32 {
+                fail .NonCanonicalValue
+            }
+            let tok_len = tok_len_u32.to_u8()
+            if has_prev_tok {
+                if cmp_slab_lex(arena.byte_slab.view_of(), prev_tok_off, prev_tok_len, tok_off, tok_len) >= 0i8 {
+                    fail .NonCanonicalValue
+                }
+            }
+            has_prev_tok = true
+            prev_tok_off = tok_off
+            prev_tok_len = tok_len
+
+            let qty_v = br_read_int_val(mut br, data, mut arena)?
+            let .Some(qty) = i128_from_val(arena, qty_v) else {
+                fail .Overflow
+            }
+            if i128_is_zero(qty) {
+                fail .NonCanonicalValue
+            }
+            entries.push(ValueEntry {
+                cur_off,
+                tok_off,
+                cur_len,
+                tok_len,
+                pad: 0u16,
+                qty_lo: qty.lo,
+                qty_hi: qty.hi,
+            })
+            tok_count += 1u64
+        }
+        if tok_count == 0u64 {
+            fail .NonCanonicalValue
+        }
+    }
+    if entries.is_empty() {
+        return mk_empty_value(mut arena)
+    }
+    if entries.len() > 0xFFFF_FFFFu64 {
+        fail .Overflow
+    }
+    let off = arena.value_entries.len().to_u32()
+    for i in 0..entries.len() {
+        arena.value_entries.push(entries[i])
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off, len: entries.len().to_u32() })
+    Val.from_value(id)
+}
+
+priv enum ConstDecodeFrame {
+    List { elem_ty: u32, items: Vec<Val>, depth: u64 },
+    Array { elem_ty: u32, items: Vec<Val>, depth: u64 },
+    PairFst { fst_ty: u32, snd_ty: u32, depth: u64 },
+    PairSnd { fst_ty: u32, snd_ty: u32, fst_val: Val },
 }
 
 priv fn br_read_const(
     mut br: BitReader,
     data: [u8],
-    ty: u32,
+    root_ty: u32,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
 ) -> Val fails { FlatError } {
-    let kind = arena.types.kind_of(ty)
-    match kind {
-        0 => br_read_int_val(mut br, data, mut arena)?
-        1 => br_read_bytes_to_slab(mut br, data, mut arena)?
-        2 => br_read_str_to_slab(mut br, data, mut arena)?
-        3 => Val.unit()
-        4 => Val.from_bool(br_read_bit(mut br, data)?)
-        5 => br_read_data_val(mut br, data, mut arena, mut scratch_bytes)?
-        6 => {
-            let elem_ty = arena.types.elem_of(ty)
-            let items = Vec.with_capacity<Val>(8)
-            while br_read_bit(mut br, data)? {
-                items.push(br_read_const(mut br, data, elem_ty, mut arena, mut scratch_bytes)?)
+    let frames = Vec.with_capacity<ConstDecodeFrame>(8)
+    let cur_ty = root_ty
+    let cur_depth = 0u64
+    let reading = true
+    let produced = Val.unit()
+
+    loop {
+        if reading {
+            if cur_depth > FLAT_MAX_CONST_DEPTH {
+                fail .NestingTooDeep
             }
-            arena.mk_list_from_vals(elem_ty, items.view_of())
-        }
-        7 => {
-            let fst_ty = arena.types.pair_fst(ty)
-            let snd_ty = arena.types.pair_snd(ty)
-            let fst = br_read_const(mut br, data, fst_ty, mut arena, mut scratch_bytes)?
-            let snd = br_read_const(mut br, data, snd_ty, mut arena, mut scratch_bytes)?
-            arena.mk_pair(fst_ty, snd_ty, fst, snd)
-        }
-        8 | 9 | 10 => {
-            // Appendix C.3.4: BLS12-381 constants cannot be deserialized directly from Flat.
-            fail .InvalidTypeTag(kind)
-        }
-        11 => {
-            // array(T): same list encoding as list(T)
-            let elem_ty = arena.types.elem_of(ty)
-            let items = Vec.with_capacity<Val>(8)
-            while br_read_bit(mut br, data)? {
-                items.push(br_read_const(mut br, data, elem_ty, mut arena, mut scratch_bytes)?)
-            }
-            arena.mk_array_from_vals(elem_ty, items.view_of())
-        }
-        12 => {
-            // value: [(cur: bs, [(tok: bs, qty: int)])]
-            let entries = Vec.with_capacity<ValueEntry>(8)
-            while br_read_bit(mut br, data)? {
-                let cur_v = br_read_bytes_to_slab(mut br, data, mut arena)?
-                if cur_v.hi28() > 32u32 {
-                    fail .Overflow
+            let kind = arena.types.kind_of(cur_ty)
+            match kind {
+                0 => {
+                    produced = br_read_int_val(mut br, data, mut arena)?
+                    reading = false
                 }
-                while br_read_bit(mut br, data)? {
-                    let tok_v = br_read_bytes_to_slab(mut br, data, mut arena)?
-                    if tok_v.hi28() > 32u32 {
-                        fail .Overflow
+                1 => {
+                    produced = br_read_bytes_to_slab(mut br, data, mut arena)?
+                    reading = false
+                }
+                2 => {
+                    produced = br_read_str_to_slab(mut br, data, mut arena)?
+                    reading = false
+                }
+                3 => {
+                    produced = Val.unit()
+                    reading = false
+                }
+                4 => {
+                    produced = Val.from_bool(br_read_bit(mut br, data)?)
+                    reading = false
+                }
+                5 => {
+                    produced = br_read_data_val(mut br, data, mut arena, mut scratch_bytes)?
+                    reading = false
+                }
+                6 => {
+                    let elem_ty = arena.types.elem_of(cur_ty)
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.List { elem_ty, items: Vec.with_capacity<Val>(8), depth: cur_depth })
+                        cur_ty = elem_ty
+                        cur_depth += 1u64
+                    } else {
+                        produced = arena.mk_nil_list(elem_ty)
+                        reading = false
                     }
-                    let qty_v = br_read_int_val(mut br, data, mut arena)?
-                    let .Some(qty) = i128_from_val(arena, qty_v) else {
-                        fail .Overflow
+                }
+                7 => {
+                    let fst_ty = arena.types.pair_fst(cur_ty)
+                    let snd_ty = arena.types.pair_snd(cur_ty)
+                    frames.push(.PairFst { fst_ty, snd_ty, depth: cur_depth })
+                    cur_ty = fst_ty
+                    cur_depth += 1u64
+                }
+                8 | 9 | 10 => {
+                    fail .UnsupportedConstantType
+                }
+                11 => {
+                    let elem_ty = arena.types.elem_of(cur_ty)
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.Array { elem_ty, items: Vec.with_capacity<Val>(8), depth: cur_depth })
+                        cur_ty = elem_ty
+                        cur_depth += 1u64
+                    } else {
+                        let empty: [Val] = []
+                        produced = arena.mk_array_from_vals(elem_ty, empty)
+                        reading = false
                     }
-                    entries.push(ValueEntry {
-                        cur_off: cur_v.handle(),
-                        tok_off: tok_v.handle(),
-                        cur_len: cur_v.hi28().to_u8(),
-                        tok_len: tok_v.hi28().to_u8(),
-                        pad: 0u16,
-                        qty_lo: qty.lo,
-                        qty_hi: qty.hi,
-                    })
+                }
+                12 => {
+                    produced = br_read_mary_value(mut br, data, mut arena)?
+                    reading = false
+                }
+                _ => fail .InvalidTypeTag(kind)
+            }
+        } else {
+            if frames.is_empty() {
+                return produced
+            }
+            let fr = frames.pop() catch { NotFound => break }
+            match move fr {
+                .List { elem_ty, items, depth } => {
+                    items.push(produced)
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.List { elem_ty, items, depth })
+                        cur_ty = elem_ty
+                        cur_depth = depth + 1u64
+                        reading = true
+                    } else {
+                        produced = arena.mk_list_from_vals(elem_ty, items.view_of())
+                    }
+                }
+                .Array { elem_ty, items, depth } => {
+                    items.push(produced)
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.Array { elem_ty, items, depth })
+                        cur_ty = elem_ty
+                        cur_depth = depth + 1u64
+                        reading = true
+                    } else {
+                        produced = arena.mk_array_from_vals(elem_ty, items.view_of())
+                    }
+                }
+                .PairFst { fst_ty, snd_ty, depth } => {
+                    frames.push(.PairSnd { fst_ty, snd_ty, fst_val: produced })
+                    cur_ty = snd_ty
+                    cur_depth = depth + 1u64
+                    reading = true
+                }
+                .PairSnd { fst_ty, snd_ty, fst_val } => {
+                    produced = arena.mk_pair(fst_ty, snd_ty, fst_val, produced)
                 }
             }
-            let .Some(val) = mk_canonical_value(mut arena, entries.view_of()) else {
-                fail .Overflow
-            }
-            val
         }
-        _ => fail .InvalidTypeTag(kind)
     }
+    produced
 }
 
 priv fn br_read_const_term(
@@ -441,191 +675,205 @@ priv fn br_read_const_term(
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
     if !br_read_bit(mut br, data)? {
-        fail .UnexpectedEof
+        fail .InvalidTypeTag(0u8)
     }
     let t0 = br_read_bits(mut br, data, 4u8)?
     let ty: u32 = if !br_read_bit(mut br, data)? {
-        flat_atomic_type(t0)?
+        flat_atomic_type(t0, plutus_ver, proto_major)?
     } else {
-        let stack_tags: [u8; 16] = [0u8; 16]
-        stack_tags[0] = t0
-        stack_tags[1] = br_read_bits(mut br, data, 4u8)?
+        let tags: [u8; 32] = [0u8; 32]
+        tags[0] = t0
+        tags[1] = br_read_bits(mut br, data, 4u8)?
         let ntags = 2u64
-        let overflow_tags = Vec.with_capacity<u8>(0)
-        let spilled = false
         while br_read_bit(mut br, data)? {
-            let tk = br_read_bits(mut br, data, 4u8)?
-            if !spilled && ntags < 16u64 {
-                stack_tags[ntags] = tk
-                ntags += 1u64
-            } else {
-                if !spilled {
-                    spilled = true
-                    overflow_tags.reserve(24)
-                    for i in 0..16 {
-                        overflow_tags.push(stack_tags[i])
-                    }
-                }
-                overflow_tags.push(tk)
+            if ntags >= FLAT_MAX_TYPE_HEADER_SIZE {
+                fail .InvalidTypeTag(0u8)
             }
+            tags[ntags] = br_read_bits(mut br, data, 4u8)?
+            ntags += 1u64
         }
         let pos = 0u64
-        if !spilled {
-            let res = flat_decode_type_tags(stack_tags[0..ntags], mut pos, mut arena.types)?
-            if pos != ntags {
-                fail .InvalidTypeTag(stack_tags[pos])
-            }
-            res
-        } else {
-            let res = flat_decode_type_tags(overflow_tags.view_of(), mut pos, mut arena.types)?
-            if pos != overflow_tags.len() {
-                fail .InvalidTypeTag(overflow_tags[pos])
-            }
-            res
+        let res = flat_decode_type_tags(tags[0..ntags], mut pos, mut arena.types, plutus_ver, proto_major)?
+        if pos != ntags {
+            fail .InvalidTypeTag(tags[pos])
         }
+        res
     }
     let v = br_read_const(mut br, data, ty, mut arena, mut scratch_bytes)?
     ast.add_const(v)
 }
 
-priv fn br_read_constr_term(
+priv enum TermDecodeFrame {
+    Delay,
+    LamAbs,
+    Force,
+    ApplyFun,
+    ApplyArg { fun: u32 },
+    ConstrFields { tag: u64, fields: Vec<u32> },
+    CaseScrut,
+    CaseBranches { scrut: u32, branches: Vec<u32> },
+}
+
+priv fn br_read_term_iterative(
     mut br: BitReader,
     data: [u8],
     version: Version,
-    depth: u32,
     check_scope: bool,
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
-    if !version.supports_sop() {
-        fail .InvalidTermTag(8u8)
-    }
-    let ctag = br_read_nat_u64(mut br, data)?
-    let stack_f: [u32; 8] = [0u32; 8]
-    let nf = 0u64
-    let extra_f = Vec.with_capacity<u32>(0)
-    let spilled = false
-    while br_read_bit(mut br, data)? {
-        let ft = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-        if !spilled && nf < 8u64 {
-            stack_f[nf] = ft
-            nf += 1u64
+    let frames = Vec.with_capacity<TermDecodeFrame>(32)
+    let depth = 0u32
+    let decoding_term = true
+    let produced = 0u32
+
+    loop {
+        if decoding_term {
+            let tag = br_read_bits(mut br, data, 4u8)?
+            match tag {
+                0 => {
+                    let db = br_read_nat_u64(mut br, data)?
+                    if db == 0u64 || db > 0xFFFF_FFFFu64 {
+                        fail .ZeroDeBruijnIndex
+                    }
+                    let db32 = db.to_u32()
+                    if check_scope && db32 > depth {
+                        fail .NotClosed
+                    }
+                    produced = ast.add_var(db32)
+                    decoding_term = false
+                }
+                1 => {
+                    frames.push(.Delay)
+                }
+                2 => {
+                    frames.push(.LamAbs)
+                    depth += 1u32
+                }
+                3 => {
+                    frames.push(.ApplyFun)
+                }
+                4 => {
+                    produced = br_read_const_term(
+                        mut br,
+                        data,
+                        mut ast,
+                        mut arena,
+                        mut scratch_bytes,
+                        plutus_ver,
+                        proto_major,
+                    )?
+                    decoding_term = false
+                }
+                5 => {
+                    frames.push(.Force)
+                }
+                6 => {
+                    produced = ast.add_error()
+                    decoding_term = false
+                }
+                7 => {
+                    let btag = br_read_bits(mut br, data, 7u8)?
+                    if btag > MAX_BUILTIN_TAG {
+                        fail .InvalidBuiltinTag(btag)
+                    }
+                    produced = ast.add_builtin(btag)
+                    decoding_term = false
+                }
+                8 => {
+                    if !version.supports_sop() {
+                        fail .FeatureNotAvailableInVersion
+                    }
+                    let ctag = br_read_nat_u64(mut br, data)?
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.ConstrFields { tag: ctag, fields: Vec.with_capacity<u32>(4) })
+                    } else {
+                        let empty: [u32] = []
+                        produced = ast.add_constr(ctag, empty)
+                        decoding_term = false
+                    }
+                }
+                9 => {
+                    if !version.supports_sop() {
+                        fail .FeatureNotAvailableInVersion
+                    }
+                    frames.push(.CaseScrut)
+                }
+                _ => fail .InvalidTermTag(tag)
+            }
         } else {
-            if !spilled {
-                spilled = true
-                extra_f.reserve(16)
-                for i in 0..8 { extra_f.push(stack_f[i]) }
+            if frames.is_empty() {
+                return produced
             }
-            extra_f.push(ft)
+            let fr = frames.pop() catch { NotFound => break }
+            match move fr {
+                .Delay => {
+                    produced = ast.add_delay(produced)
+                }
+                .LamAbs => {
+                    depth -= 1u32
+                    produced = ast.add_lam(produced)
+                }
+                .Force => {
+                    produced = ast.add_force(produced)
+                }
+                .ApplyFun => {
+                    frames.push(.ApplyArg { fun: produced })
+                    decoding_term = true
+                }
+                .ApplyArg { fun } => {
+                    produced = ast.add_apply(fun, produced)
+                }
+                .ConstrFields { tag, fields } => {
+                    fields.push(produced)
+                    if fields.len() > FLAT_MAX_CONSTR_FIELDS {
+                        fail .Overflow
+                    }
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.ConstrFields { tag, fields })
+                        decoding_term = true
+                    } else {
+                        produced = ast.add_constr(tag, fields.view_of())
+                    }
+                }
+                .CaseScrut => {
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.CaseBranches { scrut: produced, branches: Vec.with_capacity<u32>(4) })
+                        decoding_term = true
+                    } else {
+                        let empty: [u32] = []
+                        produced = ast.add_case(produced, empty)
+                    }
+                }
+                .CaseBranches { scrut, branches } => {
+                    branches.push(produced)
+                    if br_read_bit(mut br, data)? {
+                        frames.push(.CaseBranches { scrut, branches })
+                        decoding_term = true
+                    } else {
+                        produced = ast.add_case(scrut, branches.view_of())
+                    }
+                }
+            }
         }
     }
-    if !spilled {
-        ast.add_constr(ctag, stack_f[0..nf])
-    } else {
-        ast.add_constr(ctag, extra_f.view_of())
-    }
+    produced
 }
 
-priv fn br_read_case_term(
-    mut br: BitReader,
+pub fn flat_decode_for_protocol(
     data: [u8],
-    version: Version,
-    depth: u32,
-    check_scope: bool,
-    mut ast: ProgramAst,
     mut arena: VmArena,
-    mut scratch_bytes: Vec<u8>,
-) -> u32 fails { FlatError } {
-    if !version.supports_sop() {
-        fail .InvalidTermTag(9u8)
-    }
-    let scrut = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-    let stack_b: [u32; 8] = [0u32; 8]
-    let nb = 0u64
-    let extra_b = Vec.with_capacity<u32>(0)
-    let spilled = false
-    while br_read_bit(mut br, data)? {
-        let bt = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-        if !spilled && nb < 8u64 {
-            stack_b[nb] = bt
-            nb += 1u64
-        } else {
-            if !spilled {
-                spilled = true
-                extra_b.reserve(16)
-                for i in 0..8 { extra_b.push(stack_b[i]) }
-            }
-            extra_b.push(bt)
-        }
-    }
-    if !spilled {
-        ast.add_case(scrut, stack_b[0..nb])
-    } else {
-        ast.add_case(scrut, extra_b.view_of())
-    }
-}
-
-priv fn br_read_term(
-    mut br: BitReader,
-    data: [u8],
-    version: Version,
-    depth: u32,
     check_scope: bool,
-    mut ast: ProgramAst,
-    mut arena: VmArena,
-    mut scratch_bytes: Vec<u8>,
-) -> u32 fails { FlatError } {
-    let tag = br_read_bits(mut br, data, 4u8)?
-    match tag {
-        0 => {
-            let db = br_read_nat_u64(mut br, data)?
-            if db == 0u64 || db > 0xFFFF_FFFFu64 {
-                fail .ZeroDeBruijnIndex
-            }
-            let db32 = db.to_u32()
-            if check_scope && db32 > depth {
-                fail .NotClosed
-            }
-            ast.add_var(db32)
-        }
-        1 => {
-            let body = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            ast.add_delay(body)
-        }
-        2 => {
-            let body = br_read_term(mut br, data, version, depth + 1u32, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            ast.add_lam(body)
-        }
-        3 => {
-            let f = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            let a = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            ast.add_apply(f, a)
-        }
-        4 => br_read_const_term(mut br, data, mut ast, mut arena, mut scratch_bytes)?
-        5 => {
-            let inner = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            ast.add_force(inner)
-        }
-        6 => ast.add_error()
-        7 => {
-            let btag = br_read_bits(mut br, data, 7u8)?
-            if btag > MAX_BUILTIN_TAG {
-                fail .InvalidBuiltinTag(btag)
-            }
-            ast.add_builtin(btag)
-        }
-        8 => br_read_constr_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-        9 => br_read_case_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-        _ => fail .InvalidTermTag(tag)
-    }
-}
-
-/// Decode a Flat-encoded UPLC program directly into a flat `ProgramAst` and `VmArena`.
-/// Performs inline De Bruijn scope checking (Appendix C.4.1) when `check_scope` is true.
-pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> ProgramAst fails { FlatError } {
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> ProgramAst fails { FlatError } {
     let br = br_new()
     let major = br_read_nat_u64(mut br, data)?.to_u32()
     let minor = br_read_nat_u64(mut br, data)?.to_u32()
@@ -634,7 +882,17 @@ pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> Program
     let est = if data.len() > 128u64 { data.len() + data.len() / 4u64 } else { 256u64 }
     let ast = ProgramAst.with_capacity(version, est)
     let scratch_bytes = Vec.with_capacity<u8>(256)
-    let root = br_read_term(mut br, data, version, 0u32, check_scope, mut ast, mut arena, mut scratch_bytes)?
+    let root = br_read_term_iterative(
+        mut br,
+        data,
+        version,
+        check_scope,
+        mut ast,
+        mut arena,
+        mut scratch_bytes,
+        plutus_ver,
+        proto_major,
+    )?
     ast.root = root
     br_skip_filler_align(mut br, data)?
     if br.byte_pos != data.len() {
@@ -643,11 +901,14 @@ pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> Program
     ast
 }
 
-/// Bit-level Flat writer (MSB-first within each byte).
+pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> ProgramAst fails { FlatError } {
+    flat_decode_for_protocol(data, mut arena, check_scope, .V4, PROTO_UNRESTRICTED)?
+}
+
 priv struct BitWriter {
     pub buf: Vec<u8>,
     pub cur: u8,
-    pub used: u8, // 0..8 bits written into `cur`
+    pub used: u8,
 }
 
 priv fn bw_new() -> BitWriter {
@@ -681,8 +942,6 @@ priv fn bw_write_bit(mut bw: BitWriter, bit: bool) {
     bw_write_bits(mut bw, if bit { 1u8 } else { 0u8 }, 1u8)
 }
 
-/// Appendix C.1.1: pad with `0*1` to the next byte boundary (always emits at least 1 bit;
-/// if already byte-aligned, emits `00000001`).
 priv fn bw_write_filler(mut bw: BitWriter) {
     let pad_zeros = (7u8 - bw.used)
     if pad_zeros > 0u8 {
@@ -758,193 +1017,297 @@ priv fn bw_write_bytes(mut bw: BitWriter, bytes: [u8]) {
     bw.buf.push(0u8)
 }
 
-priv fn bw_emit_type_tags(types: TypePool, ty: u32, mut tags: Vec<u8>) {
-    let k = types.kind_of(ty)
-    match k {
-        0 => tags.push(0u8)
-        1 => tags.push(1u8)
-        2 => tags.push(2u8)
-        3 => tags.push(3u8)
-        4 => tags.push(4u8)
-        5 => tags.push(8u8)
-        6 => {
-            tags.push(7u8)
-            tags.push(5u8)
-            bw_emit_type_tags(types, types.elem_of(ty), mut tags)
+priv fn bw_emit_type_tags(types: TypePool, root_ty: u32, mut tags: Vec<u8>) {
+    let stack = Vec.with_capacity<u32>(8)
+    stack.push(root_ty)
+    while !stack.is_empty() {
+        let ty = stack.pop() catch { NotFound => break }
+        let k = types.kind_of(ty)
+        match k {
+            0 => tags.push(0u8)
+            1 => tags.push(1u8)
+            2 => tags.push(2u8)
+            3 => tags.push(3u8)
+            4 => tags.push(4u8)
+            5 => tags.push(8u8)
+            6 => {
+                tags.push(7u8)
+                tags.push(5u8)
+                stack.push(types.elem_of(ty))
+            }
+            7 => {
+                tags.push(7u8)
+                tags.push(7u8)
+                tags.push(6u8)
+                stack.push(types.pair_snd(ty))
+                stack.push(types.pair_fst(ty))
+            }
+            8 => tags.push(9u8)
+            9 => tags.push(10u8)
+            10 => tags.push(11u8)
+            11 => {
+                tags.push(7u8)
+                tags.push(12u8)
+                stack.push(types.elem_of(ty))
+            }
+            12 => tags.push(13u8)
+            _ => {}
         }
-        7 => {
-            tags.push(7u8)
-            tags.push(7u8)
-            tags.push(6u8)
-            bw_emit_type_tags(types, types.pair_fst(ty), mut tags)
-            bw_emit_type_tags(types, types.pair_snd(ty), mut tags)
-        }
-        8 => tags.push(9u8)
-        9 => tags.push(10u8)
-        10 => tags.push(11u8)
-        11 => {
-            tags.push(7u8)
-            tags.push(12u8)
-            bw_emit_type_tags(types, types.elem_of(ty), mut tags)
-        }
-        12 => tags.push(13u8)
-        _ => {}
     }
 }
 
-priv fn bw_write_const(mut bw: BitWriter, arena: VmArena, ty: u32, v: Val) {
-    let k = arena.types.kind_of(ty)
-    match k {
-        0 => bw_write_int_val(mut bw, arena, v)
-        1 => bw_write_bytes(mut bw, arena.bytes_of(v))
-        2 => bw_write_bytes(mut bw, arena.str_bytes_of(v))
-        3 => {}
-        4 => bw_write_bit(mut bw, v.as_bool())
-        5 => {
-            let cbor = cbor_encode_data(arena, v.handle())
-            bw_write_bytes(mut bw, cbor.view_of())
-        }
-        6 => {
-            let elem_ty = arena.types.elem_of(ty)
-            let lv = arena.list_vals.view_of()
-            let cv = arena.list_cells.view_of()
-            let cell = lv.head[v.handle().to_u64()]
-            while cell != NONE_IDX {
-                bw_write_bit(mut bw, true)
-                bw_write_const(mut bw, arena, elem_ty, cv.val[cell.to_u64()])
-                cell = cv.next[cell.to_u64()]
-            }
-            bw_write_bit(mut bw, false)
-        }
-        7 => {
-            let pv = arena.pair_vals.view_of()
-            let idx = v.handle().to_u64()
-            bw_write_const(mut bw, arena, pv.fst_ty[idx], pv.fst[idx])
-            bw_write_const(mut bw, arena, pv.snd_ty[idx], pv.snd[idx])
-        }
-        11 => {
-            let elem_ty = arena.types.elem_of(ty)
-            let av = arena.array_vals.view_of()
-            let idx = v.handle().to_u64()
-            let off = av.off[idx].to_u64()
-            let len = av.len[idx].to_u64()
-            for i in 0..len {
-                bw_write_bit(mut bw, true)
-                bw_write_const(mut bw, arena, elem_ty, arena.val_slab[off + i])
-            }
-            bw_write_bit(mut bw, false)
-        }
-        12 => {
-            // value: [(cur, [(tok, qty)])]
-            let vv = arena.value_vals.view_of()
-            let ev = arena.value_entries.view_of()
-            let slab = arena.byte_slab.view_of()
-            let vid = v.handle().to_u64()
-            let off = vv.off[vid].to_u64()
-            let len = vv.len[vid].to_u64()
-            let i = 0u64
-            while i < len {
-                bw_write_bit(mut bw, true)
-                let c_off = ev.cur_off[off + i].to_u64()
-                let c_len = ev.cur_len[off + i].to_u64()
-                let cur_s = slab[c_off..c_off + c_len]
-                bw_write_bytes(mut bw, cur_s)
-                while i < len {
-                    let nc_off = ev.cur_off[off + i].to_u64()
-                    let nc_len = ev.cur_len[off + i].to_u64()
-                    let nc_s = slab[nc_off..nc_off + nc_len]
-                    let same = nc_len == c_len
-                    if same {
-                        for k2 in 0..c_len {
-                            if cur_s[k2] != nc_s[k2] {
-                                same = false
-                                break
-                            }
+@derive(Copy)
+priv enum ConstEncodeWork {
+    Value { ty: u32, val: Val },
+    Bit(bool),
+}
+
+priv fn bw_write_const(mut bw: BitWriter, arena: VmArena, root_ty: u32, root_v: Val) fails { FlatError } {
+    let work = Vec.with_capacity<ConstEncodeWork>(16)
+    work.push(.Value { ty: root_ty, val: root_v })
+    while !work.is_empty() {
+        let w = work.pop() catch { NotFound => break }
+        match w {
+            .Bit(b) => bw_write_bit(mut bw, b),
+            .Value { ty, val } => {
+                let k = arena.types.kind_of(ty)
+                match k {
+                    0 => bw_write_int_val(mut bw, arena, val),
+                    1 => bw_write_bytes(mut bw, arena.bytes_of(val)),
+                    2 => bw_write_bytes(mut bw, arena.str_bytes_of(val)),
+                    3 => {},
+                    4 => bw_write_bit(mut bw, val.as_bool()),
+                    5 => {
+                        let cbor = cbor_encode_data(arena, val.handle())
+                        bw_write_bytes(mut bw, cbor.view_of())
+                    },
+                    6 => {
+                        let elem_ty = arena.types.elem_of(ty)
+                        let lv = arena.list_vals.view_of()
+                        let cv = arena.list_cells.view_of()
+                        let items = Vec.with_capacity<Val>(lv.len[val.handle().to_u64()].to_u64())
+                        let cell = lv.head[val.handle().to_u64()]
+                        while cell != NONE_IDX {
+                            items.push(cv.val[cell.to_u64()])
+                            cell = cv.next[cell.to_u64()]
                         }
-                    }
-                    if !same { break }
-                    bw_write_bit(mut bw, true)
-                    let t_off = ev.tok_off[off + i].to_u64()
-                    let t_len = ev.tok_len[off + i].to_u64()
-                    bw_write_bytes(mut bw, slab[t_off..t_off + t_len])
-                    let bi = i128_to_bigint(I128 { lo: ev.qty_lo[off + i], hi: ev.qty_hi[off + i] })
-                    let zz = if !bi.is_neg() {
-                        bi.shl(1u64)
-                    } else {
-                        bi.neg().sub(std.bigint.BigInt.one()).shl(1u64).add(std.bigint.BigInt.one())
-                    }
-                    bw_write_nat_bigint(mut bw, zz)
-                    i += 1u64
+                        work.push(.Bit(false))
+                        let i = items.len()
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(.Value { ty: elem_ty, val: items[i] })
+                            work.push(.Bit(true))
+                        }
+                    },
+                    7 => {
+                        let pv = arena.pair_vals.view_of()
+                        let idx = val.handle().to_u64()
+                        work.push(.Value { ty: pv.snd_ty[idx], val: pv.snd[idx] })
+                        work.push(.Value { ty: pv.fst_ty[idx], val: pv.fst[idx] })
+                    },
+                    8 | 9 | 10 => fail .UnsupportedConstantType,
+                    11 => {
+                        let elem_ty = arena.types.elem_of(ty)
+                        let av = arena.array_vals.view_of()
+                        let idx = val.handle().to_u64()
+                        let off = av.off[idx].to_u64()
+                        let len = av.len[idx].to_u64()
+                        work.push(.Bit(false))
+                        let i = len
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(.Value { ty: elem_ty, val: arena.val_slab[off + i] })
+                            work.push(.Bit(true))
+                        }
+                    },
+                    12 => {
+                        let vv = arena.value_vals.view_of()
+                        let ev = arena.value_entries.view_of()
+                        let slab = arena.byte_slab.view_of()
+                        let vid = val.handle().to_u64()
+                        let off = vv.off[vid].to_u64()
+                        let len = vv.len[vid].to_u64()
+                        let i = 0u64
+                        while i < len {
+                            bw_write_bit(mut bw, true)
+                            let c_off = ev.cur_off[off + i].to_u64()
+                            let c_len = ev.cur_len[off + i].to_u64()
+                            let cur_s = slab[c_off..c_off + c_len]
+                            bw_write_bytes(mut bw, cur_s)
+                            while i < len {
+                                let nc_off = ev.cur_off[off + i].to_u64()
+                                let nc_len = ev.cur_len[off + i].to_u64()
+                                let nc_s = slab[nc_off..nc_off + nc_len]
+                                let same = nc_len == c_len
+                                if same {
+                                    for k2 in 0..c_len {
+                                        if cur_s[k2] != nc_s[k2] {
+                                            same = false
+                                            break
+                                        }
+                                    }
+                                }
+                                if !same { break }
+                                bw_write_bit(mut bw, true)
+                                let t_off = ev.tok_off[off + i].to_u64()
+                                let t_len = ev.tok_len[off + i].to_u64()
+                                bw_write_bytes(mut bw, slab[t_off..t_off + t_len])
+                                let bi = i128_to_bigint(I128 { lo: ev.qty_lo[off + i], hi: ev.qty_hi[off + i] })
+                                let zz = if !bi.is_neg() {
+                                    bi.shl(1u64)
+                                } else {
+                                    bi.neg().sub(std.bigint.BigInt.one()).shl(1u64).add(std.bigint.BigInt.one())
+                                }
+                                bw_write_nat_bigint(mut bw, zz)
+                                i += 1u64
+                            }
+                            bw_write_bit(mut bw, false)
+                        }
+                        bw_write_bit(mut bw, false)
+                    },
+                    _ => fail .InvalidTypeTag(k),
                 }
-                bw_write_bit(mut bw, false)
-            }
-            bw_write_bit(mut bw, false)
+            },
         }
-        _ => {}
     }
 }
 
-priv fn bw_write_term(mut bw: BitWriter, ast: ProgramAst, mut arena: VmArena, tid: u32) fails { FlatError } {
+@derive(Copy)
+priv enum TermEncodeWork {
+    Node(u32),
+    ListCons(u32),
+    ListNil,
+}
+
+priv fn bw_write_term_iterative(
+    mut bw: BitWriter,
+    ast: ProgramAst,
+    mut arena: VmArena,
+    root_tid: u32,
+) fails { FlatError } {
     let tv = ast.terms.view_of()
     let cv = ast.children.view_of()
-    let node = tv[tid.to_u64()]
-    let tag = node.tag
-    bw_write_bits(mut bw, tag, 4u8)
-    match tag {
-        0 => bw_write_nat_u64(mut bw, node.a.to_u64())
-        1 | 2 | 5 => bw_write_term(mut bw, ast, mut arena, node.a)?
-        3 => {
-            bw_write_term(mut bw, ast, mut arena, node.a)?
-            bw_write_term(mut bw, ast, mut arena, node.b)?
-        }
-        4 => {
-            let val = ast.consts[node.a.to_u64()]
-            let .Some(ty) = arena.intern_val_type(val) else {
-                fail .InvalidTypeTag(val.tag())
+    let stack = Vec.with_capacity<TermEncodeWork>(32)
+    stack.push(.Node(root_tid))
+
+    while !stack.is_empty() {
+        let work = stack.pop() catch { NotFound => break }
+        match work {
+            .ListNil => {
+                bw_write_bit(mut bw, false)
             }
-            let tags = Vec.with_capacity<u8>(8)
-            bw_emit_type_tags(arena.types, ty, mut tags)
-            for i in 0..tags.len() {
+            .ListCons(tid) => {
                 bw_write_bit(mut bw, true)
-                bw_write_bits(mut bw, tags[i], 4u8)
+                stack.push(.Node(tid))
             }
-            bw_write_bit(mut bw, false)
-            bw_write_const(mut bw, arena, ty, val)
-        }
-        6 => {}
-        7 => bw_write_bits(mut bw, node.a.to_u8(), 7u8)
-        8 => {
-            let meta = ast.constr_metas[node.a.to_u64()]
-            bw_write_nat_u64(mut bw, meta.tag)
-            let off = meta.off.to_u64()
-            let len = meta.len.to_u64()
-            for i in 0..len {
-                bw_write_bit(mut bw, true)
-                bw_write_term(mut bw, ast, mut arena, cv[off + i])?
+            .Node(tid) => {
+                if tid.to_u64() >= tv.len() {
+                    fail .Overflow
+                }
+                let node = tv[tid.to_u64()]
+                let tag = node.tag
+                bw_write_bits(mut bw, tag, 4u8)
+                match tag {
+                    0 => bw_write_nat_u64(mut bw, node.a.to_u64()),
+                    1 | 2 | 5 => stack.push(.Node(node.a)),
+                    3 => {
+                        stack.push(.Node(node.b))
+                        stack.push(.Node(node.a))
+                    },
+                    4 => {
+                        let val = ast.consts[node.a.to_u64()]
+                        let .Some(ty) = arena.intern_val_type(val) else {
+                            fail .InvalidTypeTag(val.tag())
+                        }
+                        let tags = Vec.with_capacity<u8>(8)
+                        bw_emit_type_tags(arena.types, ty, mut tags)
+                        for i in 0..tags.len() {
+                            bw_write_bit(mut bw, true)
+                            bw_write_bits(mut bw, tags[i], 4u8)
+                        }
+                        bw_write_bit(mut bw, false)
+                        bw_write_const(mut bw, arena, ty, val)?
+                    },
+                    6 => {},
+                    7 => bw_write_bits(mut bw, node.a.to_u8(), 7u8),
+                    8 => {
+                        if !ast.version.supports_sop() {
+                            fail .FeatureNotAvailableInVersion
+                        }
+                        let meta = ast.constr_metas[node.a.to_u64()]
+                        if meta.len.to_u64() > FLAT_MAX_CONSTR_FIELDS {
+                            fail .Overflow
+                        }
+                        bw_write_nat_u64(mut bw, meta.tag)
+                        let off = meta.off.to_u64()
+                        let len = meta.len.to_u64()
+                        stack.push(.ListNil)
+                        let i = len
+                        while i > 0u64 {
+                            i -= 1u64
+                            stack.push(.ListCons(cv[off + i]))
+                        }
+                    },
+                    9 => {
+                        if !ast.version.supports_sop() {
+                            fail .FeatureNotAvailableInVersion
+                        }
+                        let off = node.b.to_u64()
+                        let len = node.aux16.to_u64()
+                        stack.push(.ListNil)
+                        let i = len
+                        while i > 0u64 {
+                            i -= 1u64
+                            stack.push(.ListCons(cv[off + i]))
+                        }
+                        stack.push(.Node(node.a))
+                    },
+                    _ => fail .InvalidTermTag(tag),
+                }
             }
-            bw_write_bit(mut bw, false)
         }
-        9 => {
-            bw_write_term(mut bw, ast, mut arena, node.a)?
-            let off = node.b.to_u64()
-            let len = node.aux16.to_u64()
-            for i in 0..len {
-                bw_write_bit(mut bw, true)
-                bw_write_term(mut bw, ast, mut arena, cv[off + i])?
-            }
-            bw_write_bit(mut bw, false)
-        }
-        _ => fail .InvalidTermTag(tag)
     }
 }
 
-/// Encode a `ProgramAst` (using `arena` for constants) into Appendix C Flat bytes.
 pub fn flat_encode(ast: ProgramAst, mut arena: VmArena) -> Vec<u8> fails { FlatError } {
     let bw = bw_new()
     bw_write_nat_u64(mut bw, ast.version.major.to_u64())
     bw_write_nat_u64(mut bw, ast.version.minor.to_u64())
     bw_write_nat_u64(mut bw, ast.version.patch.to_u64())
-    bw_write_term(mut bw, ast, mut arena, ast.root)?
+    bw_write_term_iterative(mut bw, ast, mut arena, ast.root)?
+    bw_write_filler(mut bw)
+    bw.buf
+}
+
+priv fn bw_write_raw_noncanonical_value_prog(
+    policies: [(Vec<u8>, Vec<(Vec<u8>, i64)>)],
+) -> Vec<u8> {
+    let bw = bw_new()
+    bw_write_nat_u64(mut bw, 1u64)
+    bw_write_nat_u64(mut bw, 1u64)
+    bw_write_nat_u64(mut bw, 0u64)
+    bw_write_bits(mut bw, 4u8, 4u8)
+    bw_write_bit(mut bw, true)
+    bw_write_bits(mut bw, 13u8, 4u8)
+    bw_write_bit(mut bw, false)
+    for pi in 0..policies.len() {
+        bw_write_bit(mut bw, true)
+        bw_write_bytes(mut bw, policies[pi].0.view_of())
+        let toks = policies[pi].1
+        for ti in 0..toks.len() {
+            bw_write_bit(mut bw, true)
+            bw_write_bytes(mut bw, toks[ti].0.view_of())
+            let q = toks[ti].1
+            let zz = if q >= 0i64 {
+                q.to_u64() << 1u64
+            } else {
+                ((-1i64 - q).to_u64() << 1u64) | 1u64
+            }
+            bw_write_nat_u64(mut bw, zz)
+        }
+        bw_write_bit(mut bw, false)
+    }
+    bw_write_bit(mut bw, false)
     bw_write_filler(mut bw)
     bw.buf
 }
@@ -973,4 +1336,105 @@ test "flat encode and decode roundtrip" {
     for i in 0..bytes.len() {
         assert bytes[i] == bytes2[i]
     }
+}
+
+test "flat iterative deep nesting, depth bounds, and canonical MaryValue validation" {
+    let arena = VmArena.new()
+    let ast = ProgramAst.new(Version.v1_1_0())
+    let cur = ast.add_const(arena.intern_i64(7))
+    for _ in 0u64..2_500u64 {
+        cur = ast.add_delay(cur)
+    }
+    ast.root = cur
+    let deep_bytes = flat_encode(ast, mut arena)?
+    let arena2 = VmArena.new()
+    let dec_deep = flat_decode(deep_bytes.view_of(), mut arena2, true)?
+    assert dec_deep.terms.len() == 2_501u64
+
+    let br_const = br_new()
+    let deep_list_ty = TY_INTEGER
+    for _ in 0u64..130u64 {
+        deep_list_ty = arena2.types.intern_list(deep_list_ty)
+    }
+    let bw_deep = bw_new()
+    for _ in 0u64..130u64 {
+        bw_write_bit(mut bw_deep, true)
+    }
+    bw_write_bit(mut bw_deep, false)
+    bw_write_filler(mut bw_deep)
+    let scratch = Vec.new<u8>()
+    let r_deep = try br_read_const(
+        mut br_const,
+        bw_deep.buf.view_of(),
+        deep_list_ty,
+        mut arena2,
+        mut scratch,
+    )
+    assert r_deep == .Err(.NestingTooDeep)
+
+    let bw_hdr = bw_new()
+    bw_write_nat_u64(mut bw_hdr, 1u64)
+    bw_write_nat_u64(mut bw_hdr, 1u64)
+    bw_write_nat_u64(mut bw_hdr, 0u64)
+    bw_write_bits(mut bw_hdr, 4u8, 4u8)
+    for _ in 0u64..16u64 {
+        bw_write_bit(mut bw_hdr, true)
+        bw_write_bits(mut bw_hdr, 7u8, 4u8)
+        bw_write_bit(mut bw_hdr, true)
+        bw_write_bits(mut bw_hdr, 5u8, 4u8)
+    }
+    bw_write_bit(mut bw_hdr, true)
+    bw_write_bits(mut bw_hdr, 0u8, 4u8)
+    bw_write_bit(mut bw_hdr, false)
+    bw_write_filler(mut bw_hdr)
+    let r_hdr = try flat_decode(bw_hdr.buf.view_of(), mut arena2, true)
+    assert r_hdr.is_err()
+
+    let bad_order_cur = bw_write_raw_noncanonical_value_prog([
+        ([0x02u8], [([0x01u8], 1i64)]),
+        ([0x01u8], [([0x01u8], 1i64)]),
+    ])
+    assert (try flat_decode(bad_order_cur.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let dup_cur = bw_write_raw_noncanonical_value_prog([
+        ([0x01u8], [([0x01u8], 1i64)]),
+        ([0x01u8], [([0x02u8], 1i64)]),
+    ])
+    assert (try flat_decode(dup_cur.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let bad_order_tok = bw_write_raw_noncanonical_value_prog([
+        ([0x01u8], [([0x02u8], 1i64), ([0x01u8], 1i64)]),
+    ])
+    assert (try flat_decode(bad_order_tok.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let empty_tok_map = bw_write_raw_noncanonical_value_prog([
+        ([0x01u8], []),
+    ])
+    assert (try flat_decode(empty_tok_map.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let zero_qty = bw_write_raw_noncanonical_value_prog([
+        ([0x01u8], [([0x01u8], 0i64)]),
+    ])
+    assert (try flat_decode(zero_qty.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let long_bytes_33 = Vec.with_capacity<u8>(33u64)
+    for _ in 0u64..33u64 {
+        long_bytes_33.push(0x11u8)
+    }
+    let long_cur = bw_write_raw_noncanonical_value_prog([
+        (long_bytes_33.clone(), [([0x01u8], 1i64)]),
+    ])
+    assert (try flat_decode(long_cur.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let long_tok = bw_write_raw_noncanonical_value_prog([
+        ([0x01u8], [(long_bytes_33, 1i64)]),
+    ])
+    assert (try flat_decode(long_tok.view_of(), mut arena2, true)) is .Err(.NonCanonicalValue)
+
+    let ok_val = bw_write_raw_noncanonical_value_prog([
+        ([], [([], 2_000_000i64)]),
+        ([0x01u8], [([0x61u8], 5i64), ([0x62u8], -10i64)]),
+    ])
+    let ok_ast = flat_decode(ok_val.view_of(), mut arena2, true)?
+    assert ok_ast.consts.len() == 1u64
 }

@@ -638,13 +638,21 @@ priv fn bls_g1_mul_u64(p: BlsG1, k: u64) -> BlsG1 {
 }
 
 /// Reduce an arbitrary signed `BigInt` scalar modulo subgroup order `r` into `[0, r - 1]` (4 limbs).
-priv fn scalar_mod_r(s: std.bigint.BigInt) -> [u64; 4] {
-    let r_bi = std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[3]).shl(64u64)
-        .add(std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[2])).shl(64u64)
-        .add(std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[1])).shl(64u64)
-        .add(std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[0]))
-    let rem = s.rem(r_bi) catch { std.DivByZero => std.bigint.BigInt.zero() }
-    let norm = if rem.is_neg() { rem.add(r_bi) } else { rem }
+priv fn bls_scalar_order() -> std.bigint.BigInt {
+    let l3 = std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[3]).shl(192u64)
+    let l2 = std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[2]).shl(128u64)
+    let l1 = std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[1]).shl(64u64)
+    let l0 = std.bigint.BigInt.from_u64(BLS_SUBGROUP_R[0])
+    l3.bit_or(l2).bit_or(l1).bit_or(l0)
+}
+
+priv fn scalar_mod_r_with(s: std.bigint.BigInt, r_bi: std.bigint.BigInt) -> [u64; 4] {
+    let norm = if !s.is_neg() && s.bit_len() <= 254u64 {
+        s.clone()
+    } else {
+        let rem = s.rem(r_bi) catch { std.DivByZero => std.bigint.BigInt.zero() }
+        if rem.is_neg() { rem.add(r_bi) } else { rem }
+    }
     let d: [u64; 4] = [0u64; 4]
     let cur = norm
     for i in 0..4 {
@@ -654,13 +662,61 @@ priv fn scalar_mod_r(s: std.bigint.BigInt) -> [u64; 4] {
     d
 }
 
-pub fn bls_g1_scalar_mul(s: std.bigint.BigInt, p: BlsG1) -> BlsG1 {
-    if p.inf || s.is_zero() {
+priv fn limbs256_bit_len(k: [u64; 4]) -> u64 {
+    let i = 4u64
+    while i > 0u64 {
+        i -= 1u64
+        let w = k[i]
+        if w != 0u64 {
+            let bits = i * 64u64
+            let t = w
+            while t > 0u64 {
+                bits += 1u64
+                t = t >> 1u64
+            }
+            return bits
+        }
+    }
+    0u64
+}
+
+@inline
+priv fn limbs256_window(k: [u64; 4], bit_offset: u64, width: u64) -> u64 {
+    let limb_idx = bit_offset / 64u64
+    let bit_in_limb = bit_offset % 64u64
+    let mask = (1u64 << width) - 1u64
+    let lo = k[limb_idx] >> bit_in_limb
+    if bit_in_limb + width <= 64u64 || limb_idx + 1u64 >= 4u64 {
+        lo & mask
+    } else {
+        let hi = k[limb_idx + 1u64] << (64u64 - bit_in_limb)
+        (lo | hi) & mask
+    }
+}
+
+priv fn pippenger_window_width(active_count: u64, max_bits: u64) -> u64 {
+    let c = if active_count < 16u64 {
+        3u64
+    } else if active_count < 64u64 {
+        4u64
+    } else if active_count < 256u64 {
+        5u64
+    } else if active_count < 1024u64 {
+        6u64
+    } else if active_count < 4096u64 {
+        8u64
+    } else {
+        10u64
+    }
+    if max_bits < c { max_bits } else { c }
+}
+
+priv fn bls_g1_mul_limbs(k: [u64; 4], p: BlsG1, bits: u64) -> BlsG1 {
+    if p.inf || bits == 0u64 {
         return bls_g1_zero()
     }
-    let k = scalar_mod_r(s)
     let acc = bls_g1_zero()
-    let bit = 256u64
+    let bit = bits
     while bit > 0u64 {
         bit -= 1u64
         acc = bls_g1_double(acc)
@@ -669,6 +725,15 @@ pub fn bls_g1_scalar_mul(s: std.bigint.BigInt, p: BlsG1) -> BlsG1 {
         }
     }
     acc
+}
+
+pub fn bls_g1_scalar_mul(s: std.bigint.BigInt, p: BlsG1) -> BlsG1 {
+    if p.inf || s.is_zero() {
+        return bls_g1_zero()
+    }
+    let k = scalar_mod_r_with(s, bls_scalar_order())
+    let bits = limbs256_bit_len(k)
+    bls_g1_mul_limbs(k, p, bits)
 }
 
 /// Fast G1 subgroup membership check (Scott 2021): `[x^2]P == phi(P)` where `phi(x, y) = (beta * x, y)`.
@@ -819,13 +884,12 @@ priv fn bls_g2_mul_u64(p: BlsG2, k: u64) -> BlsG2 {
     acc
 }
 
-pub fn bls_g2_scalar_mul(s: std.bigint.BigInt, p: BlsG2) -> BlsG2 {
-    if p.inf || s.is_zero() {
+priv fn bls_g2_mul_limbs(k: [u64; 4], p: BlsG2, bits: u64) -> BlsG2 {
+    if p.inf || bits == 0u64 {
         return bls_g2_zero()
     }
-    let k = scalar_mod_r(s)
     let acc = bls_g2_zero()
-    let bit = 256u64
+    let bit = bits
     while bit > 0u64 {
         bit -= 1u64
         acc = bls_g2_double(acc)
@@ -834,6 +898,15 @@ pub fn bls_g2_scalar_mul(s: std.bigint.BigInt, p: BlsG2) -> BlsG2 {
         }
     }
     acc
+}
+
+pub fn bls_g2_scalar_mul(s: std.bigint.BigInt, p: BlsG2) -> BlsG2 {
+    if p.inf || s.is_zero() {
+        return bls_g2_zero()
+    }
+    let k = scalar_mod_r_with(s, bls_scalar_order())
+    let bits = limbs256_bit_len(k)
+    bls_g2_mul_limbs(k, p, bits)
 }
 
 /// G2 Frobenius endomorphism `psi(P)` in Jacobian coordinates.
@@ -999,20 +1072,158 @@ pub fn bls_final_verify(a: BlsMlResult, b: BlsMlResult) -> bool {
 
 pub fn bls_g1_msm(scalars: [std.bigint.BigInt], points: [BlsG1]) -> BlsG1 {
     let n = if scalars.len() < points.len() { scalars.len() } else { points.len() }
-    let acc = bls_g1_zero()
-    for i in 0..n {
-        acc = bls_g1_add(acc, bls_g1_scalar_mul(scalars[i], points[i]))
+    if n == 0u64 {
+        return bls_g1_zero()
     }
-    acc
+    let r_bi = bls_scalar_order()
+    let active_scalars = Vec.with_capacity<[u64; 4]>(n)
+    let active_points = Vec.with_capacity<BlsG1>(n)
+    let active_bits = Vec.with_capacity<u64>(n)
+    let max_bits = 0u64
+    for i in 0..n {
+        let p = points[i]
+        if p.inf || scalars[i].is_zero() {
+            continue
+        }
+        let k = scalar_mod_r_with(scalars[i], r_bi)
+        let bl = limbs256_bit_len(k)
+        if bl == 0u64 {
+            continue
+        }
+        if bl > max_bits {
+            max_bits = bl
+        }
+        active_scalars.push(k)
+        active_points.push(p.clone())
+        active_bits.push(bl)
+    }
+    let active_count = active_scalars.len()
+    if active_count == 0u64 || max_bits == 0u64 {
+        return bls_g1_zero()
+    }
+    if active_count <= 4u64 {
+        let acc = bls_g1_zero()
+        for i in 0..active_count {
+            acc = bls_g1_add(acc, bls_g1_mul_limbs(active_scalars[i], active_points[i], active_bits[i]))
+        }
+        return acc
+    }
+    let c = pippenger_window_width(active_count, max_bits)
+    let num_buckets = (1u64 << c) - 1u64
+    let num_windows = (max_bits + c - 1u64) / c
+    let total = bls_g1_zero()
+    let buckets = Vec.with_capacity<BlsG1>(num_buckets)
+    for _ in 0..num_buckets {
+        buckets.push(bls_g1_zero())
+    }
+    let w = num_windows
+    while w > 0u64 {
+        w -= 1u64
+        if w < num_windows - 1u64 {
+            for _ in 0..c {
+                total = bls_g1_double(total)
+            }
+        }
+        for b in 0..num_buckets {
+            buckets[b] = bls_g1_zero()
+        }
+        let bit_off = w * c
+        for i in 0..active_count {
+            let digit = limbs256_window(active_scalars[i], bit_off, c)
+            if digit != 0u64 {
+                let b_idx = digit - 1u64
+                buckets[b_idx] = bls_g1_add(buckets[b_idx], active_points[i])
+            }
+        }
+        let running_sum = bls_g1_zero()
+        let window_sum = bls_g1_zero()
+        let b_rev = num_buckets
+        while b_rev > 0u64 {
+            b_rev -= 1u64
+            running_sum = bls_g1_add(running_sum, buckets[b_rev])
+            window_sum = bls_g1_add(window_sum, running_sum)
+        }
+        total = bls_g1_add(total, window_sum)
+    }
+    total
 }
 
 pub fn bls_g2_msm(scalars: [std.bigint.BigInt], points: [BlsG2]) -> BlsG2 {
     let n = if scalars.len() < points.len() { scalars.len() } else { points.len() }
-    let acc = bls_g2_zero()
-    for i in 0..n {
-        acc = bls_g2_add(acc, bls_g2_scalar_mul(scalars[i], points[i]))
+    if n == 0u64 {
+        return bls_g2_zero()
     }
-    acc
+    let r_bi = bls_scalar_order()
+    let active_scalars = Vec.with_capacity<[u64; 4]>(n)
+    let active_points = Vec.with_capacity<BlsG2>(n)
+    let active_bits = Vec.with_capacity<u64>(n)
+    let max_bits = 0u64
+    for i in 0..n {
+        let p = points[i]
+        if p.inf || scalars[i].is_zero() {
+            continue
+        }
+        let k = scalar_mod_r_with(scalars[i], r_bi)
+        let bl = limbs256_bit_len(k)
+        if bl == 0u64 {
+            continue
+        }
+        if bl > max_bits {
+            max_bits = bl
+        }
+        active_scalars.push(k)
+        active_points.push(p.clone())
+        active_bits.push(bl)
+    }
+    let active_count = active_scalars.len()
+    if active_count == 0u64 || max_bits == 0u64 {
+        return bls_g2_zero()
+    }
+    if active_count <= 4u64 {
+        let acc = bls_g2_zero()
+        for i in 0..active_count {
+            acc = bls_g2_add(acc, bls_g2_mul_limbs(active_scalars[i], active_points[i], active_bits[i]))
+        }
+        return acc
+    }
+    let c = pippenger_window_width(active_count, max_bits)
+    let num_buckets = (1u64 << c) - 1u64
+    let num_windows = (max_bits + c - 1u64) / c
+    let total = bls_g2_zero()
+    let buckets = Vec.with_capacity<BlsG2>(num_buckets)
+    for _ in 0..num_buckets {
+        buckets.push(bls_g2_zero())
+    }
+    let w = num_windows
+    while w > 0u64 {
+        w -= 1u64
+        if w < num_windows - 1u64 {
+            for _ in 0..c {
+                total = bls_g2_double(total)
+            }
+        }
+        for b in 0..num_buckets {
+            buckets[b] = bls_g2_zero()
+        }
+        let bit_off = w * c
+        for i in 0..active_count {
+            let digit = limbs256_window(active_scalars[i], bit_off, c)
+            if digit != 0u64 {
+                let b_idx = digit - 1u64
+                buckets[b_idx] = bls_g2_add(buckets[b_idx], active_points[i])
+            }
+        }
+        let running_sum = bls_g2_zero()
+        let window_sum = bls_g2_zero()
+        let b_rev = num_buckets
+        while b_rev > 0u64 {
+            b_rev -= 1u64
+            running_sum = bls_g2_add(running_sum, buckets[b_rev])
+            window_sum = bls_g2_add(window_sum, running_sum)
+        }
+        total = bls_g2_add(total, window_sum)
+    }
+    total
 }
 
 // ============================================================

@@ -1,0 +1,980 @@
+namespace uplc
+
+priv const ED_MASK51: u64 = 0x7_FFFF_FFFF_FFFFu64
+
+@derive(Copy, Eq)
+priv struct EdFe51 {
+    v: [u64; 5],
+}
+
+priv const ED_FE_ZERO: EdFe51 = EdFe51 { v: [0u64, 0u64, 0u64, 0u64, 0u64] }
+priv const ED_FE_ONE: EdFe51 = EdFe51 { v: [1u64, 0u64, 0u64, 0u64, 0u64] }
+
+priv const ED_FE_D: EdFe51 = EdFe51 {
+    v: [
+        929955233495203u64,
+        466365720129213u64,
+        1662059464998953u64,
+        2033849074728123u64,
+        1442794654840575u64,
+    ],
+}
+
+priv const ED_FE_D2: EdFe51 = EdFe51 {
+    v: [
+        1859910466990425u64,
+        932731440258426u64,
+        1072319116312658u64,
+        1815898335770999u64,
+        633789495995903u64,
+    ],
+}
+
+priv const ED_FE_SQRTM1: EdFe51 = EdFe51 {
+    v: [
+        1718705420411056u64,
+        234908883556509u64,
+        2233514472574048u64,
+        2117202627021982u64,
+        765476049583133u64,
+    ],
+}
+
+priv const ED_BASE_X: EdFe51 = EdFe51 {
+    v: [
+        1738742601995546u64,
+        1146398526822698u64,
+        2070867633025821u64,
+        562264141797630u64,
+        587772402128613u64,
+    ],
+}
+
+priv const ED_BASE_Y: EdFe51 = EdFe51 {
+    v: [
+        1801439850948184u64,
+        1351079888211148u64,
+        450359962737049u64,
+        900719925474099u64,
+        1801439850948198u64,
+    ],
+}
+
+priv const ED_BASE_T: EdFe51 = EdFe51 {
+    v: [
+        1841354044333475u64,
+        16398895984059u64,
+        755974180946558u64,
+        900171276175154u64,
+        1821297809914039u64,
+    ],
+}
+
+priv const ED_SC_L_BYTES: [u8; 32] = [
+    0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+    0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+]
+
+priv const ED_SC_L_U64: [u64; 4] = [
+    0x5812_631A_5CF5_D3EDu64,
+    0x14DE_F9DE_A2F7_9CD6u64,
+    0x0000_0000_0000_0000u64,
+    0x1000_0000_0000_0000u64,
+]
+
+priv const ED_SMALL_ORDER: [[u8; 32]; 7] = [
+    [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ],
+    [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ],
+    [
+        0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8,
+        0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8,
+        0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8,
+        0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x05u8,
+    ],
+    [
+        0xc7u8, 0x17u8, 0x6au8, 0x70u8, 0x3du8, 0x4du8, 0xd8u8, 0x4fu8,
+        0xbau8, 0x3cu8, 0x0bu8, 0x76u8, 0x0du8, 0x10u8, 0x67u8, 0x0fu8,
+        0x2au8, 0x20u8, 0x53u8, 0xfau8, 0x2cu8, 0x39u8, 0xccu8, 0xc6u8,
+        0x4eu8, 0xc7u8, 0xfdu8, 0x77u8, 0x92u8, 0xacu8, 0x03u8, 0x7au8,
+    ],
+    [
+        0xecu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8,
+    ],
+    [
+        0xedu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8,
+    ],
+    [
+        0xeeu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8,
+    ],
+]
+
+@inline
+priv fn ed_u64_le(s: [u8], off: u64) -> u64 {
+    s[off].to_u64()
+        | (s[off + 1u64].to_u64() << 8u64)
+        | (s[off + 2u64].to_u64() << 16u64)
+        | (s[off + 3u64].to_u64() << 24u64)
+        | (s[off + 4u64].to_u64() << 32u64)
+        | (s[off + 5u64].to_u64() << 40u64)
+        | (s[off + 6u64].to_u64() << 48u64)
+        | (s[off + 7u64].to_u64() << 56u64)
+}
+
+@inline
+priv fn ed_put_u64_le(mut out: [u8], off: u64, v: u64) {
+    out[off] = (v & 0xffu64).to_u8()
+    out[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    out[off + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    out[off + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    out[off + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    out[off + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    out[off + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    out[off + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+}
+
+@inline
+priv fn ed_load3(s: [u8], off: u64) -> i64 {
+    (s[off].to_u64()
+        | (s[off + 1u64].to_u64() << 8u64)
+        | (s[off + 2u64].to_u64() << 16u64)).to_i64()
+}
+
+@inline
+priv fn ed_load4(s: [u8], off: u64) -> i64 {
+    (s[off].to_u64()
+        | (s[off + 1u64].to_u64() << 8u64)
+        | (s[off + 2u64].to_u64() << 16u64)
+        | (s[off + 3u64].to_u64() << 24u64)).to_i64()
+}
+
+@inline @overflow(wrap)
+priv fn ed_fe_carry(f: EdFe51) -> EdFe51 {
+    let h0 = f.v[0]
+    let h1 = f.v[1]
+    let h2 = f.v[2]
+    let h3 = f.v[3]
+    let h4 = f.v[4]
+    h1 = h1 + (h0 >> 51u64)
+    h0 = h0 & ED_MASK51
+    h2 = h2 + (h1 >> 51u64)
+    h1 = h1 & ED_MASK51
+    h3 = h3 + (h2 >> 51u64)
+    h2 = h2 & ED_MASK51
+    h4 = h4 + (h3 >> 51u64)
+    h3 = h3 & ED_MASK51
+    h0 = h0 + 19u64 * (h4 >> 51u64)
+    h4 = h4 & ED_MASK51
+    h1 = h1 + (h0 >> 51u64)
+    h0 = h0 & ED_MASK51
+    EdFe51 { v: [h0, h1, h2, h3, h4] }
+}
+
+priv fn ed_fe_frombytes(s: [u8; 32]) -> EdFe51 {
+    EdFe51 {
+        v: [
+            ed_u64_le(s, 0u64) & ED_MASK51,
+            (ed_u64_le(s, 6u64) >> 3u64) & ED_MASK51,
+            (ed_u64_le(s, 12u64) >> 6u64) & ED_MASK51,
+            (ed_u64_le(s, 19u64) >> 1u64) & ED_MASK51,
+            (ed_u64_le(s, 24u64) >> 12u64) & ED_MASK51,
+        ],
+    }
+}
+
+@overflow(wrap)
+priv fn ed_fe_reduce(f: EdFe51) -> EdFe51 {
+    let c = ed_fe_carry(ed_fe_carry(f))
+    let t0 = c.v[0] + 19u64
+    let t1 = c.v[1] + (t0 >> 51u64)
+    t0 = t0 & ED_MASK51
+    let t2 = c.v[2] + (t1 >> 51u64)
+    t1 = t1 & ED_MASK51
+    let t3 = c.v[3] + (t2 >> 51u64)
+    t2 = t2 & ED_MASK51
+    let t4 = c.v[4] + (t3 >> 51u64)
+    t3 = t3 & ED_MASK51
+    t0 = t0 + 19u64 * (t4 >> 51u64)
+    t4 = t4 & ED_MASK51
+
+    t0 = t0 + (0x8_0000_0000_0000u64 - 19u64)
+    t1 = t1 + (0x8_0000_0000_0000u64 - 1u64)
+    t2 = t2 + (0x8_0000_0000_0000u64 - 1u64)
+    t3 = t3 + (0x8_0000_0000_0000u64 - 1u64)
+    t4 = t4 + (0x8_0000_0000_0000u64 - 1u64)
+
+    t1 = t1 + (t0 >> 51u64)
+    t0 = t0 & ED_MASK51
+    t2 = t2 + (t1 >> 51u64)
+    t1 = t1 & ED_MASK51
+    t3 = t3 + (t2 >> 51u64)
+    t2 = t2 & ED_MASK51
+    t4 = t4 + (t3 >> 51u64)
+    t3 = t3 & ED_MASK51
+    t4 = t4 & ED_MASK51
+    EdFe51 { v: [t0, t1, t2, t3, t4] }
+}
+
+@overflow(wrap)
+priv fn ed_fe_tobytes(h: EdFe51) -> [u8; 32] {
+    let t = ed_fe_reduce(h)
+    let out: [u8; 32] = [0u8; 32]
+    ed_put_u64_le(mut out, 0u64, t.v[0] | (t.v[1] << 51u64))
+    ed_put_u64_le(mut out, 8u64, (t.v[1] >> 13u64) | (t.v[2] << 38u64))
+    ed_put_u64_le(mut out, 16u64, (t.v[2] >> 26u64) | (t.v[3] << 25u64))
+    ed_put_u64_le(mut out, 24u64, (t.v[3] >> 39u64) | (t.v[4] << 12u64))
+    out
+}
+
+@inline @overflow(wrap)
+priv fn ed_fe_add(f: EdFe51, g: EdFe51) -> EdFe51 {
+    ed_fe_carry(EdFe51 {
+        v: [
+            f.v[0] + g.v[0],
+            f.v[1] + g.v[1],
+            f.v[2] + g.v[2],
+            f.v[3] + g.v[3],
+            f.v[4] + g.v[4],
+        ],
+    })
+}
+
+@inline @overflow(wrap)
+priv fn ed_fe_sub(f: EdFe51, g: EdFe51) -> EdFe51 {
+    let gc = ed_fe_carry(g)
+    ed_fe_carry(EdFe51 {
+        v: [
+            (f.v[0] + 0xF_FFFF_FFFF_FFDAu64) - gc.v[0],
+            (f.v[1] + 0xF_FFFF_FFFF_FFFEu64) - gc.v[1],
+            (f.v[2] + 0xF_FFFF_FFFF_FFFEu64) - gc.v[2],
+            (f.v[3] + 0xF_FFFF_FFFF_FFFEu64) - gc.v[3],
+            (f.v[4] + 0xF_FFFF_FFFF_FFFEu64) - gc.v[4],
+        ],
+    })
+}
+
+@inline
+priv fn ed_fe_neg(f: EdFe51) -> EdFe51 {
+    ed_fe_sub(ED_FE_ZERO, f)
+}
+
+@inline @overflow(wrap)
+priv fn ed_fe_cmov(mut f: EdFe51, g: EdFe51, b: u64) {
+    let mask = 0u64 - (b & 1u64)
+    f.v[0] = f.v[0] ^ (mask & (f.v[0] ^ g.v[0]))
+    f.v[1] = f.v[1] ^ (mask & (f.v[1] ^ g.v[1]))
+    f.v[2] = f.v[2] ^ (mask & (f.v[2] ^ g.v[2]))
+    f.v[3] = f.v[3] ^ (mask & (f.v[3] ^ g.v[3]))
+    f.v[4] = f.v[4] ^ (mask & (f.v[4] ^ g.v[4]))
+}
+
+@inline
+priv fn ed_fe_isneg(f: EdFe51) -> u64 {
+    (ed_fe_tobytes(f)[0] & 1u8).to_u64()
+}
+
+@inline
+priv fn ed_fe_iszero(f: EdFe51) -> u64 {
+    let s = ed_fe_tobytes(f)
+    let acc: u64 = 0u64
+    for i in 0u64..32u64 {
+        acc = acc | s[i].to_u64()
+    }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+@inline @overflow(wrap)
+priv fn ed_wadd(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide {
+    std.crypto.ct_add_wide(a, b)
+}
+
+@inline @overflow(wrap)
+priv fn ed_wshl1(w: std.u64.Wide) -> std.u64.Wide {
+    std.u64.Wide { lo: w.lo << 1u64, hi: (w.hi << 1u64) | (w.lo >> 63u64) }
+}
+
+@inline @overflow(wrap)
+priv fn ed_wshr51(w: std.u64.Wide) -> u64 {
+    (w.lo >> 51u64) | (w.hi << 13u64)
+}
+
+@inline @overflow(wrap)
+priv fn ed_fe_reduce_wide(
+    r0: std.u64.Wide,
+    r1: std.u64.Wide,
+    r2: std.u64.Wide,
+    r3: std.u64.Wide,
+    r4: std.u64.Wide,
+) -> EdFe51 {
+    let h0 = r0.lo & ED_MASK51
+    let r1c = ed_wadd(r1, std.u64.Wide { lo: ed_wshr51(r0), hi: 0u64 })
+    let h1 = r1c.lo & ED_MASK51
+    let r2c = ed_wadd(r2, std.u64.Wide { lo: ed_wshr51(r1c), hi: 0u64 })
+    let h2 = r2c.lo & ED_MASK51
+    let r3c = ed_wadd(r3, std.u64.Wide { lo: ed_wshr51(r2c), hi: 0u64 })
+    let h3 = r3c.lo & ED_MASK51
+    let r4c = ed_wadd(r4, std.u64.Wide { lo: ed_wshr51(r3c), hi: 0u64 })
+    let h4 = r4c.lo & ED_MASK51
+    let wrap0 = ed_wadd(std.u64.Wide { lo: h0, hi: 0u64 }, 19u64.mul_wide(ed_wshr51(r4c)))
+    h0 = wrap0.lo & ED_MASK51
+    h1 = h1 + ed_wshr51(wrap0)
+    h2 = h2 + (h1 >> 51u64)
+    h1 = h1 & ED_MASK51
+    EdFe51 { v: [h0, h1, h2, h3, h4] }
+}
+
+@overflow(wrap)
+priv fn ed_fe_mul(f: EdFe51, g: EdFe51) -> EdFe51 {
+    let f0 = f.v[0]
+    let f1 = f.v[1]
+    let f2 = f.v[2]
+    let f3 = f.v[3]
+    let f4 = f.v[4]
+    let g0 = g.v[0]
+    let g1 = g.v[1]
+    let g2 = g.v[2]
+    let g3 = g.v[3]
+    let g4 = g.v[4]
+    let f1_19 = 19u64 * f1
+    let f2_19 = 19u64 * f2
+    let f3_19 = 19u64 * f3
+    let f4_19 = 19u64 * f4
+    let r0 = ed_wadd(
+        ed_wadd(f0.mul_wide(g0), f1_19.mul_wide(g4)),
+        ed_wadd(ed_wadd(f2_19.mul_wide(g3), f3_19.mul_wide(g2)), f4_19.mul_wide(g1)),
+    )
+    let r1 = ed_wadd(
+        ed_wadd(f0.mul_wide(g1), f1.mul_wide(g0)),
+        ed_wadd(ed_wadd(f2_19.mul_wide(g4), f3_19.mul_wide(g3)), f4_19.mul_wide(g2)),
+    )
+    let r2 = ed_wadd(
+        ed_wadd(f0.mul_wide(g2), f1.mul_wide(g1)),
+        ed_wadd(ed_wadd(f2.mul_wide(g0), f3_19.mul_wide(g4)), f4_19.mul_wide(g3)),
+    )
+    let r3 = ed_wadd(
+        ed_wadd(f0.mul_wide(g3), f1.mul_wide(g2)),
+        ed_wadd(ed_wadd(f2.mul_wide(g1), f3.mul_wide(g0)), f4_19.mul_wide(g4)),
+    )
+    let r4 = ed_wadd(
+        ed_wadd(f0.mul_wide(g4), f1.mul_wide(g3)),
+        ed_wadd(ed_wadd(f2.mul_wide(g2), f3.mul_wide(g1)), f4.mul_wide(g0)),
+    )
+    ed_fe_reduce_wide(r0, r1, r2, r3, r4)
+}
+
+@overflow(wrap)
+priv fn ed_fe_sq(f: EdFe51) -> EdFe51 {
+    let f0 = f.v[0]
+    let f1 = f.v[1]
+    let f2 = f.v[2]
+    let f3 = f.v[3]
+    let f4 = f.v[4]
+    let f0_2 = f0 << 1u64
+    let f1_2 = f1 << 1u64
+    let f1_38 = 38u64 * f1
+    let f2_38 = 38u64 * f2
+    let f3_38 = 38u64 * f3
+    let f3_19 = 19u64 * f3
+    let f4_19 = 19u64 * f4
+    let r0 = ed_wadd(f0.mul_wide(f0), ed_wadd(f1_38.mul_wide(f4), f2_38.mul_wide(f3)))
+    let r1 = ed_wadd(f0_2.mul_wide(f1), ed_wadd(f2_38.mul_wide(f4), f3_19.mul_wide(f3)))
+    let r2 = ed_wadd(f0_2.mul_wide(f2), ed_wadd(f1.mul_wide(f1), f3_38.mul_wide(f4)))
+    let r3 = ed_wadd(f0_2.mul_wide(f3), ed_wadd(f1_2.mul_wide(f2), f4_19.mul_wide(f4)))
+    let r4 = ed_wadd(f0_2.mul_wide(f4), ed_wadd(f1_2.mul_wide(f3), f2.mul_wide(f2)))
+    ed_fe_reduce_wide(r0, r1, r2, r3, r4)
+}
+
+@overflow(wrap)
+priv fn ed_fe_sq2(f: EdFe51) -> EdFe51 {
+    let f0 = f.v[0]
+    let f1 = f.v[1]
+    let f2 = f.v[2]
+    let f3 = f.v[3]
+    let f4 = f.v[4]
+    let f0_2 = f0 << 1u64
+    let f1_2 = f1 << 1u64
+    let f1_38 = 38u64 * f1
+    let f2_38 = 38u64 * f2
+    let f3_38 = 38u64 * f3
+    let f3_19 = 19u64 * f3
+    let f4_19 = 19u64 * f4
+    let r0 = ed_wshl1(ed_wadd(f0.mul_wide(f0), ed_wadd(f1_38.mul_wide(f4), f2_38.mul_wide(f3))))
+    let r1 = ed_wshl1(ed_wadd(f0_2.mul_wide(f1), ed_wadd(f2_38.mul_wide(f4), f3_19.mul_wide(f3))))
+    let r2 = ed_wshl1(ed_wadd(f0_2.mul_wide(f2), ed_wadd(f1.mul_wide(f1), f3_38.mul_wide(f4))))
+    let r3 = ed_wshl1(ed_wadd(f0_2.mul_wide(f3), ed_wadd(f1_2.mul_wide(f2), f4_19.mul_wide(f4))))
+    let r4 = ed_wshl1(ed_wadd(f0_2.mul_wide(f4), ed_wadd(f1_2.mul_wide(f3), f2.mul_wide(f2))))
+    ed_fe_reduce_wide(r0, r1, r2, r3, r4)
+}
+
+priv fn ed_fe_sq_n(x: EdFe51, n: u64) -> EdFe51 {
+    let r = x
+    for _ in 0u64..n {
+        r = ed_fe_sq(r)
+    }
+    r
+}
+
+priv fn ed_fe_invert(z: EdFe51) -> EdFe51 {
+    let t0 = ed_fe_sq(z)
+    let t1 = ed_fe_sq(ed_fe_sq(t0))
+    t1 = ed_fe_mul(z, t1)
+    t0 = ed_fe_mul(t0, t1)
+    let t2 = ed_fe_sq(t0)
+    t1 = ed_fe_mul(t1, t2)
+    t2 = ed_fe_sq_n(t1, 5u64)
+    t1 = ed_fe_mul(t2, t1)
+    t2 = ed_fe_sq_n(t1, 10u64)
+    t2 = ed_fe_mul(t2, t1)
+    let t3 = ed_fe_sq_n(t2, 20u64)
+    t2 = ed_fe_mul(t3, t2)
+    t2 = ed_fe_sq_n(t2, 10u64)
+    t1 = ed_fe_mul(t2, t1)
+    t2 = ed_fe_sq_n(t1, 50u64)
+    t2 = ed_fe_mul(t2, t1)
+    t3 = ed_fe_sq_n(t2, 100u64)
+    t2 = ed_fe_mul(t3, t2)
+    t2 = ed_fe_sq_n(t2, 50u64)
+    t1 = ed_fe_mul(t2, t1)
+    t1 = ed_fe_sq_n(t1, 5u64)
+    ed_fe_mul(t1, t0)
+}
+
+priv fn ed_fe_pow22523(z: EdFe51) -> EdFe51 {
+    let t0 = ed_fe_sq(z)
+    let t1 = ed_fe_sq(ed_fe_sq(t0))
+    t1 = ed_fe_mul(z, t1)
+    t0 = ed_fe_mul(t0, t1)
+    t0 = ed_fe_sq(t0)
+    t0 = ed_fe_mul(t1, t0)
+    t1 = ed_fe_sq_n(t0, 5u64)
+    t0 = ed_fe_mul(t1, t0)
+    t1 = ed_fe_sq_n(t0, 10u64)
+    t1 = ed_fe_mul(t1, t0)
+    let t2 = ed_fe_sq_n(t1, 20u64)
+    t1 = ed_fe_mul(t2, t1)
+    t1 = ed_fe_sq_n(t1, 10u64)
+    t0 = ed_fe_mul(t1, t0)
+    t1 = ed_fe_sq_n(t0, 50u64)
+    t1 = ed_fe_mul(t1, t0)
+    t2 = ed_fe_sq_n(t1, 100u64)
+    t1 = ed_fe_mul(t2, t1)
+    t1 = ed_fe_sq_n(t1, 50u64)
+    t0 = ed_fe_mul(t1, t0)
+    t0 = ed_fe_sq(ed_fe_sq(t0))
+    ed_fe_mul(t0, z)
+}
+
+priv struct EdGeP3 {
+    x: EdFe51,
+    y: EdFe51,
+    z: EdFe51,
+    t: EdFe51,
+}
+
+priv struct EdGeP2 {
+    x: EdFe51,
+    y: EdFe51,
+    z: EdFe51,
+}
+
+priv struct EdGeP1P1 {
+    x: EdFe51,
+    y: EdFe51,
+    z: EdFe51,
+    t: EdFe51,
+}
+
+priv struct EdGeCached {
+    y_plus_x: EdFe51,
+    y_minus_x: EdFe51,
+    z: EdFe51,
+    t2d: EdFe51,
+}
+
+priv fn ed_ge_base() -> EdGeP3 {
+    EdGeP3 { x: ED_BASE_X, y: ED_BASE_Y, z: ED_FE_ONE, t: ED_BASE_T }
+}
+
+priv fn ed_ge_p2_zero() -> EdGeP2 {
+    EdGeP2 { x: ED_FE_ZERO, y: ED_FE_ONE, z: ED_FE_ONE }
+}
+
+priv fn ed_ge_p3_to_cached(p: EdGeP3) -> EdGeCached {
+    EdGeCached {
+        y_plus_x: ed_fe_add(p.y, p.x),
+        y_minus_x: ed_fe_sub(p.y, p.x),
+        z: p.z,
+        t2d: ed_fe_mul(p.t, ED_FE_D2),
+    }
+}
+
+priv fn ed_ge_p1p1_to_p2(p: EdGeP1P1) -> EdGeP2 {
+    EdGeP2 {
+        x: ed_fe_mul(p.x, p.t),
+        y: ed_fe_mul(p.y, p.z),
+        z: ed_fe_mul(p.z, p.t),
+    }
+}
+
+priv fn ed_ge_p1p1_to_p3(p: EdGeP1P1) -> EdGeP3 {
+    EdGeP3 {
+        x: ed_fe_mul(p.x, p.t),
+        y: ed_fe_mul(p.y, p.z),
+        z: ed_fe_mul(p.z, p.t),
+        t: ed_fe_mul(p.x, p.y),
+    }
+}
+
+priv fn ed_ge_p2_dbl(p: EdGeP2) -> EdGeP1P1 {
+    let xx = ed_fe_sq(p.x)
+    let yy = ed_fe_sq(p.y)
+    let b = ed_fe_sq2(p.z)
+    let a = ed_fe_add(p.x, p.y)
+    let t0 = ed_fe_sq(a)
+    let y_plus_x2 = ed_fe_add(yy, xx)
+    let z = ed_fe_sub(yy, xx)
+    EdGeP1P1 {
+        x: ed_fe_sub(t0, y_plus_x2),
+        y: y_plus_x2,
+        z,
+        t: ed_fe_sub(b, z),
+    }
+}
+
+priv fn ed_ge_p3_dbl(p: EdGeP3) -> EdGeP1P1 {
+    ed_ge_p2_dbl(EdGeP2 { x: p.x, y: p.y, z: p.z })
+}
+
+priv fn ed_ge_add(p: EdGeP3, q: EdGeCached) -> EdGeP1P1 {
+    let a = ed_fe_mul(ed_fe_add(p.y, p.x), q.y_plus_x)
+    let b = ed_fe_mul(ed_fe_sub(p.y, p.x), q.y_minus_x)
+    let c = ed_fe_mul(q.t2d, p.t)
+    let zz = ed_fe_mul(p.z, q.z)
+    let t0 = ed_fe_add(zz, zz)
+    EdGeP1P1 {
+        x: ed_fe_sub(a, b),
+        y: ed_fe_add(a, b),
+        z: ed_fe_add(t0, c),
+        t: ed_fe_sub(t0, c),
+    }
+}
+
+priv fn ed_ge_sub(p: EdGeP3, q: EdGeCached) -> EdGeP1P1 {
+    let a = ed_fe_mul(ed_fe_add(p.y, p.x), q.y_minus_x)
+    let b = ed_fe_mul(ed_fe_sub(p.y, p.x), q.y_plus_x)
+    let c = ed_fe_mul(q.t2d, p.t)
+    let zz = ed_fe_mul(p.z, q.z)
+    let t0 = ed_fe_add(zz, zz)
+    EdGeP1P1 {
+        x: ed_fe_sub(a, b),
+        y: ed_fe_add(a, b),
+        z: ed_fe_sub(t0, c),
+        t: ed_fe_add(t0, c),
+    }
+}
+
+priv fn ed_ge_neg(p: EdGeP3) -> EdGeP3 {
+    EdGeP3 { x: ed_fe_neg(p.x), y: p.y, z: p.z, t: ed_fe_neg(p.t) }
+}
+
+priv fn ed_ge_p2_tobytes(h: EdGeP2) -> [u8; 32] {
+    let recip = ed_fe_invert(h.z)
+    let x = ed_fe_mul(h.x, recip)
+    let y = ed_fe_mul(h.y, recip)
+    let s = ed_fe_tobytes(y)
+    s[31] = s[31] ^ ((ed_fe_isneg(x) & 1u64).to_u8() << 7u8)
+    s
+}
+
+@overflow(wrap)
+priv fn ed_ge_is_canonical(s: [u8; 32]) -> bool {
+    let c: u64 = ((s[31] & 0x7fu8) ^ 0x7fu8).to_u64()
+    let i: u64 = 30u64
+    while i > 0u64 {
+        c = c | (s[i] ^ 0xffu8).to_u64()
+        i -= 1u64
+    }
+    let c_bit: u64 = ((c - 1u64) >> 8u64) & 1u64
+    let d_bit: u64 = ((0xedu64 - 1u64 - s[0].to_u64()) >> 8u64) & 1u64
+    (1u64 - (c_bit & d_bit)) == 1u64
+}
+
+@overflow(wrap)
+priv fn ed_ge_has_small_order(s: [u8; 32]) -> bool {
+    let c: [u64; 7] = [0u64; 7]
+    for j in 0u64..31u64 {
+        for i in 0u64..7u64 {
+            c[i] = c[i] | (s[j] ^ ED_SMALL_ORDER[i][j]).to_u64()
+        }
+    }
+    for i in 0u64..7u64 {
+        c[i] = c[i] | ((s[31] & 0x7fu8) ^ ED_SMALL_ORDER[i][31]).to_u64()
+    }
+    let k: u64 = 0u64
+    for i in 0u64..7u64 {
+        k = k | (c[i] - 1u64)
+    }
+    ((k >> 8u64) & 1u64) == 1u64
+}
+
+priv fn ed_ge_frombytes(s: [u8; 32]) -> Option<EdGeP3> {
+    let y = ed_fe_frombytes(s)
+    let z = ED_FE_ONE
+    let u = ed_fe_sq(y)
+    let v = ed_fe_mul(u, ED_FE_D)
+    u = ed_fe_sub(u, z)
+    v = ed_fe_add(v, z)
+
+    let v3 = ed_fe_mul(ed_fe_sq(v), v)
+    let x = ed_fe_mul(ed_fe_mul(ed_fe_sq(v3), v), u)
+    x = ed_fe_pow22523(x)
+    x = ed_fe_mul(ed_fe_mul(x, v3), u)
+
+    let vxx = ed_fe_mul(ed_fe_sq(x), v)
+    let has_m_root = ed_fe_iszero(ed_fe_sub(vxx, u))
+    let has_p_root = ed_fe_iszero(ed_fe_add(vxx, u))
+    let x_sqrtm1 = ed_fe_mul(x, ED_FE_SQRTM1)
+    ed_fe_cmov(mut x, x_sqrtm1, 1u64 - has_m_root)
+
+    let negx = ed_fe_neg(x)
+    let sign = (s[31] >> 7u8).to_u64()
+    ed_fe_cmov(mut x, negx, ed_fe_isneg(x) ^ sign)
+    let t = ed_fe_mul(x, y)
+
+    if (has_m_root | has_p_root) == 1u64 {
+        .Some(EdGeP3 { x, y, z, t })
+    } else {
+        .None
+    }
+}
+
+priv fn ed_slide_vartime(a: [u8; 32]) -> [i64; 256] {
+    let r: [i64; 256] = [0i64; 256]
+    for i in 0u64..256u64 {
+        r[i] = ((a[i >> 3u64] >> (i & 7u64).to_u8()) & 1u8).to_u64().to_i64()
+    }
+    for i in 0u64..256u64 {
+        if r[i] == 0i64 {
+            continue
+        }
+        let b: u64 = 1u64
+        while b <= 6u64 && i + b < 256u64 {
+            if r[i + b] != 0i64 {
+                let ribs = r[i + b] << b.to_i64()
+                let cmp_add = r[i] + ribs
+                if cmp_add <= 15i64 {
+                    r[i] = cmp_add
+                    r[i + b] = 0i64
+                } else {
+                    let cmp_sub = r[i] - ribs
+                    if cmp_sub < -15i64 {
+                        break
+                    }
+                    r[i] = cmp_sub
+                    let k: u64 = i + b
+                    while k < 256u64 {
+                        if r[k] == 0i64 {
+                            r[k] = 1i64
+                            break
+                        }
+                        r[k] = 0i64
+                        k += 1u64
+                    }
+                }
+            }
+            b += 1u64
+        }
+    }
+    r
+}
+
+priv fn ed_odd_multiples(base: EdGeP3) -> [EdGeCached; 8] {
+    let c0 = ed_ge_p3_to_cached(base)
+    let a2 = ed_ge_p1p1_to_p3(ed_ge_p3_dbl(base))
+    let c1 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c0)))
+    let c2 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c1)))
+    let c3 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c2)))
+    let c4 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c3)))
+    let c5 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c4)))
+    let c6 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c5)))
+    let c7 = ed_ge_p3_to_cached(ed_ge_p1p1_to_p3(ed_ge_add(a2, c6)))
+    [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+priv fn ed_double_scalarmult(
+    a: [u8; 32],
+    a_pt: EdGeP3,
+    b: [u8; 32],
+    b_pt: EdGeP3,
+) -> EdGeP2 {
+    let aslide = ed_slide_vartime(a)
+    let bslide = ed_slide_vartime(b)
+    let ai = ed_odd_multiples(a_pt)
+    let bi = ed_odd_multiples(b_pt)
+
+    let r = ed_ge_p2_zero()
+    let i: i64 = 255i64
+    while i >= 0i64 {
+        let iu = i.to_u64()
+        if aslide[iu] != 0i64 || bslide[iu] != 0i64 {
+            break
+        }
+        i -= 1i64
+    }
+    while i >= 0i64 {
+        let iu = i.to_u64()
+        let t = ed_ge_p2_dbl(r)
+        if aslide[iu] > 0i64 {
+            let u = ed_ge_p1p1_to_p3(t)
+            t = ed_ge_add(u, ai[(aslide[iu] / 2i64).to_u64()])
+        } else if aslide[iu] < 0i64 {
+            let u = ed_ge_p1p1_to_p3(t)
+            t = ed_ge_sub(u, ai[((-aslide[iu]) / 2i64).to_u64()])
+        }
+        if bslide[iu] > 0i64 {
+            let u = ed_ge_p1p1_to_p3(t)
+            t = ed_ge_add(u, bi[(bslide[iu] / 2i64).to_u64()])
+        } else if bslide[iu] < 0i64 {
+            let u = ed_ge_p1p1_to_p3(t)
+            t = ed_ge_sub(u, bi[((-bslide[iu]) / 2i64).to_u64()])
+        }
+        r = ed_ge_p1p1_to_p2(t)
+        i -= 1i64
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn ed_sc_is_canonical(s: [u8; 32]) -> bool {
+    let c: u64 = 0u64
+    let n: u64 = 1u64
+    let i: u64 = 32u64
+    while i > 0u64 {
+        i -= 1u64
+        c = c | (((s[i].to_u64() - ED_SC_L_BYTES[i].to_u64()) >> 8u64) & n)
+        n = n & (((s[i] ^ ED_SC_L_BYTES[i]).to_u64() - 1u64) >> 8u64)
+    }
+    (c & 1u64) != 0u64
+}
+
+@overflow(wrap)
+priv fn ed_sc_reduce64(h: [u8; 64]) -> [u8; 32] {
+    let s: [i64; 24] = [
+        2097151i64 & ed_load3(h, 0u64),
+        2097151i64 & (ed_load4(h, 2u64) >> 5i64),
+        2097151i64 & (ed_load3(h, 5u64) >> 2i64),
+        2097151i64 & (ed_load4(h, 7u64) >> 7i64),
+        2097151i64 & (ed_load4(h, 10u64) >> 4i64),
+        2097151i64 & (ed_load3(h, 13u64) >> 1i64),
+        2097151i64 & (ed_load4(h, 15u64) >> 6i64),
+        2097151i64 & (ed_load3(h, 18u64) >> 3i64),
+        2097151i64 & ed_load3(h, 21u64),
+        2097151i64 & (ed_load4(h, 23u64) >> 5i64),
+        2097151i64 & (ed_load3(h, 26u64) >> 2i64),
+        2097151i64 & (ed_load4(h, 28u64) >> 7i64),
+        2097151i64 & (ed_load4(h, 31u64) >> 4i64),
+        2097151i64 & (ed_load3(h, 34u64) >> 1i64),
+        2097151i64 & (ed_load4(h, 36u64) >> 6i64),
+        2097151i64 & (ed_load3(h, 39u64) >> 3i64),
+        2097151i64 & ed_load3(h, 42u64),
+        2097151i64 & (ed_load4(h, 44u64) >> 5i64),
+        2097151i64 & (ed_load3(h, 47u64) >> 2i64),
+        2097151i64 & (ed_load4(h, 49u64) >> 7i64),
+        2097151i64 & (ed_load4(h, 52u64) >> 4i64),
+        2097151i64 & (ed_load3(h, 55u64) >> 1i64),
+        2097151i64 & (ed_load4(h, 57u64) >> 6i64),
+        ed_load4(h, 60u64) >> 3i64,
+    ]
+    let half: i64 = 1i64 << 20i64
+
+    let k: u64 = 23u64
+    while k >= 18u64 {
+        let sk = s[k]
+        let base = k - 12u64
+        s[base] = s[base] + sk * 666643i64
+        s[base + 1u64] = s[base + 1u64] + sk * 470296i64
+        s[base + 2u64] = s[base + 2u64] + sk * 654183i64
+        s[base + 3u64] = s[base + 3u64] - sk * 997805i64
+        s[base + 4u64] = s[base + 4u64] + sk * 136657i64
+        s[base + 5u64] = s[base + 5u64] - sk * 683901i64
+        s[k] = 0i64
+        k -= 1u64
+    }
+
+    let j: u64 = 6u64
+    while j <= 16u64 {
+        let c = (s[j] + half) >> 21i64
+        s[j + 1u64] = s[j + 1u64] + c
+        s[j] = s[j] - (c << 21i64)
+        j += 2u64
+    }
+    j = 7u64
+    while j <= 15u64 {
+        let c = (s[j] + half) >> 21i64
+        s[j + 1u64] = s[j + 1u64] + c
+        s[j] = s[j] - (c << 21i64)
+        j += 2u64
+    }
+
+    k = 17u64
+    while k >= 12u64 {
+        let sk = s[k]
+        let base = k - 12u64
+        s[base] = s[base] + sk * 666643i64
+        s[base + 1u64] = s[base + 1u64] + sk * 470296i64
+        s[base + 2u64] = s[base + 2u64] + sk * 654183i64
+        s[base + 3u64] = s[base + 3u64] - sk * 997805i64
+        s[base + 4u64] = s[base + 4u64] + sk * 136657i64
+        s[base + 5u64] = s[base + 5u64] - sk * 683901i64
+        s[k] = 0i64
+        k -= 1u64
+    }
+
+    j = 0u64
+    while j <= 10u64 {
+        let c = (s[j] + half) >> 21i64
+        s[j + 1u64] = s[j + 1u64] + c
+        s[j] = s[j] - (c << 21i64)
+        j += 2u64
+    }
+    j = 1u64
+    while j <= 11u64 {
+        let c = (s[j] + half) >> 21i64
+        s[j + 1u64] = s[j + 1u64] + c
+        s[j] = s[j] - (c << 21i64)
+        j += 2u64
+    }
+
+    let s12a = s[12]
+    s[0] = s[0] + s12a * 666643i64
+    s[1] = s[1] + s12a * 470296i64
+    s[2] = s[2] + s12a * 654183i64
+    s[3] = s[3] - s12a * 997805i64
+    s[4] = s[4] + s12a * 136657i64
+    s[5] = s[5] - s12a * 683901i64
+    s[12] = 0i64
+
+    for i in 0u64..12u64 {
+        let c = s[i] >> 21i64
+        s[i + 1u64] = s[i + 1u64] + c
+        s[i] = s[i] - (c << 21i64)
+    }
+
+    let s12b = s[12]
+    s[0] = s[0] + s12b * 666643i64
+    s[1] = s[1] + s12b * 470296i64
+    s[2] = s[2] + s12b * 654183i64
+    s[3] = s[3] - s12b * 997805i64
+    s[4] = s[4] + s12b * 136657i64
+    s[5] = s[5] - s12b * 683901i64
+    s[12] = 0i64
+
+    for i in 0u64..11u64 {
+        let c = s[i] >> 21i64
+        s[i + 1u64] = s[i + 1u64] + c
+        s[i] = s[i] - (c << 21i64)
+    }
+
+    let out: [u8; 32] = [0u8; 32]
+    out[0] = (s[0] & 0xffi64).to_u8()
+    out[1] = ((s[0] >> 8i64) & 0xffi64).to_u8()
+    out[2] = (((s[0] >> 16i64) | (s[1] << 5i64)) & 0xffi64).to_u8()
+    out[3] = ((s[1] >> 3i64) & 0xffi64).to_u8()
+    out[4] = ((s[1] >> 11i64) & 0xffi64).to_u8()
+    out[5] = (((s[1] >> 19i64) | (s[2] << 2i64)) & 0xffi64).to_u8()
+    out[6] = ((s[2] >> 6i64) & 0xffi64).to_u8()
+    out[7] = (((s[2] >> 14i64) | (s[3] << 7i64)) & 0xffi64).to_u8()
+    out[8] = ((s[3] >> 1i64) & 0xffi64).to_u8()
+    out[9] = ((s[3] >> 9i64) & 0xffi64).to_u8()
+    out[10] = (((s[3] >> 17i64) | (s[4] << 4i64)) & 0xffi64).to_u8()
+    out[11] = ((s[4] >> 4i64) & 0xffi64).to_u8()
+    out[12] = ((s[4] >> 12i64) & 0xffi64).to_u8()
+    out[13] = (((s[4] >> 20i64) | (s[5] << 1i64)) & 0xffi64).to_u8()
+    out[14] = ((s[5] >> 7i64) & 0xffi64).to_u8()
+    out[15] = (((s[5] >> 15i64) | (s[6] << 6i64)) & 0xffi64).to_u8()
+    out[16] = ((s[6] >> 2i64) & 0xffi64).to_u8()
+    out[17] = ((s[6] >> 10i64) & 0xffi64).to_u8()
+    out[18] = (((s[6] >> 18i64) | (s[7] << 3i64)) & 0xffi64).to_u8()
+    out[19] = ((s[7] >> 5i64) & 0xffi64).to_u8()
+    out[20] = ((s[7] >> 13i64) & 0xffi64).to_u8()
+    out[21] = (s[8] & 0xffi64).to_u8()
+    out[22] = ((s[8] >> 8i64) & 0xffi64).to_u8()
+    out[23] = (((s[8] >> 16i64) | (s[9] << 5i64)) & 0xffi64).to_u8()
+    out[24] = ((s[9] >> 3i64) & 0xffi64).to_u8()
+    out[25] = ((s[9] >> 11i64) & 0xffi64).to_u8()
+    out[26] = (((s[9] >> 19i64) | (s[10] << 2i64)) & 0xffi64).to_u8()
+    out[27] = ((s[10] >> 6i64) & 0xffi64).to_u8()
+    out[28] = (((s[10] >> 14i64) | (s[11] << 7i64)) & 0xffi64).to_u8()
+    out[29] = ((s[11] >> 1i64) & 0xffi64).to_u8()
+    out[30] = ((s[11] >> 9i64) & 0xffi64).to_u8()
+    out[31] = ((s[11] >> 17i64) & 0xffi64).to_u8()
+
+    let s0 = ed_u64_le(out, 0u64)
+    let s1 = ed_u64_le(out, 8u64)
+    let s2 = ed_u64_le(out, 16u64)
+    let s3 = ed_u64_le(out, 24u64)
+    let (d0, bw0) = std.u64.sub_borrow(s0, ED_SC_L_U64[0], 0u64)
+    let (d1, bw1) = std.u64.sub_borrow(s1, ED_SC_L_U64[1], bw0)
+    let (d2, bw2) = std.u64.sub_borrow(s2, ED_SC_L_U64[2], bw1)
+    let (d3, bw3) = std.u64.sub_borrow(s3, ED_SC_L_U64[3], bw2)
+    let take_diff = std.crypto.ct_is_zero_u64(bw3)
+    ed_put_u64_le(mut out, 0u64, std.crypto.ct_select_u64(take_diff, d0, s0))
+    ed_put_u64_le(mut out, 8u64, std.crypto.ct_select_u64(take_diff, d1, s1))
+    ed_put_u64_le(mut out, 16u64, std.crypto.ct_select_u64(take_diff, d2, s2))
+    ed_put_u64_le(mut out, 24u64, std.crypto.ct_select_u64(take_diff, d3, s3))
+    out
+}
+
+pub fn ed25519_verify_cardano(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool {
+    if sig.len() != 64u64 {
+        return false
+    }
+    let r_bytes: [u8; 32] = [0u8; 32]
+    let s_bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        r_bytes[i] = sig[i]
+        s_bytes[i] = sig[32u64 + i]
+    }
+    if !ed_sc_is_canonical(s_bytes) {
+        return false
+    }
+    if ed_ge_has_small_order(r_bytes) {
+        return false
+    }
+    if !ed_ge_is_canonical(pk) || ed_ge_has_small_order(pk) {
+        return false
+    }
+    let .Some(a_pt) = ed_ge_frombytes(pk) else {
+        return false
+    }
+    let a_neg = ed_ge_neg(a_pt)
+    let st = std.crypto.Sha512.new()
+    st.update(r_bytes)
+    st.update(pk)
+    st.update(msg)
+    let h_digest: [u8; 64] = [0u8; 64]
+    st.finish_into_wipe(mut h_digest)
+    let h_scalar = ed_sc_reduce64(h_digest)
+    let r_check_bytes = ed_ge_p2_tobytes(ed_double_scalarmult(h_scalar, a_neg, s_bytes, ed_ge_base()))
+    std.crypto.ct_eq_fixed(r_check_bytes, r_bytes)
+}

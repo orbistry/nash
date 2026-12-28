@@ -1212,3 +1212,177 @@ test "secp256k1 ecdsa low-S boundary includes carry limb of SECP_N/2" {
     """
     assert eval_differential(ecdsa_high_s, .V3).0 == "False"
 }
+
+test "cbor_decode_data iterative depth limit and Tag 102 indefinite outer arrays" {
+    let arena = VmArena.new()
+    let list_deep = arena.mk_data_i64(42i64)
+    for _ in 0u64..1_000u64 {
+        list_deep = arena.mk_data_list([list_deep])
+    }
+    let list_enc = cbor_encode_data(arena, list_deep)
+    let arena_dec = VmArena.new()
+    let list_got = cbor_decode_data(list_enc.view_of(), mut arena_dec)?
+    let list_re = cbor_encode_data(arena_dec, list_got)
+    assert list_re == list_enc
+
+    let constr_deep = arena.mk_data_i64(7i64)
+    for _ in 0u64..1_000u64 {
+        constr_deep = arena.mk_data_constr(0u64, [constr_deep])
+    }
+    let constr_enc = cbor_encode_data(arena, constr_deep)
+    let arena_cdec = VmArena.new()
+    let constr_got = cbor_decode_data(constr_enc.view_of(), mut arena_cdec)?
+    let constr_re = cbor_encode_data(arena_cdec, constr_got)
+    assert constr_re == constr_enc
+
+    let too_deep = Vec.with_capacity<u8>(1_026u64)
+    for _ in 0u64..1_025u64 {
+        too_deep.push(0x81u8)
+    }
+    too_deep.push(0x01u8)
+    let arena_over = VmArena.new()
+    assert (try cbor_decode_data(too_deep.view_of(), mut arena_over)) == .Err(.DepthExceeded)
+
+    let def_nonempty: [u8; 7] = [0xD8u8, 0x66u8, 0x82u8, 0x18u8, 0xC8u8, 0x81u8, 0x07u8]
+    let indef_def_fields: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x81u8, 0x07u8, 0xFFu8]
+    let indef_indef_fields: [u8; 9] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0x07u8, 0xFFu8, 0xFFu8]
+    let a_tag = VmArena.new()
+    let expected = a_tag.mk_data_constr(200u64, [a_tag.mk_data_i64(7i64)])
+    let d1 = cbor_decode_data(def_nonempty, mut a_tag)?
+    let d2 = cbor_decode_data(indef_def_fields, mut a_tag)?
+    let d3 = cbor_decode_data(indef_indef_fields, mut a_tag)?
+    assert a_tag.data_equals(expected, d1)
+    assert a_tag.data_equals(expected, d2)
+    assert a_tag.data_equals(expected, d3)
+
+    let def_empty: [u8; 6] = [0xD8u8, 0x66u8, 0x82u8, 0x18u8, 0xC8u8, 0x80u8]
+    let indef_empty_def: [u8; 7] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8, 0xFFu8]
+    let indef_empty_indef: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0xFFu8, 0xFFu8]
+    let expected_empty = a_tag.mk_data_constr(200u64, [])
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(def_empty, mut a_tag)?)
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(indef_empty_def, mut a_tag)?)
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(indef_empty_indef, mut a_tag)?)
+
+    let bad_def_3: [u8; 7] = [0xD8u8, 0x66u8, 0x83u8, 0x18u8, 0xC8u8, 0x80u8, 0x01u8]
+    let bad_indef_3: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8, 0x01u8, 0xFFu8]
+    let bad_indef_3_nonempty: [u8; 10] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0x07u8, 0xFFu8, 0x01u8, 0xFFu8]
+    let bad_indef_1: [u8; 6] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0xFFu8]
+    let bad_indef_0: [u8; 4] = [0xD8u8, 0x66u8, 0x9Fu8, 0xFFu8]
+    let bad_indef_eof: [u8; 6] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8]
+    assert (try cbor_decode_data(bad_def_3, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_3, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_3_nonempty, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_1, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_0, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_eof, mut a_tag)) == .Err(.UnexpectedEof)
+}
+
+test "flat_decode_for_protocol gates BLS12-381, Array, and Value constant type tags" {
+    let a_bls = VmArena.new()
+    let ast_bls = parse_program("(program 1.1.0 (con (list bls12_381_G1_element) []))", mut a_bls)?
+    let flat_bls = flat_encode(ast_bls, mut a_bls)?
+
+    let d_bls = VmArena.new()
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_ALONZO)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v1 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_bls_v1.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_VASIL)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v2 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_bls_v2.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V3, PROTO_VALENTINE)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v3 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V3, PROTO_CHANG)?
+    assert ok_bls_v3.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v4 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_bls_v4.consts.len() == 1u64
+
+    let a_pair = VmArena.new()
+    let pair_ty = a_pair.types.intern_pair(TY_BLS_G2, TY_BLS_ML)
+    let list_pair_ty = a_pair.types.intern_list(pair_ty)
+    let ast_pair = ProgramAst.new(Version.v1_1_0())
+    ast_pair.root = ast_pair.add_const(a_pair.mk_nil_list(list_pair_ty))
+    let flat_pair = flat_encode(ast_pair, mut a_pair)?
+    assert (try flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_pair_v2 = flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_pair_v2.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V3, PROTO_VALENTINE)) is .Err(.UnsupportedConstantType)
+    let ok_pair_v3 = flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V3, PROTO_CHANG)?
+    assert ok_pair_v3.consts.len() == 1u64
+
+    let a_arr = VmArena.new()
+    let ast_arr_empty = parse_program("(program 1.1.0 (con (array integer) []))", mut a_arr)?
+    let flat_arr_empty = flat_encode(ast_arr_empty, mut a_arr)?
+    let ast_arr_vals = parse_program("(program 1.1.0 (con (array integer) [1, 2]))", mut a_arr)?
+    let flat_arr_vals = flat_encode(ast_arr_vals, mut a_arr)?
+    assert (try flat_decode_for_protocol(flat_arr_empty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_arr_empty = flat_decode_for_protocol(flat_arr_empty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_arr_empty.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_arr_vals = flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_arr_vals.consts.len() == 1u64
+
+    let a_val = VmArena.new()
+    let ast_val_empty = parse_program("(program 1.1.0 (con value []))", mut a_val)?
+    let flat_val_empty = flat_encode(ast_val_empty, mut a_val)?
+    let ast_val_nonempty = parse_program("(program 1.1.0 (con value [(#aa, [(#01, 5)])]))", mut a_val)?
+    let flat_val_nonempty = flat_encode(ast_val_nonempty, mut a_val)?
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_val_v1_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_val_v1_empty.consts.len() == 1u64
+    let ok_val_v1_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_val_v1_nonempty.consts.len() == 1u64
+    let ok_val_v2_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_val_v2_empty.consts.len() == 1u64
+    let ok_val_v2_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_val_v2_nonempty.consts.len() == 1u64
+    let ok_val_v3_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_val_v3_empty.consts.len() == 1u64
+    let ok_val_v3_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_val_v3_nonempty.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_val_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_val_empty.consts.len() == 1u64
+    let ok_val_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_val_nonempty.consts.len() == 1u64
+}
+
+priv fn check_ed25519_case(cm: CostModel, pk_h: str, msg_h: str, sig_h: str, expect: bool) needs { Crypto } fails { ParseError, EvalError } {
+    let src = "(program 1.1.0 [[[(builtin verifyEd25519Signature) (con bytestring #${pk_h})] (con bytestring #${msg_h})] (con bytestring #${sig_h})])"
+    let arena = VmArena.new()
+    let ast = parse_program(src, mut arena)?
+    let ir = compile_ir(ast, true)
+    let res = run_ir_with_model(ir, mut arena, ExBudget.default_tx(), cm)?
+    assert res.value == Val.from_bool(expect)
+}
+
+test "Cardano-exact Ed25519 in PureCrypto accepts mixed-order keys and rejects torsion/non-canonical encodings" {
+    provide { PureCrypto } {
+        let pk_mix = "14f8395eccb0e169d9d48b9ee8e0656a58d8aa21b020716e87f13c86185f472e"
+        let pk0 = "9b8d86933ff36f373eead7e50cc64cabe2b6adedec12e6ef825f3396d6a876f9"
+        let sig_h0 = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7e956b3851e021b7b38248b60b30d8780d6ae471a22b891c0eab86f186b0330d03"
+        let sig_cofact = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7e2def2381f522529cff6a83e9703ffcc7cc16c09068c2f55573fd9649e839e80a"
+        let sig_exact = "c9d78fae7c71a4b4260780c199fa041716d7d45ecd1a574f9c447161f62e59b73290020f387bfdc29bc1d189a4936049146bfaf32a1e6250bb5ac51edede8403"
+        let sig_torsion_r = "4df1b60e1a4f9dec7b989034280026d267e50740f792d4c1180dc40b61b828be79dc8ca50a71aef9b1c3c3b4a95d5dbe59d724de6980a07f03ed8f307cd7b300"
+        let small_pk = "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+        let sig_small_r = "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05956b3851e021b7b38248b60b30d8780d6ae471a22b891c0eab86f186b0330d03"
+        let sig_s_eq_l = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7eedd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+        let cm = CostModel.default_for(.V3, PROTO_VAN_ROSSEM)
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_h0, true)?
+        check_ed25519_case(cm, pk_mix, "6d697803", sig_exact, true)?
+        check_ed25519_case(cm, pk_mix, "6d697800", sig_cofact, false)?
+        check_ed25519_case(cm, pk0, "7368696674", sig_torsion_r, false)?
+        check_ed25519_case(cm, small_pk, "6d697810", sig_h0, false)?
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_small_r, false)?
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_s_eq_l, false)?
+    }
+}

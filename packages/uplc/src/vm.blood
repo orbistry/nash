@@ -45,9 +45,20 @@ priv fn flush_budget_uniform(
 ) fails { EvalError } {
     if unbudgeted != 0u32 {
         let n = unbudgeted.to_i64()
-        cpu_rem -= n * step_cpu
-        mem_rem -= n * step_mem
         unbudgeted = 0u32
+        if cpu_rem < 0i64 || mem_rem < 0i64 {
+            fail .OutOfBudget
+        }
+        if step_cpu > 0i64 && step_cpu > cpu_rem / n {
+            fail .OutOfBudget
+        }
+        if step_mem > 0i64 && step_mem > mem_rem / n {
+            fail .OutOfBudget
+        }
+        let dc = std.i64.saturating_mul(n, step_cpu)
+        let dm = std.i64.saturating_mul(n, step_mem)
+        cpu_rem = std.i64.saturating_sub(cpu_rem, dc)
+        mem_rem = std.i64.saturating_sub(mem_rem, dm)
         if cpu_rem < 0i64 || mem_rem < 0i64 {
             fail .OutOfBudget
         }
