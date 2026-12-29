@@ -4452,6 +4452,139 @@ test \"nested list of pairs with script data\":
 ")?
 }
 
+test "raw callbacks preserve unread fields for returned records, pairs, and options" {
+    // 1. Named callback returning a record (`list.map(same, [r])`) + generic identity callback.
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+)
+
+type Rec:
+    good: Int
+    bad: Int
+
+fn same(r: Rec) -> Rec:
+    r
+
+fn id<T>(x: T) -> T:
+    x
+
+script s_named_ret(d: Data):
+    let! r: Rec = d
+    let ys = list.map(same, [r])
+    assert ys[0].good == 1
+    let zs = list.map(id, [r])
+    assert zs[0].good == 1
+
+test \"named callback returning record\":
+    assert holds(s_named_ret(data.constr(0, [data.int(1), data.bytes(#ff)])))
+")?
+
+    // 2. Callback over `List<Pair<Rec, Int>>` (lambda and named callback).
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+    pair,
+)
+
+type Rec:
+    good: Int
+    bad: Int
+
+fn pair_good(p: Pair<Rec, Int>) -> Int:
+    pair.fst(p).good
+
+script s_pair_cb(d: Data):
+    let! xs: List<Pair<Rec, Int>> = d
+    assert list.map((p) -> pair.fst(p).good, xs) == [1]
+    assert list.map(pair_good, xs) == [1]
+
+test \"callback over list of pair of rec\":
+    assert holds(s_pair_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)]), data.int(5)])])))
+")?
+
+    // 3. Callback over `List<Option<Rec>>` (lambda and named callback).
+    assert_passes_in_every_mode("import (
+    data,
+    list,
+)
+
+type Rec:
+    good: Int
+    bad: Int
+
+fn opt_good(o: Option<Rec>) -> Int:
+    match o:
+        Option::Some(r) -> r.good
+        Option::None -> 0
+
+script s_opt_cb(d: Data):
+    let! xs: List<Option<Rec>> = d
+    assert list.map((o) -> opt_good(o), xs) == [1]
+    assert list.map(opt_good, xs) == [1]
+
+test \"callback over list of option of rec\":
+    assert holds(s_opt_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)])])])))
+")?
+}
+
+test "non-regular growing types fail cleanly while regular swapped generics still work" {
+    let growing_src = "type Nest<A>:
+    End
+    More(v: A, next: Nest<Pair<A, A>>)
+
+fn top(n: Nest<Int>) -> Int:
+    match n:
+        Nest::End -> 0
+        Nest::More(v, _) -> v
+
+fn pick(a: Nest<Int>, n: Int) -> Nest<Int>:
+    if n > 0:
+        a
+    else:
+        Nest::More(9, Nest::End)
+
+script s(a: Nest<Int>, n: Int, want: Int):
+    assert top(pick(a, n)) == want
+
+test \"nested_type\":
+    assert holds(s(Nest::More(4, Nest::End), 1, 4))
+    assert holds(s(Nest::More(4, Nest::End), 0, 9))
+"
+    let rejected = try {
+        let _ = run_source_tests(growing_src, CodegenOpts.release_unoptimized())?
+        false
+    } catch {
+        CompileError.Error(_) => true
+    }
+    assert(rejected)
+
+    // Regular mutually-swapping generic type (`Swap<A, B> -> Swap<B, A>`) has finite instantiations and must succeed.
+    assert_passes_in_every_mode("type Swap<A, B>:
+    End
+    Step(a: A, next: Swap<B, A>)
+
+fn head_int(s: Swap<Int, Bytes>) -> Int:
+    match s:
+        Swap::End -> 0
+        Swap::Step(a, _) -> a
+
+fn pick_swap(s: Swap<Int, Bytes>, n: Int) -> Swap<Int, Bytes>:
+    if n > 0:
+        s
+    else:
+        Swap::Step(7, Swap::Step(#aa, Swap::End))
+
+script s_swap(s: Swap<Int, Bytes>, n: Int, want: Int):
+    assert head_int(pick_swap(s, n)) == want
+
+test \"regular swapped generic\":
+    let x = Swap::Step(3, Swap::Step(#bb, Swap::End))
+    assert holds(s_swap(x, 1, 3))
+    assert holds(s_swap(x, 0, 7))
+")?
+}
+
 test "let? record field reuse and short-circuit assert some by idx" {
     let src = "import (
     cardano/address,
