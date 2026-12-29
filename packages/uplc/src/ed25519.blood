@@ -1,0 +1,1168 @@
+namespace uplc
+
+priv const ED_FE_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const ED_FE_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+priv const ED_FE_D: [u64; 4] = [0x75eb4dca135978a3u64, 0x00700a4d4141d8abu64, 0x8cc740797779e898u64, 0x52036cee2b6ffe73u64]
+priv const ED_FE_D2: [u64; 4] = [0xebd69b9426b2f159u64, 0x00e0149a8283b156u64, 0x198e80f2eef3d130u64, 0x2406d9dc56dffce7u64]
+priv const ED_FE_SQRTM1: [u64; 4] = [0xc4ee1b274a0ea0b0u64, 0x2f431806ad2fe478u64, 0x2b4d00993dfbd7a7u64, 0x2b8324804fc1df0bu64]
+
+priv const ED_SC_L0: u64 = 0x5812631a5cf5d3edu64
+priv const ED_SC_L1: u64 = 0x14def9dea2f79cd6u64
+priv const ED_SC_L3: u64 = 0x1000000000000000u64
+priv const ED_SC_8L_U64: [u64; 4] = [0xc09318d2e7ae9f68u64, 0xa6f7cef517bce6b2u64, 0u64, 0x8000000000000000u64]
+
+priv struct GeNiels {
+    ypx: [u64; 4],
+    ymx: [u64; 4],
+    xy2d: [u64; 4],
+}
+
+priv struct GeP3 {
+    x: [u64; 4],
+    y: [u64; 4],
+    z: [u64; 4],
+    t: [u64; 4],
+}
+
+priv struct GeP2 {
+    x: [u64; 4],
+    y: [u64; 4],
+    z: [u64; 4],
+}
+
+priv struct GeCached {
+    y_plus_x: [u64; 4],
+    y_minus_x: [u64; 4],
+    z: [u64; 4],
+    t2d: [u64; 4],
+}
+
+priv struct EdHalfScalar {
+    u: [u64; 4],
+    u_neg: bool,
+    v: [u64; 4],
+}
+
+priv const ED_B_ODD: [GeNiels; 32] = [
+    GeNiels { ypx: [0x2fbc93c6f58c3b85u64, 0xcf932dc6fb8c0e19u64, 0x270b4898643d42c2u64, 0x07cf9d3a33d4ba65u64], ymx: [0x9d103905d740913eu64, 0xfd399f05d140beb3u64, 0xa5c18434688f8a09u64, 0x44fd2f9298f81267u64], xy2d: [0xabc91205877aaa68u64, 0x26d9e823ccaac49eu64, 0x5a1b7dcbdd43598cu64, 0x6f117b689f0c65a8u64] },
+    GeNiels { ypx: [0xaf25b0a84cee9730u64, 0x025a8430e8864b8au64, 0xc11b50029f016732u64, 0x7a164e1b9a80f8f4u64], ymx: [0x56611fe8a4fcd265u64, 0x3bd353fde5c1ba7du64, 0x8131f31a214bd6bdu64, 0x2ab91587555bda62u64], xy2d: [0x14ae933f0dd0d889u64, 0x589423221c35da62u64, 0xd170e5458cf2db4cu64, 0x5a2826af12b9b4c6u64] },
+    GeNiels { ypx: [0xa212bc4408a5bb33u64, 0x8d5048c3c75eed02u64, 0xdd1beb0c5abfec44u64, 0x2945ccf146e206ebu64], ymx: [0x7f9182c3a447d6bau64, 0xd50014d14b2729b7u64, 0xe33cf11cb864a087u64, 0x154a7e73eb1b55f3u64], xy2d: [0xbcbbdbf1812a8285u64, 0x270e0807d0bdd1fcu64, 0xb41b670b1bbda72du64, 0x43aabe696b3bb69au64] },
+    GeNiels { ypx: [0x6b1a5cd0944ea3bfu64, 0x7470353ab39dc0d2u64, 0x71b2528228542e49u64, 0x461bea69283c927eu64], ymx: [0xba6f2c9aaa3221b1u64, 0x6ca021533bba23a7u64, 0x9dea764f92192c3au64, 0x1d6edd5d2e5317e0u64], xy2d: [0xf1836dc801b8b3a2u64, 0xb3035f47053ea49au64, 0x529c41ba5877adf3u64, 0x7a9fbb1c6a0f90a7u64] },
+    GeNiels { ypx: [0x9b2e678aa6a8632fu64, 0xa6509e6f51bc46c5u64, 0xceb233c9c686f5b5u64, 0x34b9ed338add7f59u64], ymx: [0xf36e217e039d8064u64, 0x98a081b6f520419bu64, 0x96cbc608e75eb044u64, 0x49c05a51fadc9c8fu64], xy2d: [0x06b4e8bf9045af1bu64, 0xe2ff83e8a719d22fu64, 0xaaf6fc2993d4cf16u64, 0x73c172021b008b06u64] },
+    GeNiels { ypx: [0x2fbf00848a802adeu64, 0xe5d9fecf02302e27u64, 0x113e847117703406u64, 0x4275aae2546d8fafu64], ymx: [0x315f5b0249864348u64, 0x3ed6b36977088381u64, 0xa3a075556a8deb95u64, 0x18ab598029d5c77fu64], xy2d: [0xd82b2cc5fd6089e9u64, 0x031eb4a13282e4a4u64, 0x44311199b51a8622u64, 0x3dc65522b53df948u64] },
+    GeNiels { ypx: [0xbf70c222a2007f6du64, 0xbf84b39ab5bcdedbu64, 0x537a0e12fb07ba07u64, 0x234fd7eec346f241u64], ymx: [0x506f013b327fbf93u64, 0xaefcebc99b776f6bu64, 0x9d12b232aaad5968u64, 0x0267882d176024a7u64], xy2d: [0x5360a119732ea378u64, 0x2437e6b1df8dd471u64, 0xa2ef37f891a7e533u64, 0x497ba6fdaa097863u64] },
+    GeNiels { ypx: [0x24cecc0313cfeaa0u64, 0x8648c28d189c246du64, 0x2dbdbdfac1f2d4d0u64, 0x61e22917f12de72bu64], ymx: [0x040bcd86468ccf0bu64, 0xd3829ba42a9910d6u64, 0x7508300807b25192u64, 0x43b5cd4218d05ebfu64], xy2d: [0x5d9a762f9bd0b516u64, 0xeb38af4e373fdeeeu64, 0x032e5a7d93d64270u64, 0x511d61210ae4d842u64] },
+    GeNiels { ypx: [0x92c676ef950e9d81u64, 0xa54620cdc0d7044fu64, 0xaa9b36646f8f1248u64, 0x6d325924ddb855e3u64], ymx: [0x081386484420de87u64, 0x8a1cf016b592edb4u64, 0x39fa4e2729942d25u64, 0x71a7fe6fe2482810u64], xy2d: [0x6c7182b8a5c8c854u64, 0x33fd1479fe5f2a03u64, 0x72cf591883778d0cu64, 0x4746c4b6559eeaa9u64] },
+    GeNiels { ypx: [0xd3777b3c6dc69a2bu64, 0xdefab2276f89f617u64, 0x45651cf7b53a16b5u64, 0x5c9a51de34fe9fb7u64], ymx: [0x348546c864741147u64, 0x7d35aedd0efcc849u64, 0xff939a760672a332u64, 0x219663497db5e6d6u64], xy2d: [0xf510f1cf79f10e67u64, 0xffdddaa1e658515bu64, 0x09c3a71710142277u64, 0x4804503c608223bbu64] },
+    GeNiels { ypx: [0xc4249ed02ca37fc7u64, 0xa059a0e3a615acabu64, 0x88a96ed7c96e0e23u64, 0x553398a51650696du64], ymx: [0x3b6821d23a36d175u64, 0xbbb40aa7e99b9e32u64, 0x5d9e5ce420838a47u64, 0x771e098858de4c5eu64], xy2d: [0x9a12f5d278451edfu64, 0x3ada5d7985899ccbu64, 0x477f4a2d9fa59508u64, 0x5a5ed1d68ff5a611u64] },
+    GeNiels { ypx: [0x1195122afe150e83u64, 0xcf209a257e4b35d8u64, 0x7387f8291e711e20u64, 0x44acb897d8bf92f0u64], ymx: [0xbae5e0c558527359u64, 0x392e5c19cadb9d7eu64, 0x28653c1eda1cabe9u64, 0x019b60135fefdc44u64], xy2d: [0x1e6068145e134b83u64, 0xc4f5e64f24304c16u64, 0x506e88a8fc1a3ed7u64, 0x150c49fde6ad2f92u64] },
+    GeNiels { ypx: [0x8e7bf29509471138u64, 0x5d6fef394f75a651u64, 0x10af79c425a708adu64, 0x6b2b5a075bb99922u64], ymx: [0xb849863c9cdca868u64, 0xc83f44dbb8714ad0u64, 0xfe3ee3560c36168du64, 0x78a6d7791e05fbc1u64], xy2d: [0x58bf704b47a0b976u64, 0xa601b355741748d5u64, 0xaa2b1fb1d542f590u64, 0x725c7ffc4ad55d00u64] },
+    GeNiels { ypx: [0xe4426715d1cf99b2u64, 0x7352d51102a20d34u64, 0x23d1157b8b12109fu64, 0x794cc9277cb1f3a3u64], ymx: [0x91802bf71cd098c0u64, 0xfe416ca4ed5e6366u64, 0xdf585d714902994cu64, 0x4cd54625f855fae7u64], xy2d: [0x4af6c426c2ac5053u64, 0xbc9aedad32f67258u64, 0x2ad032f10a311021u64, 0x7008357b6fcc8e85u64] },
+    GeNiels { ypx: [0x0b88672738773f01u64, 0xb8ccc8fa95fbccfbu64, 0x8d2dd5a3b9ad29b6u64, 0x06ef7e9851ad0f6au64], ymx: [0xd01b9fbb82584a34u64, 0x47ab6463d2b4792bu64, 0xb631639c48536202u64, 0x13a92a3669d6d428u64], xy2d: [0xca93771cc0577de5u64, 0x7540e41e5035dc5cu64, 0x24680f01d802e071u64, 0x3c296ddf8a2af86au64] },
+    GeNiels { ypx: [0xaead15f9d914a713u64, 0xa92f7bf98c8ff912u64, 0xaff823179f53d730u64, 0x7a99d393490c77bau64], ymx: [0xfceb4d2ebb1f2541u64, 0xb89510c740adb91fu64, 0xfc71a37dd0a1ad05u64, 0x0a892c700747717bu64], xy2d: [0x8f52ed2436bda3e8u64, 0x77a8c84157e80794u64, 0xa5a96563262f9ce0u64, 0x286762d28302f7d2u64] },
+    GeNiels { ypx: [0x4e7836093ce35b25u64, 0x82e1181db26baa97u64, 0x0cc192d3cbc7b83fu64, 0x32f1da046a9d9d3au64], ymx: [0x7c558e2bce2ef5bdu64, 0xe4986cb46747bc63u64, 0x154a179f3bbb89b8u64, 0x7686f2a3d6f1767au64], xy2d: [0xaa8d12a66d597c6au64, 0x8f11930304d3852bu64, 0x3f91dc73c209b022u64, 0x561305f8a9ad28a6u64] },
+    GeNiels { ypx: [0x100c978dec92aed1u64, 0xca43d5434d6d73e5u64, 0x83131b22d847ba48u64, 0x00aaec53e35d4d2cu64], ymx: [0x6722cc28e7b0c0d5u64, 0x709de9bbdb075c53u64, 0xcaf68da7d7010a61u64, 0x030a1aef2c57cc6cu64], xy2d: [0x7bb1f773003ad2aau64, 0x0b3f29802b216608u64, 0x7821dc86520ed23eu64, 0x20be9c1c24065480u64] },
+    GeNiels { ypx: [0xe15387d8249673a6u64, 0x5943bc2df546e493u64, 0x1c7f9a81c36f63b5u64, 0x750ab3361f0ac1deu64], ymx: [0x20e0e44ae2025e60u64, 0xb03b3b2fcbdcb938u64, 0x105d639cf95a0d1cu64, 0x69764c545067e311u64], xy2d: [0x1e8a3283a2f81037u64, 0x6f2eda23bd7fcbf1u64, 0xb72fd15bac2e2563u64, 0x54f96b3fb7075040u64] },
+    GeNiels { ypx: [0x0fadf20429669279u64, 0x3adda2047d7d724au64, 0x6f3d94828c5760f1u64, 0x3d7fe9c52bb7539eu64], ymx: [0x177dafc616b11ecdu64, 0x89764b9cfa576479u64, 0xb7a8a110e6ece785u64, 0x78e6839fbe85dbf0u64], xy2d: [0x70332df737b8856bu64, 0x75d05d43041a178au64, 0x320ff74aa0e59e22u64, 0x70f268f350088242u64] },
+    GeNiels { ypx: [0x66864583b1805f47u64, 0xf535c5d160dd7c19u64, 0xe9874eb71e4cb006u64, 0x7c0d345cfad889d9u64], ymx: [0x2324112070dcf355u64, 0x380cc97ee7fce117u64, 0xb31ddeed3552b698u64, 0x404e56c039b8c4b9u64], xy2d: [0x591f1f4b8c78338au64, 0xa0366ab167e0b5e1u64, 0x5cbc4152b45f3d44u64, 0x20d754762aaec777u64] },
+    GeNiels { ypx: [0x5e8fc36fc73bb758u64, 0xace543a5363cbb9au64, 0xa9934a7d903bc922u64, 0x2b8f1e46f3ceec62u64], ymx: [0x9d74feb135b9f543u64, 0x84b37df1de8c956cu64, 0xe9322b0757138ba9u64, 0x38b8ada8790b4ce1u64], xy2d: [0xb5c04a9cdf51f95du64, 0x2b3952aecb1fdeacu64, 0x1d106d8b328b66dau64, 0x049aeb32ceba1953u64] },
+    GeNiels { ypx: [0xaa507d0b75fc7931u64, 0x0fef924b7a6725d3u64, 0x1d82542b396b3930u64, 0x795ee17530f674fcu64], ymx: [0xd7767d3c63dcfe7eu64, 0x209c594897856e40u64, 0xb6676861e14f7c13u64, 0x51c665e0c8d625fcu64], xy2d: [0x254a5b0a52ecbd81u64, 0x5d411f6ee034afe7u64, 0xe6a24d0dcaee4a31u64, 0x6cd19bf49dc54477u64] },
+    GeNiels { ypx: [0x1ffe612165afc386u64, 0x082a2a88b8d51b10u64, 0x76f6627e20990baau64, 0x5e01b3a7429e43e7u64], ymx: [0x7e87619052179ca3u64, 0x571d0a060b2c9f85u64, 0x80a2baa88499711eu64, 0x7520f3db40b2e638u64], xy2d: [0x3db50be3d39357a1u64, 0x967b6cdd599e94a5u64, 0x1a309a64df311e6eu64, 0x71092c9ccef3c986u64] },
+    GeNiels { ypx: [0x856bd8ac74051dcfu64, 0x03f6a40855b7aa1eu64, 0x3a4ae7cbc9743cebu64, 0x4173a5bb7137abdeu64], ymx: [0x53d8523f0364918cu64, 0xa2b404f43fab6b1cu64, 0x080b4a9e6681e5a4u64, 0x0ea15b03d0257ba7u64], xy2d: [0x17c56e31f0f9218au64, 0x5a696e2b1afc4708u64, 0xf7931668f4b2f176u64, 0x5fc565614a4e3a67u64] },
+    GeNiels { ypx: [0x4892e1e67790988eu64, 0x01d5950f1c5cd722u64, 0xe3b0819ae5923eedu64, 0x3214c7409d46651bu64], ymx: [0x136e570dc46d7ae5u64, 0x0fd0aacc54f8dc8fu64, 0x59549f03310dad86u64, 0x62711c414c454aa1u64], xy2d: [0x1329827406651770u64, 0x3ba4a0668a279436u64, 0xd9b6b8ec185d223cu64, 0x5bea94073ecb833cu64] },
+    GeNiels { ypx: [0xb470ce63f343d2f8u64, 0x0067ba8f0543e8f1u64, 0x35da51a1a2117b6fu64, 0x4ad0785944f1bd2fu64], ymx: [0x641dbf0912c89be4u64, 0xacf38b317d6e579cu64, 0xabfe9e02f697b065u64, 0x3aacd5c148f61eecu64], xy2d: [0x858e3b34c3318301u64, 0xdc99c04707316826u64, 0x34085b2ed39da88cu64, 0x3aff0cb1d902853du64] },
+    GeNiels { ypx: [0x9226430bf4c53505u64, 0x68e49c13261f2283u64, 0x09ef33788fd327c6u64, 0x2ccf9f732bd99e7fu64], ymx: [0x87c5c7eb3a20405eu64, 0x8ee311efedad56c9u64, 0x29252e48ad29d5f9u64, 0x110e7e86f4cd251du64], xy2d: [0x57c0d89ed603f5e4u64, 0x12888628f0b0200cu64, 0x53172709a02e3bb7u64, 0x05c557e0b9693a37u64] },
+    GeNiels { ypx: [0xf776bbb089c20eb0u64, 0x61f85bf6fa0fd85cu64, 0xb6b93f4e634421fbu64, 0x289fef0841861205u64], ymx: [0xd8f9ce311fc97e6fu64, 0x7a3f263011f9fdaeu64, 0xe15b7ea08bed25ddu64, 0x6e154c178fe9875au64], xy2d: [0xcf616336fed69abfu64, 0x9b16e4e78335c94fu64, 0x13789765753a7fe7u64, 0x6afbf642a95ca319u64] },
+    GeNiels { ypx: [0x5de55070f913a8ccu64, 0x7d1d167b2b0cf561u64, 0xda2956b690ead489u64, 0x12c093cedb801ed9u64], ymx: [0x7da8de0c62f5d2c1u64, 0x98fc3da4b00e7b9au64, 0x7deb6ada0dad70e0u64, 0x0db4b851b95038c4u64], xy2d: [0xfc147f9308b8190fu64, 0x06969da0a11ae310u64, 0xcee75572dac7d7fdu64, 0x33aa8799c6635ce6u64] },
+    GeNiels { ypx: [0x8348f588fc156cb1u64, 0x6da2ba9b1a0a6d27u64, 0xe2262d5c87ca5ab6u64, 0x212cd0c1c8d589a6u64], ymx: [0xaf0ff51ebd085cf2u64, 0x78f51a8967d33f1fu64, 0x6ec2bfe15060033cu64, 0x233c6f29e8e21a86u64], xy2d: [0xd2f4d5107f18c781u64, 0x122ecdf2527e9d28u64, 0xa70a862a3d3d3341u64, 0x1db7778911914ce3u64] },
+    GeNiels { ypx: [0xb3394769dd701ab6u64, 0xe2b8ded419cf8da5u64, 0x15df4161fd2ac852u64, 0x7ae2ca8a017d24beu64], ymx: [0xddf352397c6bc26fu64, 0x7a97e2cc53d50113u64, 0x7c74f43abf79a330u64, 0x31ad97ad26e2adfcu64], xy2d: [0xb7e817ed0920b962u64, 0x1e8518cc3f19da9du64, 0xe491c14f25560a64u64, 0x1ed1fc53a6622c83u64] },
+]
+
+priv const ED_B128_ODD: [GeNiels; 32] = [
+    GeNiels { ypx: [0x583b04bfacad8ea2u64, 0x29b743e8148be884u64, 0x2b1e583b0810c5dbu64, 0x2b5449e58eb3bbaau64], ymx: [0x5f3a7562eb3dbe47u64, 0xf7ea38548ebda0b8u64, 0x00c3e53145747299u64, 0x1304e9e71627d551u64], xy2d: [0x789814d26adc9cfeu64, 0x3c1bab3f8b48dd0bu64, 0xda0fe1fff979c60au64, 0x4468de2d7c2dd693u64] },
+    GeNiels { ypx: [0x4b5a64bf710ecdf6u64, 0xb14ce538462c293cu64, 0x3643d056d50b3ab9u64, 0x6af93724185b4870u64], ymx: [0xe90ecfab8de73e68u64, 0x54036f9f377e76a5u64, 0xf0495b0bbe015982u64, 0x577629c4a7f41e36u64], xy2d: [0x3220024509c6a888u64, 0xd2e036134b558973u64, 0x83e236233c33289fu64, 0x701f25bb0caec18fu64] },
+    GeNiels { ypx: [0x8dee9bd55db1beeeu64, 0xc9c3ab370a723fb9u64, 0x44a8f1bf1c68d791u64, 0x366d44191cfd3cdeu64], ymx: [0xfbbad48ffb5720adu64, 0xee81916bdbf90d0eu64, 0xd4813152635543bfu64, 0x221104eb3f337bd8u64], xy2d: [0x9e3c1743f2bc8c14u64, 0x2eda26fcb5856c3bu64, 0xccb82f0e68a7fb97u64, 0x4167a4e6bc593244u64] },
+    GeNiels { ypx: [0xdb90e28949770eb8u64, 0x98fbcc2aacf440a3u64, 0x21354ffeded7879bu64, 0x1f6a3e54f26906b6u64], ymx: [0xb4af6cd05b9c619bu64, 0x2ddfc9f4b2a58480u64, 0x3d4fa502ebe94dc4u64, 0x08fc3a4c677d5f34u64], xy2d: [0x60a4c199d30734eau64, 0x40c085b631165cd6u64, 0xe2333e23f7598295u64, 0x4f2fad0116b900d1u64] },
+    GeNiels { ypx: [0x47c27ef70e37c8cbu64, 0xc972aa11b971fa79u64, 0x67da92c7870bd336u64, 0x3bc6a10aa583b073u64], ymx: [0xafcbc5db45dc2c78u64, 0x2d66ab42806e07a3u64, 0x2a520c99411d105eu64, 0x3fd86de2aebd0a00u64], xy2d: [0x02343d82f773aecbu64, 0xcc30c4661fa8c695u64, 0x5bce16df21a65a0cu64, 0x5326ccb69408342cu64] },
+    GeNiels { ypx: [0xc227f192a0d2da41u64, 0xf65a5d746ed81d6eu64, 0xb0d4e4ecc1c7b08du64, 0x4d4ec054daefe339u64], ymx: [0x9f521df92dcc5416u64, 0xbb1ad727e13e83dau64, 0x5b146093d21d62c4u64, 0x336d296b4cdca8fdu64], xy2d: [0xc4d6fc516536cb46u64, 0x176f722358d0fb2cu64, 0xe4f2bc4f8317bc29u64, 0x15e397726486fcb8u64] },
+    GeNiels { ypx: [0x914d3e4ea7c67900u64, 0xad1f81931add3b95u64, 0xc46ad91bfc4e0fabu64, 0x22751f67f4f51f2au64], ymx: [0x964ab749181b45c7u64, 0xe5e24f183103a2ceu64, 0x2a75a7b63321404cu64, 0x306cf6d5c4b1bf10u64], xy2d: [0xac3366fa22060ed4u64, 0x6602d9eb416be258u64, 0xd802d0d1cf524deeu64, 0x71bd6e5254388c2fu64] },
+    GeNiels { ypx: [0x847832923fa62600u64, 0x5f65a79925947f83u64, 0xb340d20b7f4803d4u64, 0x63585a3c041f3ddcu64], ymx: [0x0a788e93d9457638u64, 0xd8bbb343ae9689d8u64, 0x6841d34023ee4103u64, 0x0ff6d3f433920dbau64], xy2d: [0x4f234ee871911c90u64, 0x1adc7a18cd4173f0u64, 0x84cd1f0e6306af3fu64, 0x311875e37124b98du64] },
+    GeNiels { ypx: [0x1f0ff2e698108bc3u64, 0x22a727d034e91806u64, 0x65b16f3222f7ca75u64, 0x01507bdbfd15d7e3u64], ymx: [0xaee3902ba576c31eu64, 0x586f1f732c223c29u64, 0x6e2ebed0d51d9cfau64, 0x4e66ac10fd10d434u64], xy2d: [0x30396ee64bc41599u64, 0xc5c89650056c7211u64, 0x1af03fdddfc3912bu64, 0x438f9bd6192b4384u64] },
+    GeNiels { ypx: [0xec32585daccd272fu64, 0x47c997043d288b4au64, 0x2669bd01916706a8u64, 0x015c0ef329180b10u64], ymx: [0x36705a0bcbe14a0du64, 0xa9d80ff55fc6da31u64, 0x70986aded7befdd0u64, 0x4145064c98da4660u64], xy2d: [0x2590a888b7d09367u64, 0xa42ad90b5f6942c4u64, 0x0380e0b822edcb81u64, 0x56e25ac10737b7adu64] },
+    GeNiels { ypx: [0xb001d2b8026b8590u64, 0x7c3ce44e7b1d5227u64, 0xd8255fac7d6b6d17u64, 0x632c55dd101c8aeeu64], ymx: [0x697f1580342a6fe1u64, 0x7e1d0a24e1e42ce2u64, 0xcbab5b83e44712c8u64, 0x2c8a5e973ef7db69u64], xy2d: [0x44d6c193876345c2u64, 0x8f33ef671c578165u64, 0x0b696b37e6927466u64, 0x3a5a6262b1a1a049u64] },
+    GeNiels { ypx: [0x07d19c42facd1780u64, 0xd53edc5e6175fcd6u64, 0x58338386d8a9f16du64, 0x15f8ae4ed49e8a43u64], ymx: [0xafedfca0b051ef04u64, 0xb4b8a15618988d25u64, 0xb7bf3ce271119608u64, 0x19a524af38331057u64], xy2d: [0x03cd27cce400e185u64, 0x355b17c3c31f1526u64, 0xae95a31dc31acae0u64, 0x36673a998c9ac031u64] },
+    GeNiels { ypx: [0x35889ca34e10ecfbu64, 0x4d8224d8cd7d6b38u64, 0x80c7445283551df6u64, 0x1ce5a759e08b7941u64], ymx: [0x0c8f10d0b964a572u64, 0xa2f5e735ea75c560u64, 0xf2343fe774c3ab46u64, 0x444d4a2c22c35babu64], xy2d: [0x14966e793cb6768eu64, 0x4ae9d01453b4d601u64, 0x69ca76509a1b8338u64, 0x7fb66e8309c4c9ccu64] },
+    GeNiels { ypx: [0x14fbc8b356ff458du64, 0x3983875974599dcdu64, 0xa70889c566fae3c1u64, 0x7f3ef8f7b5560686u64], ymx: [0xa295ce99fd251dd3u64, 0xd876a8a9116dbf04u64, 0x6c24a3b2158420e5u64, 0x322e6c8b12009e52u64], xy2d: [0x14fb4cc4aa042df9u64, 0x982698948ce88a99u64, 0x056aaa94a63f551cu64, 0x77e06912f5320223u64] },
+    GeNiels { ypx: [0x7d413f9b22c65837u64, 0xebc1c53c88e92cf0u64, 0xa05826a4c560fc71u64, 0x3585c71403cffd3bu64], ymx: [0x26b572e5e0d95853u64, 0xc98bc3c327b91133u64, 0x80706d13a77ac1a9u64, 0x22d879bddc127787u64], xy2d: [0x192e81d236a6a6cdu64, 0x6a54f16db7ea4b50u64, 0xfbd8143e291e0a59u64, 0x3d574f25add603beu64] },
+    GeNiels { ypx: [0xabbe256ee47de376u64, 0x4a316ef96a8436e2u64, 0x79cc73fa9f1a6937u64, 0x244dc732037d6624u64], ymx: [0xbc39f82bcff9065bu64, 0xe4e795317f9c4984u64, 0xb45237274660f9c9u64, 0x03843b767d26fe45u64], xy2d: [0xa9ae73abe9cb5a6au64, 0xa070367ff88367c6u64, 0x527264da59a832e7u64, 0x440796ea389115f1u64] },
+    GeNiels { ypx: [0x5939bc3cb162a2bbu64, 0x46c99aa45e8b97ccu64, 0xa51e5a0df17cbef6u64, 0x57e43c54014a2dcfu64], ymx: [0xe61856b845f227fcu64, 0x7d28f053bdfaab88u64, 0x7c8fba48e069354bu64, 0x61ad6337f65bbd66u64], xy2d: [0x692762279774ac84u64, 0x1e2ad447e49ae383u64, 0x46b798e7cb957286u64, 0x3a65f7dd94d55e1au64] },
+    GeNiels { ypx: [0x8dabed969bc070a1u64, 0x42399edbc1bccc6du64, 0xc369a7ae2c1f6949u64, 0x0e7e86ee8743df16u64], ymx: [0xe20055144757a6b6u64, 0x64aff99f5719a5dcu64, 0x2c1d81f6c2d085e6u64, 0x7b523191c96d630fu64], xy2d: [0x5cc5d626a40bf9a7u64, 0xfcc2c0e21855bfc7u64, 0x2e77a2d4b992ab57u64, 0x5a3bdac13ee0e143u64] },
+    GeNiels { ypx: [0xeb32be74ea341cfeu64, 0xa23d118da95e2372u64, 0x285e9e415ca2f779u64, 0x2e2dbcf8ee8b1cd9u64], ymx: [0x923791c45a90de4eu64, 0xbe3e87966fbe150fu64, 0xee8f0968cb8c1c97u64, 0x2438accd12b3a23au64], xy2d: [0xf31438165e7d9718u64, 0xa1868b063543135du64, 0x0d6356e5cc4f5941u64, 0x422533da4f81c47eu64] },
+    GeNiels { ypx: [0xeacc8f3afda677c8u64, 0x11dc95920a594763u64, 0xaaac6ef13c5ff8c6u64, 0x191a5a7a068d152eu64], ymx: [0x3abdb76578afe5c2u64, 0x43be6fb27d50e6cbu64, 0xea34683cd9bbf60eu64, 0x3b7412cb9a7fbda1u64], xy2d: [0x4bbb873dccf344d2u64, 0x8044260bcd8b3e4au64, 0xade11fe623786920u64, 0x460c73b39c1a5311u64] },
+    GeNiels { ypx: [0x7c70112ca4f0f4f6u64, 0x5d695ab549d4df0bu64, 0xb3c834131cc2a669u64, 0x4389281dffb6e4adu64], ymx: [0xce785036c8b413eeu64, 0x69ae4c6bd4f83fe5u64, 0xa4f4f56b9122a46au64, 0x12fa9323f7e5bdadu64], xy2d: [0xa2752c7e0f016661u64, 0xd7847732ee11a23du64, 0x55d9ef40d1daf7a8u64, 0x62fe4f3291fd6b5fu64] },
+    GeNiels { ypx: [0x3235f1a481edeb9bu64, 0x938e0150cc61cd2bu64, 0x76e89ac832737f61u64, 0x589b10bc4ac89e6fu64], ymx: [0x5680ab3c808aaf43u64, 0x2818937efa6296c3u64, 0x9fede48c6dd80529u64, 0x256b2752571aa3d5u64], xy2d: [0x8c3e00941a089098u64, 0x69d1a47f69f3a82du64, 0xcf488beb15236ad7u64, 0x1d5dd5b4ca3c5a31u64] },
+    GeNiels { ypx: [0xbacfb0aab96c6533u64, 0x71dbff6bc9d19975u64, 0x7635fc8385bffbcfu64, 0x4bc64f58d2b8c718u64], ymx: [0x5ffffe2411806b63u64, 0xd757a61887875fdau64, 0xe6bdd8f5e348e19eu64, 0x5644538565c130d1u64], xy2d: [0x4953dcb4702c6e41u64, 0x5ff34105e462ea03u64, 0x24429e5f819d97abu64, 0x2c732edb160dd3aau64] },
+    GeNiels { ypx: [0x5812222cc0d07babu64, 0x46fcb1baa534b2cfu64, 0x1613aa9705a648cdu64, 0x15ade612e6705a89u64], ymx: [0x80fb65bf0e5ed659u64, 0x0290dd5d6c3ad47cu64, 0xd785101a8f93aee1u64, 0x61c92798070e78edu64], xy2d: [0xcb38cd68c78711d3u64, 0x155275fd26040a0bu64, 0x7f8fc2bad827e59bu64, 0x0963e77388ee254fu64] },
+    GeNiels { ypx: [0xed82264005dc8586u64, 0x14dccabae11634bau64, 0x50a336d8ccd6684au64, 0x66dc12d7d57aac6au64], ymx: [0x59ae3efec21c94c1u64, 0x7efc7fec63226e79u64, 0x5b78cc318892d83fu64, 0x6db201a6feaab0fbu64], xy2d: [0x9f14f29891a13848u64, 0x752dbdcb0eb5e726u64, 0x316806eba6c73391u64, 0x6ff28eedde2f0d33u64] },
+    GeNiels { ypx: [0x890100059da1c56au64, 0x5b06260d6f28f315u64, 0xeb9486c7563a26d1u64, 0x39c3757ed5767b9fu64], ymx: [0x321502ba3c9be64bu64, 0x9d4a38dba225304eu64, 0x33ad7c802db2d43bu64, 0x4ca73314cb2e8778u64], xy2d: [0x4e5cef5ee736feb6u64, 0x575ee66c408af41au64, 0x8949ea58ac23435au64, 0x29b77da7cfa38d61u64] },
+    GeNiels { ypx: [0xf1dae519eb3bc54cu64, 0x878209bef3020ea6u64, 0xcc800e7656ffb055u64, 0x077ac5d895f34c9cu64], ymx: [0x09f46ae5a0af5405u64, 0x3ddeeed264c47ba6u64, 0xc40f9f356f3d2cb6u64, 0x19cb6e163a013163u64], xy2d: [0xd05b2d49cd928467u64, 0x90f888438b78c52bu64, 0xea70d1a0624f9355u64, 0x28cf075cfbfc7248u64] },
+    GeNiels { ypx: [0xd261f10e761c1c78u64, 0x5a7913f98f365039u64, 0x83e1b72b3db159e8u64, 0x463667375232d7f0u64], ymx: [0x7eaeb9c4b96ff18du64, 0x81104456cfe10c4bu64, 0x9968ebb382d05a40u64, 0x13cdcd90e4a5297fu64], xy2d: [0xbde161b0544b9705u64, 0x7378db0418b42439u64, 0xd9266db15a30f15cu64, 0x63cc2a7767140e15u64] },
+    GeNiels { ypx: [0x3444eb5c5ffbf0b3u64, 0xdc032cd2a2bb0c42u64, 0x4eda889602485100u64, 0x0addf10182f7ab46u64], ymx: [0x100962eb41f9ecc0u64, 0x9e07c23521899406u64, 0x26494018c05a154bu64, 0x2e8544994b549e8cu64], xy2d: [0x5ae1c4803721e2aeu64, 0x8eceb4e0fbfd7b08u64, 0x02d23b8c052065beu64, 0x6ae105ca6cc979e5u64] },
+    GeNiels { ypx: [0x3e0d29058c9c2292u64, 0x6b85d0e92ab230f2u64, 0x26b29318c105f879u64, 0x5f5013fc96f983b2u64], ymx: [0xeee0ce59e4571614u64, 0x7fa4b6ec281775f2u64, 0x92e43268463af842u64, 0x5441142a05935e3au64], xy2d: [0x925e3b8b840cdcc4u64, 0x0e37420963e15515u64, 0xb33e4dd629b97503u64, 0x192ca5e2c5141491u64] },
+    GeNiels { ypx: [0x9a5b4a2eae439c17u64, 0xcdc8b14b6df4497au64, 0x634c00476a0ab97fu64, 0x5ffc080de83d2483u64], ymx: [0xc1f7577cb7836d46u64, 0x3a7864275efff3b0u64, 0x54e344531311ec98u64, 0x35328da078d7316bu64], xy2d: [0x17e7f3b741e8b96au64, 0x5c88d3d77f6dfc0au64, 0x49e65ef6d01b2a6cu64, 0x79f2a61578d3bb7du64] },
+    GeNiels { ypx: [0x678019357f78bb71u64, 0xd30d9f4ed6c0f5b8u64, 0xb04513d8a676c12au64, 0x68d85d91b1e9e4aeu64], ymx: [0x4057dda43a9bc6fcu64, 0x1e784ef72c8fca8au64, 0x7d10dc0f4cbd49b1u64, 0x2dc637f3ee129bdeu64], xy2d: [0x8eb489f50b888e89u64, 0x4220259738638365u64, 0x88c3a8dbf48da011u64, 0x0c821cbd654fb133u64] },
+]
+
+
+@inline(always)
+priv fn ed_load_u64_le(s: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(s, off)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_mac(acc: u64, x: u64, y: u64, c: u64) -> (u64, u64) {
+    let m = x.mul_wide(y)
+    let (s0, c0) = std.u64.add_carry(acc, m.lo, 0u64)
+    let (s1, c1) = std.u64.add_carry(s0, c, 0u64)
+    (s1, m.hi + c0 + c1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_b38(bw: u64) -> u64 {
+    (0u64 - bw) & 38u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], b[0], 0u64)
+    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (r3, c) = std.u64.add_carry(a[3], b[3], c)
+    let (r4, _) = std.u64.add_carry(0u64, 0u64, c)
+    let h = ((r4 << 1u64) + (r3 >> 63u64)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, h, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
+    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
+    let (r3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (r0, bw) = std.u64.sub_borrow(r0, ed_fe_b38(bw), 0u64)
+    let (r1, bw) = std.u64.sub_borrow(r1, 0u64, bw)
+    let (r2, bw) = std.u64.sub_borrow(r2, 0u64, bw)
+    let (r3, bw) = std.u64.sub_borrow(r3, 0u64, bw)
+    [r0 - ed_fe_b38(bw), r1, r2, r3]
+}
+
+@inline(always)
+priv fn ed_fe_neg(a: [u64; 4]) -> [u64; 4] {
+    ed_fe_sub(ED_FE_ZERO, a)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_mul_row(
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    ai: u64,
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    b3: u64,
+) -> (u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0)
+    let p1 = ai.mul_wide(b1)
+    let p2 = ai.mul_wide(b2)
+    let p3 = ai.mul_wide(b3)
+    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
+    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
+    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
+    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
+    let r4 = p3.hi + c
+    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
+    (r0, r1, r2, r3, r4 + c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_reduce8(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let q0 = 38u64.mul_wide(l4)
+    let q1 = 38u64.mul_wide(l5)
+    let q2 = 38u64.mul_wide(l6)
+    let q3 = 38u64.mul_wide(l7)
+    let (r0, k) = std.u64.add_carry(l0, q0.lo, 0u64)
+    let (r1, k) = std.u64.add_carry(l1, q1.lo, k)
+    let (r2, k) = std.u64.add_carry(l2, q2.lo, k)
+    let (r3, k) = std.u64.add_carry(l3, q3.lo, k)
+    let (r1, c) = std.u64.add_carry(r1, q0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, q1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, q2.hi, c)
+    let top = (((q3.hi + k + c) << 1u64) + (r3 >> 63u64)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, top, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0 = b[0]
+    let b1 = b[1]
+    let b2 = b[2]
+    let b3 = b[3]
+    let a0 = a[0]
+    let p0 = a0.mul_wide(b0)
+    let p1 = a0.mul_wide(b1)
+    let p2 = a0.mul_wide(b2)
+    let p3 = a0.mul_wide(b3)
+    let r0 = p0.lo
+    let (r1, c) = std.u64.add_carry(p1.lo, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(p2.lo, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(p3.lo, p2.hi, c)
+    let r4 = p3.hi + c
+    let (r1, r2, r3, r4, r5) = ed_fe_mul_row(r1, r2, r3, r4, a[1], b0, b1, b2, b3)
+    let (r2, r3, r4, r5, r6) = ed_fe_mul_row(r2, r3, r4, r5, a[2], b0, b1, b2, b3)
+    let (r3, r4, r5, r6, r7) = ed_fe_mul_row(r3, r4, r5, r6, a[3], b0, b1, b2, b3)
+    ed_fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_sq(z: [u64; 4]) -> [u64; 4] {
+    let a0 = z[0]
+    let a1 = z[1]
+    let a2 = z[2]
+    let a3 = z[3]
+    let p01 = a0.mul_wide(a1)
+    let p02 = a0.mul_wide(a2)
+    let p03 = a0.mul_wide(a3)
+    let p12 = a1.mul_wide(a2)
+    let p13 = a1.mul_wide(a3)
+    let p23 = a2.mul_wide(a3)
+    let t1 = p01.lo
+    let (t2, c) = std.u64.add_carry(p02.lo, p01.hi, 0u64)
+    let (t3, c) = std.u64.add_carry(p03.lo, p02.hi, c)
+    let (t4, c) = std.u64.add_carry(p13.lo, p03.hi, c)
+    let (t5, c) = std.u64.add_carry(p23.lo, p13.hi, c)
+    let (t6, _) = std.u64.add_carry(p23.hi, 0u64, c)
+    let (t3, c) = std.u64.add_carry(t3, p12.lo, 0u64)
+    let (t4, c) = std.u64.add_carry(t4, p12.hi, c)
+    let (t5, c) = std.u64.add_carry(t5, 0u64, c)
+    let (t6, _) = std.u64.add_carry(t6, 0u64, c)
+    let (r1, c) = std.u64.add_carry(t1, t1, 0u64)
+    let (r2, c) = std.u64.add_carry(t2, t2, c)
+    let (r3, c) = std.u64.add_carry(t3, t3, c)
+    let (r4, c) = std.u64.add_carry(t4, t4, c)
+    let (r5, c) = std.u64.add_carry(t5, t5, c)
+    let (r6, c) = std.u64.add_carry(t6, t6, c)
+    let r7 = c
+    let d0 = a0.mul_wide(a0)
+    let d1 = a1.mul_wide(a1)
+    let d2 = a2.mul_wide(a2)
+    let d3 = a3.mul_wide(a3)
+    let r0 = d0.lo
+    let (r1, c) = std.u64.add_carry(r1, d0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, d1.lo, c)
+    let (r3, c) = std.u64.add_carry(r3, d1.hi, c)
+    let (r4, c) = std.u64.add_carry(r4, d2.lo, c)
+    let (r5, c) = std.u64.add_carry(r5, d2.hi, c)
+    let (r6, c) = std.u64.add_carry(r6, d3.lo, c)
+    let (r7, _) = std.u64.add_carry(r7, d3.hi, c)
+    ed_fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_fe_canon_pub(a: [u64; 4]) -> [u64; 4] {
+    let r = a
+    let (d0, bw) = std.u64.sub_borrow(r[0], 0xffffffffffffffedu64, 0u64)
+    let (d1, bw) = std.u64.sub_borrow(r[1], 0xffffffffffffffffu64, bw)
+    let (d2, bw) = std.u64.sub_borrow(r[2], 0xffffffffffffffffu64, bw)
+    let (d3, bw) = std.u64.sub_borrow(r[3], 0x7fffffffffffffffu64, bw)
+    if bw == 0u64 {
+        r = [d0, d1, d2, d3]
+        let (e0, bw2) = std.u64.sub_borrow(r[0], 0xffffffffffffffedu64, 0u64)
+        let (e1, bw2) = std.u64.sub_borrow(r[1], 0xffffffffffffffffu64, bw2)
+        let (e2, bw2) = std.u64.sub_borrow(r[2], 0xffffffffffffffffu64, bw2)
+        let (e3, bw2) = std.u64.sub_borrow(r[3], 0x7fffffffffffffffu64, bw2)
+        if bw2 == 0u64 {
+            r = [e0, e1, e2, e3]
+        }
+    }
+    r
+}
+
+@inline(always)
+priv fn ed_fe_eq_canon(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+@inline(always)
+priv fn ed_fe_eq_pub(a: [u64; 4], b: [u64; 4]) -> bool {
+    ed_fe_eq_canon(ed_fe_canon_pub(a), ed_fe_canon_pub(b))
+}
+
+priv fn ed_fe_sqn_x2(mut a: [u64; 4], mut b: [u64; 4], n: u64) {
+    for _ in 0u64..n {
+        a = ed_fe_sq(a)
+        b = ed_fe_sq(b)
+    }
+}
+
+priv fn ed_fe_pow2523_x2_pub(za: [u64; 4], zb: [u64; 4], mut oa: [u64; 4], mut ob: [u64; 4]) {
+    let a0 = ed_fe_sq(za)
+    let b0 = ed_fe_sq(zb)
+    let a1 = ed_fe_mul(za, ed_fe_sq(ed_fe_sq(a0)))
+    let b1 = ed_fe_mul(zb, ed_fe_sq(ed_fe_sq(b0)))
+    let a2 = ed_fe_mul(a1, ed_fe_sq(ed_fe_mul(a0, a1)))
+    let b2 = ed_fe_mul(b1, ed_fe_sq(ed_fe_mul(b0, b1)))
+    a0 = a2
+    b0 = b2
+    ed_fe_sqn_x2(mut a0, mut b0, 5u64)
+    a1 = ed_fe_mul(a0, a2)
+    b1 = ed_fe_mul(b0, b2)
+    a0 = a1
+    b0 = b1
+    ed_fe_sqn_x2(mut a0, mut b0, 10u64)
+    a2 = ed_fe_mul(a0, a1)
+    b2 = ed_fe_mul(b0, b1)
+    a0 = a2
+    b0 = b2
+    ed_fe_sqn_x2(mut a0, mut b0, 20u64)
+    a2 = ed_fe_mul(a0, a2)
+    b2 = ed_fe_mul(b0, b2)
+    a0 = a2
+    b0 = b2
+    ed_fe_sqn_x2(mut a0, mut b0, 10u64)
+    a1 = ed_fe_mul(a0, a1)
+    b1 = ed_fe_mul(b0, b1)
+    a0 = a1
+    b0 = b1
+    ed_fe_sqn_x2(mut a0, mut b0, 50u64)
+    a2 = ed_fe_mul(a0, a1)
+    b2 = ed_fe_mul(b0, b1)
+    a0 = a2
+    b0 = b2
+    ed_fe_sqn_x2(mut a0, mut b0, 100u64)
+    a2 = ed_fe_mul(a0, a2)
+    b2 = ed_fe_mul(b0, b2)
+    a0 = a2
+    b0 = b2
+    ed_fe_sqn_x2(mut a0, mut b0, 50u64)
+    a1 = ed_fe_mul(a0, a1)
+    b1 = ed_fe_mul(b0, b1)
+    oa = ed_fe_mul(ed_fe_sq(ed_fe_sq(a1)), za)
+    ob = ed_fe_mul(ed_fe_sq(ed_fe_sq(b1)), zb)
+}
+
+@inline(always)
+priv fn ed_ge_p3_zero() -> GeP3 {
+    GeP3 { x: ED_FE_ZERO, y: ED_FE_ONE, z: ED_FE_ONE, t: ED_FE_ZERO }
+}
+
+@inline(always)
+priv fn ed_ge_p2_zero() -> GeP2 {
+    GeP2 { x: ED_FE_ZERO, y: ED_FE_ONE, z: ED_FE_ONE }
+}
+
+@inline(always)
+priv fn ed_ge_p3_to_cached(p: GeP3) -> GeCached {
+    GeCached {
+        y_plus_x: ed_fe_add(p.y, p.x),
+        y_minus_x: ed_fe_sub(p.y, p.x),
+        z: p.z,
+        t2d: ed_fe_mul(p.t, ED_FE_D2),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_dbl_p3_out(p: GeP2, mut out: GeP3) {
+    let xx = ed_fe_sq(p.x)
+    let yy = ed_fe_sq(p.y)
+    let zz = ed_fe_sq(p.z)
+    let b = ed_fe_add(zz, zz)
+    let aa = ed_fe_sq(ed_fe_add(p.x, p.y))
+    let y3 = ed_fe_add(yy, xx)
+    let z3 = ed_fe_sub(yy, xx)
+    let tx = ed_fe_sub(aa, y3)
+    let tt = ed_fe_sub(b, z3)
+    out.x = ed_fe_mul(tx, tt)
+    out.y = ed_fe_mul(y3, z3)
+    out.z = ed_fe_mul(z3, tt)
+    out.t = ed_fe_mul(tx, y3)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_dbl_p2_in(mut r: GeP2) {
+    let xx = ed_fe_sq(r.x)
+    let yy = ed_fe_sq(r.y)
+    let zz = ed_fe_sq(r.z)
+    let b = ed_fe_add(zz, zz)
+    let aa = ed_fe_sq(ed_fe_add(r.x, r.y))
+    let y3 = ed_fe_add(yy, xx)
+    let z3 = ed_fe_sub(yy, xx)
+    let tx = ed_fe_sub(aa, y3)
+    let tt = ed_fe_sub(b, z3)
+    r.x = ed_fe_mul(tx, tt)
+    r.y = ed_fe_mul(y3, z3)
+    r.z = ed_fe_mul(z3, tt)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_addsub_cached_p3_in(mut p: GeP3, ymx: [u64; 4], ypx: [u64; 4], c_in: [u64; 4], qz: [u64; 4], neg: bool) {
+    let a = ed_fe_mul(ed_fe_sub(p.y, p.x), if neg { ypx } else { ymx })
+    let b = ed_fe_mul(ed_fe_add(p.y, p.x), if neg { ymx } else { ypx })
+    let c = ed_fe_mul(p.t, c_in)
+    let zz = ed_fe_mul(p.z, qz)
+    let d = ed_fe_add(zz, zz)
+    let tx = ed_fe_sub(b, a)
+    let ty = ed_fe_add(b, a)
+    let tz = if neg { ed_fe_sub(d, c) } else { ed_fe_add(d, c) }
+    let tt = if neg { ed_fe_add(d, c) } else { ed_fe_sub(d, c) }
+    p.x = ed_fe_mul(tx, tt)
+    p.y = ed_fe_mul(ty, tz)
+    p.z = ed_fe_mul(tz, tt)
+    p.t = ed_fe_mul(tx, ty)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_addsub_cached_p2_out(p: GeP3, ymx: [u64; 4], ypx: [u64; 4], c_in: [u64; 4], qz: [u64; 4], neg: bool, mut out: GeP2) {
+    let a = ed_fe_mul(ed_fe_sub(p.y, p.x), if neg { ypx } else { ymx })
+    let b = ed_fe_mul(ed_fe_add(p.y, p.x), if neg { ymx } else { ypx })
+    let c = ed_fe_mul(p.t, c_in)
+    let zz = ed_fe_mul(p.z, qz)
+    let d = ed_fe_add(zz, zz)
+    let tx = ed_fe_sub(b, a)
+    let ty = ed_fe_add(b, a)
+    let tz = if neg { ed_fe_sub(d, c) } else { ed_fe_add(d, c) }
+    let tt = if neg { ed_fe_add(d, c) } else { ed_fe_sub(d, c) }
+    out.x = ed_fe_mul(tx, tt)
+    out.y = ed_fe_mul(ty, tz)
+    out.z = ed_fe_mul(tz, tt)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_addsub_niels_p3_in(mut p: GeP3, ymx: [u64; 4], ypx: [u64; 4], c_in: [u64; 4], neg: bool) {
+    let a = ed_fe_mul(ed_fe_sub(p.y, p.x), if neg { ypx } else { ymx })
+    let b = ed_fe_mul(ed_fe_add(p.y, p.x), if neg { ymx } else { ypx })
+    let c = ed_fe_mul(p.t, c_in)
+    let d = ed_fe_add(p.z, p.z)
+    let tx = ed_fe_sub(b, a)
+    let ty = ed_fe_add(b, a)
+    let tz = if neg { ed_fe_sub(d, c) } else { ed_fe_add(d, c) }
+    let tt = if neg { ed_fe_add(d, c) } else { ed_fe_sub(d, c) }
+    p.x = ed_fe_mul(tx, tt)
+    p.y = ed_fe_mul(ty, tz)
+    p.z = ed_fe_mul(tz, tt)
+    p.t = ed_fe_mul(tx, ty)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_addsub_niels_p2_out(p: GeP3, ymx: [u64; 4], ypx: [u64; 4], c_in: [u64; 4], neg: bool, mut out: GeP2) {
+    let a = ed_fe_mul(ed_fe_sub(p.y, p.x), if neg { ypx } else { ymx })
+    let b = ed_fe_mul(ed_fe_add(p.y, p.x), if neg { ymx } else { ypx })
+    let c = ed_fe_mul(p.t, c_in)
+    let d = ed_fe_add(p.z, p.z)
+    let tx = ed_fe_sub(b, a)
+    let ty = ed_fe_add(b, a)
+    let tz = if neg { ed_fe_sub(d, c) } else { ed_fe_add(d, c) }
+    let tt = if neg { ed_fe_add(d, c) } else { ed_fe_sub(d, c) }
+    out.x = ed_fe_mul(tx, tt)
+    out.y = ed_fe_mul(ty, tz)
+    out.z = ed_fe_mul(tz, tt)
+}
+
+@inline(always)
+priv fn ed_ge_neg(p: GeP3) -> GeP3 {
+    GeP3 { x: ed_fe_neg(p.x), y: p.y, z: p.z, t: ed_fe_neg(p.t) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_y_is_canonical_words(y0: u64, y1: u64, y2: u64, y3_masked: u64) -> bool {
+    if y3_masked < 0x7fffffffffffffffu64 { return true }
+    if y3_masked > 0x7fffffffffffffffu64 { return false }
+    if (y1 & y2) != 0xffffffffffffffffu64 { return true }
+    y0 < 0xffffffffffffffedu64
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_ge_has_small_order_words(w0: u64, w1: u64, w2: u64, w3_masked: u64) -> bool {
+    if (w1 | w2 | w3_masked) == 0u64 && w0 <= 1u64 { return true }
+    if w0 == 0x4fd84d3d706a17c7u64
+        && w1 == 0x0f67100d760b3cbau64
+        && w2 == 0xc6cc392cfa53202au64
+        && w3_masked == 0x7a03ac9277fdc74eu64
+    {
+        return true
+    }
+    if w0 == 0xb027b2c28f95e826u64
+        && w1 == 0xf098eff289f4c345u64
+        && w2 == 0x3933c6d305acdfd5u64
+        && w3_masked == 0x05fc536d880238b1u64
+    {
+        return true
+    }
+    if w3_masked == 0x7fffffffffffffffu64 && (w1 & w2) == 0xffffffffffffffffu64 {
+        return w0 >= 0xffffffffffffffecu64 && w0 <= 0xffffffffffffffeeu64
+    }
+    false
+}
+
+priv fn ed_ge_frombytes_pair_pub(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3_raw: u64,
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    b3_raw: u64,
+) -> Option<(GeP3, GeP3)> {
+    let ya: [u64; 4] = [a0, a1, a2, a3_raw & 0x7fffffffffffffffu64]
+    let yb: [u64; 4] = [b0, b1, b2, b3_raw & 0x7fffffffffffffffu64]
+
+    let yya = ed_fe_sq(ya)
+    let ua = ed_fe_sub(yya, ED_FE_ONE)
+    let va = ed_fe_add(ed_fe_mul(yya, ED_FE_D), ED_FE_ONE)
+    let va2 = ed_fe_sq(va)
+    let va3 = ed_fe_mul(va2, va)
+    let va4 = ed_fe_sq(va2)
+    let arg_a = ed_fe_mul(ua, ed_fe_mul(va4, va3))
+
+    let yyb = ed_fe_sq(yb)
+    let ub = ed_fe_sub(yyb, ED_FE_ONE)
+    let vb = ed_fe_add(ed_fe_mul(yyb, ED_FE_D), ED_FE_ONE)
+    let vb2 = ed_fe_sq(vb)
+    let vb3 = ed_fe_mul(vb2, vb)
+    let vb4 = ed_fe_sq(vb2)
+    let arg_b = ed_fe_mul(ub, ed_fe_mul(vb4, vb3))
+
+    let pa = ED_FE_ZERO
+    let pb = ED_FE_ZERO
+    ed_fe_pow2523_x2_pub(arg_a, arg_b, mut pa, mut pb)
+
+    let xa = ed_fe_mul(ed_fe_mul(pa, ua), va3)
+    let ua_c = ed_fe_canon_pub(ua)
+    let chka = ed_fe_canon_pub(ed_fe_mul(ed_fe_sq(xa), va))
+    if ed_fe_eq_canon(chka, ed_fe_canon_pub(ed_fe_neg(ua_c))) {
+        xa = ed_fe_mul(xa, ED_FE_SQRTM1)
+    } else if !ed_fe_eq_canon(chka, ua_c) {
+        return .None
+    }
+    let xac = ed_fe_canon_pub(xa)
+    if (xac[0] & 1u64) != (a3_raw >> 63u64) {
+        xa = ed_fe_neg(xa)
+    }
+
+    let xb = ed_fe_mul(ed_fe_mul(pb, ub), vb3)
+    let ub_c = ed_fe_canon_pub(ub)
+    let chkb = ed_fe_canon_pub(ed_fe_mul(ed_fe_sq(xb), vb))
+    if ed_fe_eq_canon(chkb, ed_fe_canon_pub(ed_fe_neg(ub_c))) {
+        xb = ed_fe_mul(xb, ED_FE_SQRTM1)
+    } else if !ed_fe_eq_canon(chkb, ub_c) {
+        return .None
+    }
+    let xbc = ed_fe_canon_pub(xb)
+    if (xbc[0] & 1u64) != (b3_raw >> 63u64) {
+        xb = ed_fe_neg(xb)
+    }
+
+    .Some((
+        GeP3 { x: xa, y: ya, z: ED_FE_ONE, t: ed_fe_mul(xa, ya) },
+        GeP3 { x: xb, y: yb, z: ED_FE_ONE, t: ed_fe_mul(xb, yb) },
+    ))
+}
+
+@overflow(wrap)
+priv fn ed_ge_odd_multiples(base: GeP3) -> [GeCached; 8] {
+    let tmp = ed_ge_p3_zero()
+    ed_ge_dbl_p3_out(GeP2 { x: base.x, y: base.y, z: base.z }, mut tmp)
+    let a2 = ed_ge_p3_to_cached(tmp)
+    let c0 = ed_ge_p3_to_cached(base)
+    let cur = GeP3 { x: base.x, y: base.y, z: base.z, t: base.t }
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c1 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c2 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c3 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c4 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c5 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c6 = ed_ge_p3_to_cached(cur)
+    ed_ge_addsub_cached_p3_in(mut cur, a2.y_minus_x, a2.y_plus_x, a2.t2d, a2.z, false)
+    let c7 = ed_ge_p3_to_cached(cur)
+    [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+@overflow(wrap)
+priv fn ed_ge_wnaf_words_into(w: [u64; 4], width: u64, mut naf: [i8; 256]) -> u64 {
+    let ww: [u64; 4] = w
+    let mask: u64 = (1u64 << width) - 1u64
+    let half: u64 = 1u64 << (width - 1u64)
+    let full: i64 = 1i64 << width.to_i64()
+    let pos: u64 = 0u64
+    let top: u64 = 0u64
+    while pos < 256u64 {
+        let wi = pos >> 6u64
+        let bi = pos & 63u64
+        let cur = ww[wi] >> bi
+        if (cur & 1u64) == 0u64 {
+            if cur == 0u64 {
+                pos = (wi + 1u64) << 6u64
+            } else {
+                pos = pos + cur.trailing_zeros()
+            }
+            continue
+        }
+        let val: u64 = cur & mask
+        if bi + width > 64u64 && wi < 3u64 {
+            val = (val | (ww[wi + 1u64] << (64u64 - bi))) & mask
+        }
+        top = pos
+        if val >= half {
+            naf[pos] = (val.to_i64() - full).to_i8()
+            let add_pos = pos + width
+            if add_pos < 256u64 {
+                let ci = add_pos >> 6u64
+                let bit = 1u64 << (add_pos & 63u64)
+                while ci < 4u64 {
+                    let nw = ww[ci] + bit
+                    let carry = nw < ww[ci]
+                    ww[ci] = nw
+                    if !carry { break }
+                    bit = 1u64
+                    ci = ci + 1u64
+                }
+            }
+        } else {
+            naf[pos] = val.to_i8()
+        }
+        pos = pos + width
+    }
+    top
+}
+
+@overflow(wrap)
+priv fn ed_ge_quad_scale_vartime(
+    sl: [u64; 4],
+    sh: [u64; 4],
+    a_pt: GeP3,
+    u: [u64; 4],
+    r_pt: GeP3,
+    v: [u64; 4],
+) -> GeP2 {
+    let sl_n: [i8; 256] = [0i8; 256]
+    let sh_n: [i8; 256] = [0i8; 256]
+    let u_n: [i8; 256] = [0i8; 256]
+    let v_n: [i8; 256] = [0i8; 256]
+    let top = ed_ge_wnaf_words_into(sl, 7u64, mut sl_n)
+    let t1 = ed_ge_wnaf_words_into(sh, 7u64, mut sh_n)
+    let t2 = ed_ge_wnaf_words_into(u, 5u64, mut u_n)
+    let t3 = ed_ge_wnaf_words_into(v, 5u64, mut v_n)
+    if t1 > top { top = t1 }
+    if t2 > top { top = t2 }
+    if t3 > top { top = t3 }
+
+    let a_tbl = ed_ge_odd_multiples(a_pt)
+    let r_tbl = ed_ge_odd_multiples(r_pt)
+    let r = ed_ge_p2_zero()
+    let p3 = ed_ge_p3_zero()
+    let i: u64 = top
+    loop {
+        let d0: i64 = sl_n[i].to_i64()
+        let d1: i64 = sh_n[i].to_i64()
+        let d2: i64 = u_n[i].to_i64()
+        let d3: i64 = v_n[i].to_i64()
+        if (d0 | d1 | d2 | d3) == 0i64 {
+            if i < top {
+                loop {
+                    ed_ge_dbl_p2_in(mut r)
+                    if i == 0u64
+                        || (sl_n[i - 1u64].to_i64() | sh_n[i - 1u64].to_i64() | u_n[i - 1u64].to_i64() | v_n[i - 1u64].to_i64()) != 0i64
+                    {
+                        break
+                    }
+                    i -= 1u64
+                }
+            }
+        } else {
+            if i == top {
+                p3 = ed_ge_p3_zero()
+            } else {
+                ed_ge_dbl_p3_out(r, mut p3)
+            }
+            let left: u64 = (if d0 != 0i64 { 1u64 } else { 0u64 })
+                + (if d1 != 0i64 { 1u64 } else { 0u64 })
+                + (if d2 != 0i64 { 1u64 } else { 0u64 })
+                + (if d3 != 0i64 { 1u64 } else { 0u64 })
+            if d2 != 0i64 {
+                left -= 1u64
+                if d2 > 0i64 {
+                    let q = a_tbl[((d2 - 1i64) >> 1i64).to_u64() & 7u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_cached_p2_out(p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, false, mut r)
+                    } else {
+                        ed_ge_addsub_cached_p3_in(mut p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, false)
+                    }
+                } else {
+                    let q = a_tbl[(((-d2) - 1i64) >> 1i64).to_u64() & 7u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_cached_p2_out(p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, true, mut r)
+                    } else {
+                        ed_ge_addsub_cached_p3_in(mut p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, true)
+                    }
+                }
+            }
+            if d3 != 0i64 {
+                left -= 1u64
+                if d3 > 0i64 {
+                    let q = r_tbl[((d3 - 1i64) >> 1i64).to_u64() & 7u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_cached_p2_out(p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, false, mut r)
+                    } else {
+                        ed_ge_addsub_cached_p3_in(mut p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, false)
+                    }
+                } else {
+                    let q = r_tbl[(((-d3) - 1i64) >> 1i64).to_u64() & 7u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_cached_p2_out(p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, true, mut r)
+                    } else {
+                        ed_ge_addsub_cached_p3_in(mut p3, q.y_minus_x, q.y_plus_x, q.t2d, q.z, true)
+                    }
+                }
+            }
+            if d0 != 0i64 {
+                left -= 1u64
+                if d0 > 0i64 {
+                    let q = ED_B_ODD[((d0 - 1i64) >> 1i64).to_u64() & 31u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_niels_p2_out(p3, q.ymx, q.ypx, q.xy2d, false, mut r)
+                    } else {
+                        ed_ge_addsub_niels_p3_in(mut p3, q.ymx, q.ypx, q.xy2d, false)
+                    }
+                } else {
+                    let q = ED_B_ODD[(((-d0) - 1i64) >> 1i64).to_u64() & 31u64]
+                    if left == 0u64 {
+                        ed_ge_addsub_niels_p2_out(p3, q.ymx, q.ypx, q.xy2d, true, mut r)
+                    } else {
+                        ed_ge_addsub_niels_p3_in(mut p3, q.ymx, q.ypx, q.xy2d, true)
+                    }
+                }
+            }
+            if d1 != 0i64 {
+                if d1 > 0i64 {
+                    let q = ED_B128_ODD[((d1 - 1i64) >> 1i64).to_u64() & 31u64]
+                    ed_ge_addsub_niels_p2_out(p3, q.ymx, q.ypx, q.xy2d, false, mut r)
+                } else {
+                    let q = ED_B128_ODD[(((-d1) - 1i64) >> 1i64).to_u64() & 31u64]
+                    ed_ge_addsub_niels_p2_out(p3, q.ymx, q.ypx, q.xy2d, true, mut r)
+                }
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    r
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_sc_is_canonical_words(s0: u64, s1: u64, s2: u64, s3: u64) -> bool {
+    if s3 < ED_SC_L3 { return true }
+    if s3 > ED_SC_L3 { return false }
+    if s2 != 0u64 { return false }
+    if s1 < ED_SC_L1 { return true }
+    if s1 > ED_SC_L1 { return false }
+    s0 < ED_SC_L0
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_sc_reduce_512_words_pub(
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x4: u64,
+    x5: u64,
+    x6: u64,
+    x7: u64,
+) -> [u64; 4] {
+    let mask60: u64 = 0x0fffffffffffffffu64
+    let q1: [u64; 5] = [
+        (x3 >> 60u64) | (x4 << 4u64),
+        (x4 >> 60u64) | (x5 << 4u64),
+        (x5 >> 60u64) | (x6 << 4u64),
+        (x6 >> 60u64) | (x7 << 4u64),
+        x7 >> 60u64,
+    ]
+    let p1: [u64; 7] = [0u64; 7]
+    for i in 0u64..5u64 {
+        let (s0, k0) = ed_mac(p1[i], q1[i], ED_SC_L0, 0u64)
+        p1[i] = s0
+        let (s1, k1) = ed_mac(p1[i + 1u64], q1[i], ED_SC_L1, k0)
+        p1[i + 1u64] = s1
+        p1[i + 2u64] = p1[i + 2u64] + k1
+    }
+    let (y0, b) = std.u64.sub_borrow(x0, p1[0], 0u64)
+    let (y1, b) = std.u64.sub_borrow(x1, p1[1], b)
+    let (s2, k2) = std.u64.add_carry(x2, 0x12631a5cf5d3ed00u64, 0u64)
+    let (s3, k3) = std.u64.add_carry(x3 & mask60, 0xdef9dea2f79cd658u64, k2)
+    let (y2, b) = std.u64.sub_borrow(s2, p1[2], b)
+    let (y3, b) = std.u64.sub_borrow(s3, p1[3], b)
+    let (y4, b) = std.u64.sub_borrow(0x14u64 + k3, p1[4], b)
+    let (y5, b) = std.u64.sub_borrow(0u64, p1[5], b)
+    let y6 = 0x10u64 - p1[6] - b
+
+    let q2: [u64; 3] = [
+        (y3 >> 60u64) | (y4 << 4u64),
+        (y4 >> 60u64) | (y5 << 4u64),
+        (y5 >> 60u64) | (y6 << 4u64),
+    ]
+    let p2: [u64; 5] = [0u64; 5]
+    for i in 0u64..3u64 {
+        let (s0, k0) = ed_mac(p2[i], q2[i], ED_SC_L0, 0u64)
+        p2[i] = s0
+        let (s1, k1) = ed_mac(p2[i + 1u64], q2[i], ED_SC_L1, k0)
+        p2[i + 1u64] = s1
+        p2[i + 2u64] = p2[i + 2u64] + k1
+    }
+    let (z0, k) = std.u64.add_carry(y0, 0x2631a5cf5d3ed000u64, 0u64)
+    let (z1, k) = std.u64.add_carry(y1, 0xef9dea2f79cd6581u64, k)
+    let (z2, k) = std.u64.add_carry(y2, 0x14du64, k)
+    let (z3, k) = std.u64.add_carry(y3 & mask60, 0u64, k)
+    let (z0, b) = std.u64.sub_borrow(z0, p2[0], 0u64)
+    let (z1, b) = std.u64.sub_borrow(z1, p2[1], b)
+    let (z2, b) = std.u64.sub_borrow(z2, p2[2], b)
+    let (z3, b) = std.u64.sub_borrow(z3, p2[3], b)
+    let z4 = 0x100u64 + k - p2[4] - b
+
+    let q3 = (z3 >> 60u64) | (z4 << 4u64)
+    let (p30, k0) = ed_mac(0u64, q3, ED_SC_L0, 0u64)
+    let (p31, p32) = ed_mac(0u64, q3, ED_SC_L1, k0)
+    let (w0, k) = std.u64.add_carry(z0, ED_SC_L0, 0u64)
+    let (w1, k) = std.u64.add_carry(z1, ED_SC_L1, k)
+    let (w2, k) = std.u64.add_carry(z2, 0u64, k)
+    let w3 = (z3 & mask60) + ED_SC_L3 + k
+    let (w0, b) = std.u64.sub_borrow(w0, p30, 0u64)
+    let (w1, b) = std.u64.sub_borrow(w1, p31, b)
+    let (w2, b) = std.u64.sub_borrow(w2, p32, b)
+    let w3 = w3 - b
+
+    let (d0, bw) = std.u64.sub_borrow(w0, ED_SC_L0, 0u64)
+    let (d1, bw) = std.u64.sub_borrow(w1, ED_SC_L1, bw)
+    let (d2, bw) = std.u64.sub_borrow(w2, 0u64, bw)
+    let (d3, bw) = std.u64.sub_borrow(w3, ED_SC_L3, bw)
+    if bw == 0u64 { [d0, d1, d2, d3] } else { [w0, w1, w2, w3] }
+}
+
+@overflow(wrap)
+priv fn ed_sc_mul_mod_l_pub(v: [u64; 4], s: [u64; 4]) -> [u64; 4] {
+    let x: [u64; 8] = [0u64; 8]
+    for i in 0u64..3u64 {
+        let c: u64 = 0u64
+        for j in 0u64..4u64 {
+            let (sm, nc) = ed_mac(x[i + j], v[i], s[j], c)
+            x[i + j] = sm
+            c = nc
+        }
+        x[i + 4u64] = x[i + 4u64] + c
+    }
+    ed_sc_reduce_512_words_pub(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7])
+}
+
+@inline(always)
+priv fn ed_u256_bitlen(x: [u64; 4]) -> u64 {
+    if x[3] != 0u64 { return 256u64 - x[3].leading_zeros() }
+    if x[2] != 0u64 { return 192u64 - x[2].leading_zeros() }
+    if x[1] != 0u64 { return 128u64 - x[1].leading_zeros() }
+    if x[0] != 0u64 { return 64u64 - x[0].leading_zeros() }
+    0u64
+}
+
+@inline(always)
+priv fn ed_u256_lt(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] < b[3] }
+    if a[2] != b[2] { return a[2] < b[2] }
+    if a[1] != b[1] { return a[1] < b[1] }
+    a[0] < b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_u256_shl(x: [u64; 4], sh: u64) -> [u64; 4] {
+    let w = sh >> 6u64
+    let b = sh & 63u64
+    let out: [u64; 4] = [0u64; 4]
+    if b == 0u64 {
+        for i in w..4u64 {
+            out[i] = x[i - w]
+        }
+    } else {
+        let rb = 64u64 - b
+        out[w] = x[0] << b
+        for i in (w + 1u64)..4u64 {
+            out[i] = (x[i - w] << b) | (x[i - w - 1u64] >> rb)
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn ed_u256_shr64(x: [u64; 4], sh: u64) -> u64 {
+    let w = sh >> 6u64
+    let b = sh & 63u64
+    if w >= 4u64 { return 0u64 }
+    let lo = x[w] >> b
+    if b == 0u64 || w + 1u64 >= 4u64 {
+        lo
+    } else {
+        lo | (x[w + 1u64] << (64u64 - b))
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_u256_lin_add(c1: u64, x: [u64; 4], c2: u64, y: [u64; 4]) -> [u64; 4] {
+    let (a0, k1) = ed_mac(0u64, c1, x[0], 0u64)
+    let (b0, k2) = ed_mac(0u64, c2, y[0], 0u64)
+    let (s0, c) = std.u64.add_carry(a0, b0, 0u64)
+    let (a1, k1) = ed_mac(0u64, c1, x[1], k1)
+    let (b1, k2) = ed_mac(0u64, c2, y[1], k2)
+    let (s1, c) = std.u64.add_carry(a1, b1, c)
+    let (a2, k1) = ed_mac(0u64, c1, x[2], k1)
+    let (b2, k2) = ed_mac(0u64, c2, y[2], k2)
+    let (s2, c) = std.u64.add_carry(a2, b2, c)
+    [s0, s1, s2, (c1 * x[3] + k1) + (c2 * y[3] + k2) + c]
+}
+
+@inline(always) @overflow(wrap)
+priv fn ed_u256_lin_sub(c1: u64, x: [u64; 4], c2: u64, y: [u64; 4]) -> [u64; 4] {
+    let (a0, k1) = ed_mac(0u64, c1, x[0], 0u64)
+    let (b0, k2) = ed_mac(0u64, c2, y[0], 0u64)
+    let (d0, bw) = std.u64.sub_borrow(a0, b0, 0u64)
+    let (a1, k1) = ed_mac(0u64, c1, x[1], k1)
+    let (b1, k2) = ed_mac(0u64, c2, y[1], k2)
+    let (d1, bw) = std.u64.sub_borrow(a1, b1, bw)
+    let (a2, k1) = ed_mac(0u64, c1, x[2], k1)
+    let (b2, k2) = ed_mac(0u64, c2, y[2], k2)
+    let (d2, bw) = std.u64.sub_borrow(a2, b2, bw)
+    [d0, d1, d2, (c1 * x[3] + k1) - (c2 * y[3] + k2) - bw]
+}
+
+@inline(always)
+priv fn ed_udiv64_vartime(num: u64, den: u64) -> u64 {
+    if den == 0u64 || num < den { return 0u64 }
+    num / den
+}
+
+@overflow(wrap)
+priv fn ed_half_scalar_8l_vartime(h: [u64; 4]) -> Option<EdHalfScalar> {
+    if (h[0] | h[1] | h[2] | h[3]) == 0u64 {
+        return .Some(EdHalfScalar { u: [0u64; 4], u_neg: false, v: [1u64, 0u64, 0u64, 0u64] })
+    }
+    let u0: [u64; 4] = ED_SC_8L_U64
+    let u1: [u64; 4] = h
+    let v0: [u64; 4] = [0u64; 4]
+    let v0_neg: bool = true
+    let v1: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let v1_neg: bool = false
+    loop {
+        if (v1[0] & 1u64) == 1u64 && u1[3] == 0u64 && u1[2] == 0u64 && v1[3] == 0u64 && v1[2] == 0u64 {
+            return .Some(EdHalfScalar { u: u1, u_neg: v1_neg, v: v1 })
+        }
+        let b1 = ed_u256_bitlen(u1)
+        if b1 <= 128u64 {
+            if (v1[0] & 1u64) == 1u64 && v1[3] == 0u64 && v1[2] < 256u64 {
+                return .Some(EdHalfScalar { u: u1, u_neg: v1_neg, v: v1 })
+            }
+            if (v0[0] & 1u64) == 1u64 && u0[3] == 0u64 && u0[2] < 256u64 && v0[3] == 0u64 && v0[2] < 256u64 {
+                return .Some(EdHalfScalar { u: u0, u_neg: v0_neg, v: v0 })
+            }
+            if b1 < 118u64 {
+                return .None
+            }
+        }
+        if b1 == 0u64 { return .None }
+        let b0 = ed_u256_bitlen(u0)
+        if b0 - b1 >= 30u64 || b0 <= 64u64 {
+            let sh = b0 - b1
+            let su = ed_u256_shl(u1, sh)
+            if ed_u256_lt(u0, su) {
+                sh = sh - 1u64
+                su = ed_u256_shl(u1, sh)
+            }
+            let (r0, bw) = std.u64.sub_borrow(u0[0], su[0], 0u64)
+            let (r1, bw) = std.u64.sub_borrow(u0[1], su[1], bw)
+            let (r2, bw) = std.u64.sub_borrow(u0[2], su[2], bw)
+            u0 = [r0, r1, r2, u0[3] - su[3] - bw]
+            let sv = ed_u256_shl(v1, sh)
+            let (s0, c) = std.u64.add_carry(v0[0], sv[0], 0u64)
+            let (s1, c) = std.u64.add_carry(v0[1], sv[1], c)
+            let (s2, c) = std.u64.add_carry(v0[2], sv[2], c)
+            v0 = [s0, s1, s2, v0[3] + sv[3] + c]
+            if ed_u256_lt(u0, u1) {
+                let tu = u0
+                u0 = u1
+                u1 = tu
+                let tv = v0
+                v0 = v1
+                v1 = tv
+                let tn = v0_neg
+                v0_neg = v1_neg
+                v1_neg = tn
+            }
+            continue
+        }
+        let sh = b0 - 62u64
+        let ah = ed_u256_shr64(u0, sh)
+        let bh = ed_u256_shr64(u1, sh)
+        let f0: u64 = 1u64
+        let g0: u64 = 0u64
+        let f1: u64 = 0u64
+        let g1: u64 = 1u64
+        let even: bool = true
+        let steps: u64 = 0u64
+        loop {
+            let n_lo = 0u64
+            let n_hi = 0u64
+            let d_lo = 0u64
+            let d_hi = 0u64
+            if even {
+                if bh <= f1 || ah < g0 { break }
+                n_lo = ah - g0
+                n_hi = ah + f0
+                d_lo = bh - f1
+                d_hi = bh + g1
+            } else {
+                if bh <= g1 || ah < f0 { break }
+                n_lo = ah - f0
+                n_hi = ah + g0
+                d_lo = bh - g1
+                d_hi = bh + f1
+            }
+            let q = ed_udiv64_vartime(n_lo, d_hi)
+            if q == 0u64 || q >= 0x80000000u64 || n_hi - q * d_lo >= d_lo { break }
+            let nf = f0 + q * f1
+            let ng = g0 + q * g1
+            if nf >= 0x80000000u64 || ng >= 0x80000000u64 { break }
+            let na = ah - q * bh
+            ah = bh
+            bh = na
+            f0 = f1
+            f1 = nf
+            g0 = g1
+            g1 = ng
+            even = !even
+            steps = steps + 1u64
+            if bh == 0u64 || (64u64 - bh.leading_zeros()) + sh <= 128u64 { break }
+        }
+        if steps == 0u64 {
+            let q = ed_udiv64_vartime(ah, bh + 1u64)
+            if q == 0u64 { q = 1u64 }
+            u0 = ed_u256_lin_sub(1u64, u0, q, u1)
+            v0 = ed_u256_lin_add(1u64, v0, q, v1)
+            if ed_u256_lt(u0, u1) {
+                let tu = u0
+                u0 = u1
+                u1 = tu
+                let tv = v0
+                v0 = v1
+                v1 = tv
+                let tn = v0_neg
+                v0_neg = v1_neg
+                v1_neg = tn
+            }
+        } else {
+            let nu0 = if even { ed_u256_lin_sub(f0, u0, g0, u1) } else { ed_u256_lin_sub(g0, u1, f0, u0) }
+            let nu1 = if even { ed_u256_lin_sub(g1, u1, f1, u0) } else { ed_u256_lin_sub(f1, u0, g1, u1) }
+            let nv0 = ed_u256_lin_add(f0, v0, g0, v1)
+            let nv1 = ed_u256_lin_add(f1, v0, g1, v1)
+            u0 = nu0
+            u1 = nu1
+            v0 = nv0
+            v1 = nv1
+            if !even {
+                let tn = v0_neg
+                v0_neg = v1_neg
+                v1_neg = tn
+            }
+        }
+    }
+}
+
+pub fn ed25519_verify_cardano(pk: [u8; 32], message: [u8], sig: [u8]) -> bool {
+    if sig.len() != 64u64 {
+        return false
+    }
+    let s0 = ed_load_u64_le(sig, 32u64)
+    let s1 = ed_load_u64_le(sig, 40u64)
+    let s2 = ed_load_u64_le(sig, 48u64)
+    let s3 = ed_load_u64_le(sig, 56u64)
+    if !ed_sc_is_canonical_words(s0, s1, s2, s3) {
+        return false
+    }
+    let r0 = ed_load_u64_le(sig, 0u64)
+    let r1 = ed_load_u64_le(sig, 8u64)
+    let r2 = ed_load_u64_le(sig, 16u64)
+    let r3 = ed_load_u64_le(sig, 24u64)
+    let r3m = r3 & 0x7fffffffffffffffu64
+    if !ed_ge_y_is_canonical_words(r0, r1, r2, r3m) || ed_ge_has_small_order_words(r0, r1, r2, r3m) {
+        return false
+    }
+    let p0 = ed_load_u64_le(pk, 0u64)
+    let p1 = ed_load_u64_le(pk, 8u64)
+    let p2 = ed_load_u64_le(pk, 16u64)
+    let p3 = ed_load_u64_le(pk, 24u64)
+    let p3m = p3 & 0x7fffffffffffffffu64
+    if !ed_ge_y_is_canonical_words(p0, p1, p2, p3m) || ed_ge_has_small_order_words(p0, p1, p2, p3m) {
+        return false
+    }
+    let .Some((a_pt, r_pt)) = ed_ge_frombytes_pair_pub(p0, p1, p2, p3, r0, r1, r2, r3) else {
+        return false
+    }
+    let st = std.crypto.Sha512.new()
+    st.update(sig[0u64..32u64])
+    st.update(pk)
+    st.update(message)
+    let h_digest: [u8; 64] = [0u8; 64]
+    st.finish_into_wipe(mut h_digest)
+    let h_words = ed_sc_reduce_512_words_pub(
+        ed_load_u64_le(h_digest, 0u64),
+        ed_load_u64_le(h_digest, 8u64),
+        ed_load_u64_le(h_digest, 16u64),
+        ed_load_u64_le(h_digest, 24u64),
+        ed_load_u64_le(h_digest, 32u64),
+        ed_load_u64_le(h_digest, 40u64),
+        ed_load_u64_le(h_digest, 48u64),
+        ed_load_u64_le(h_digest, 56u64),
+    )
+    let a_neg = ed_ge_neg(a_pt)
+    let r_neg = ed_ge_neg(r_pt)
+    let acc = match ed_half_scalar_8l_vartime(h_words) {
+        .Some(hs) => {
+            let sp = ed_sc_mul_mod_l_pub(hs.v, [s0, s1, s2, s3])
+            ed_ge_quad_scale_vartime(
+                [sp[0], sp[1], 0u64, 0u64],
+                [sp[2], sp[3], 0u64, 0u64],
+                if hs.u_neg { a_pt } else { a_neg },
+                hs.u,
+                r_neg,
+                hs.v,
+            )
+        }
+        .None => ed_ge_quad_scale_vartime(
+            [s0, s1, 0u64, 0u64],
+            [s2, s3, 0u64, 0u64],
+            a_neg,
+            h_words,
+            r_neg,
+            [1u64, 0u64, 0u64, 0u64],
+        ),
+    }
+    ed_fe_eq_pub(acc.x, ED_FE_ZERO) && ed_fe_eq_pub(acc.y, acc.z)
+}

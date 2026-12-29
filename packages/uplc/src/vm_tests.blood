@@ -1212,3 +1212,35 @@ test "secp256k1 ecdsa low-S boundary includes carry limb of SECP_N/2" {
     """
     assert eval_differential(ecdsa_high_s, .V3).0 == "False"
 }
+
+priv fn check_ed25519_case(cm: CostModel, pk_h: str, msg_h: str, sig_h: str, expect: bool) needs { Crypto } fails { ParseError, EvalError } {
+    let src = "(program 1.1.0 [[[(builtin verifyEd25519Signature) (con bytestring #${pk_h})] (con bytestring #${msg_h})] (con bytestring #${sig_h})])"
+    let arena = VmArena.new()
+    let ast = parse_program(src, mut arena)?
+    let ir = compile_ir(ast, true)
+    let res = run_ir_with_model(ir, mut arena, ExBudget.default_tx(), cm)?
+    assert res.value == Val.from_bool(expect)
+}
+
+test "Cardano-exact Ed25519 in PureCrypto accepts mixed-order keys and rejects torsion/non-canonical encodings" {
+    provide { PureCrypto } {
+        let pk_mix = "14f8395eccb0e169d9d48b9ee8e0656a58d8aa21b020716e87f13c86185f472e"
+        let pk0 = "9b8d86933ff36f373eead7e50cc64cabe2b6adedec12e6ef825f3396d6a876f9"
+        let sig_h0 = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7e956b3851e021b7b38248b60b30d8780d6ae471a22b891c0eab86f186b0330d03"
+        let sig_cofact = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7e2def2381f522529cff6a83e9703ffcc7cc16c09068c2f55573fd9649e839e80a"
+        let sig_exact = "c9d78fae7c71a4b4260780c199fa041716d7d45ecd1a574f9c447161f62e59b73290020f387bfdc29bc1d189a4936049146bfaf32a1e6250bb5ac51edede8403"
+        let sig_torsion_r = "4df1b60e1a4f9dec7b989034280026d267e50740f792d4c1180dc40b61b828be79dc8ca50a71aef9b1c3c3b4a95d5dbe59d724de6980a07f03ed8f307cd7b300"
+        let small_pk = "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+        let sig_small_r = "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05956b3851e021b7b38248b60b30d8780d6ae471a22b891c0eab86f186b0330d03"
+        let sig_s_eq_l = "84c0e35194305fa99c844d4e3bde8933817326f479c3d72a50e10531f52fbb7eedd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+        let cm = CostModel.default_for(.V3, PROTO_VAN_ROSSEM)
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_h0, true)?
+        check_ed25519_case(cm, pk_mix, "6d697803", sig_exact, true)?
+        check_ed25519_case(cm, pk_mix, "6d697800", sig_cofact, false)?
+        check_ed25519_case(cm, pk0, "7368696674", sig_torsion_r, false)?
+        check_ed25519_case(cm, small_pk, "6d697810", sig_h0, false)?
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_small_r, false)?
+        check_ed25519_case(cm, pk_mix, "6d697810", sig_s_eq_l, false)?
+    }
+}
