@@ -15,6 +15,7 @@ pub enum FlatError {
     TrailingBytes,
     NotClosed,
     Overflow,
+    UnsupportedConstantType,
 }
 
 /// Fast 64-bit MSB-aligned shift-register Flat reader over a borrowed `[u8]` slice.
@@ -300,9 +301,27 @@ priv fn br_read_data_val(
     Val.from_data(did)
 }
 
+@inline
+priv fn flat_bls_min_proto(plutus_ver: PlutusVersion) -> u32 {
+    match plutus_ver {
+        .V1 | .V2 => PROTO_VAN_ROSSEM
+        .V3 => PROTO_CHANG
+        .V4 => PROTO_DIJKSTRA
+    }
+}
+
+@inline
+priv fn flat_pv11_type_min_proto(plutus_ver: PlutusVersion) -> u32 {
+    if plutus_ver == .V4 { PROTO_DIJKSTRA } else { PROTO_VAN_ROSSEM }
+}
+
 /// Map a single atomic Flat type tag (`0..=13`) directly to its pre-interned `TypeId`.
 @inline
-priv fn flat_atomic_type(t: u8) -> u32 fails { FlatError } {
+priv fn flat_atomic_type(
+    t: u8,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> u32 fails { FlatError } {
     match t {
         0 => TY_INTEGER
         1 => TY_BYTESTRING
@@ -310,16 +329,42 @@ priv fn flat_atomic_type(t: u8) -> u32 fails { FlatError } {
         3 => TY_UNIT
         4 => TY_BOOL
         8 => TY_DATA
-        9 => TY_BLS_G1
-        10 => TY_BLS_G2
-        11 => TY_BLS_ML
-        13 => TY_VALUE
+        9 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_G1
+        }
+        10 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_G2
+        }
+        11 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_bls_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_BLS_ML
+        }
+        13 => {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_pv11_type_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
+            TY_VALUE
+        }
         _ => fail .InvalidTypeTag(t)
     }
 }
 
 /// Decode a Flat type tag list (4-bit tags, Appendix C.3.3) into an interned `TypeId`.
-priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> u32 fails { FlatError } {
+priv fn flat_decode_type_tags(
+    tags: [u8],
+    mut pos: u64,
+    mut types: TypePool,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> u32 fails { FlatError } {
     if pos >= tags.len() {
         fail .UnexpectedEof
     }
@@ -333,11 +378,14 @@ priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> 
         let next = tags[pos]
         if next == 5u8 {
             pos += 1u64
-            let elem = flat_decode_type_tags(tags, mut pos, mut types)?
+            let elem = flat_decode_type_tags(tags, mut pos, mut types, plutus_ver, proto_major)?
             return types.intern_list(elem)
         } else if next == 12u8 {
+            if proto_major != PROTO_UNRESTRICTED && proto_major < flat_pv11_type_min_proto(plutus_ver) {
+                fail .UnsupportedConstantType
+            }
             pos += 1u64
-            let elem = flat_decode_type_tags(tags, mut pos, mut types)?
+            let elem = flat_decode_type_tags(tags, mut pos, mut types, plutus_ver, proto_major)?
             return types.intern_array(elem)
         } else if next == 7u8 {
             pos += 1u64
@@ -345,14 +393,14 @@ priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> 
                 fail .InvalidTypeTag(next)
             }
             pos += 1u64
-            let fst = flat_decode_type_tags(tags, mut pos, mut types)?
-            let snd = flat_decode_type_tags(tags, mut pos, mut types)?
+            let fst = flat_decode_type_tags(tags, mut pos, mut types, plutus_ver, proto_major)?
+            let snd = flat_decode_type_tags(tags, mut pos, mut types, plutus_ver, proto_major)?
             return types.intern_pair(fst, snd)
         } else {
             fail .InvalidTypeTag(next)
         }
     }
-    flat_atomic_type(t)?
+    flat_atomic_type(t, plutus_ver, proto_major)?
 }
 
 priv fn br_read_const(
@@ -441,13 +489,15 @@ priv fn br_read_const_term(
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
     if !br_read_bit(mut br, data)? {
         fail .UnexpectedEof
     }
     let t0 = br_read_bits(mut br, data, 4u8)?
     let ty: u32 = if !br_read_bit(mut br, data)? {
-        flat_atomic_type(t0)?
+        flat_atomic_type(t0, plutus_ver, proto_major)?
     } else {
         let stack_tags: [u8; 16] = [0u8; 16]
         stack_tags[0] = t0
@@ -473,13 +523,13 @@ priv fn br_read_const_term(
         }
         let pos = 0u64
         if !spilled {
-            let res = flat_decode_type_tags(stack_tags[0..ntags], mut pos, mut arena.types)?
+            let res = flat_decode_type_tags(stack_tags[0..ntags], mut pos, mut arena.types, plutus_ver, proto_major)?
             if pos != ntags {
                 fail .InvalidTypeTag(stack_tags[pos])
             }
             res
         } else {
-            let res = flat_decode_type_tags(overflow_tags.view_of(), mut pos, mut arena.types)?
+            let res = flat_decode_type_tags(overflow_tags.view_of(), mut pos, mut arena.types, plutus_ver, proto_major)?
             if pos != overflow_tags.len() {
                 fail .InvalidTypeTag(overflow_tags[pos])
             }
@@ -499,6 +549,8 @@ priv fn br_read_constr_term(
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
     if !version.supports_sop() {
         fail .InvalidTermTag(8u8)
@@ -509,7 +561,7 @@ priv fn br_read_constr_term(
     let extra_f = Vec.with_capacity<u32>(0)
     let spilled = false
     while br_read_bit(mut br, data)? {
-        let ft = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+        let ft = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
         if !spilled && nf < 8u64 {
             stack_f[nf] = ft
             nf += 1u64
@@ -538,17 +590,19 @@ priv fn br_read_case_term(
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
     if !version.supports_sop() {
         fail .InvalidTermTag(9u8)
     }
-    let scrut = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+    let scrut = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
     let stack_b: [u32; 8] = [0u32; 8]
     let nb = 0u64
     let extra_b = Vec.with_capacity<u32>(0)
     let spilled = false
     while br_read_bit(mut br, data)? {
-        let bt = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+        let bt = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
         if !spilled && nb < 8u64 {
             stack_b[nb] = bt
             nb += 1u64
@@ -577,6 +631,8 @@ priv fn br_read_term(
     mut ast: ProgramAst,
     mut arena: VmArena,
     mut scratch_bytes: Vec<u8>,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
 ) -> u32 fails { FlatError } {
     let tag = br_read_bits(mut br, data, 4u8)?
     match tag {
@@ -592,21 +648,21 @@ priv fn br_read_term(
             ast.add_var(db32)
         }
         1 => {
-            let body = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+            let body = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
             ast.add_delay(body)
         }
         2 => {
-            let body = br_read_term(mut br, data, version, depth + 1u32, check_scope, mut ast, mut arena, mut scratch_bytes)?
+            let body = br_read_term(mut br, data, version, depth + 1u32, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
             ast.add_lam(body)
         }
         3 => {
-            let f = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-            let a = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+            let f = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
+            let a = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
             ast.add_apply(f, a)
         }
-        4 => br_read_const_term(mut br, data, mut ast, mut arena, mut scratch_bytes)?
+        4 => br_read_const_term(mut br, data, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
         5 => {
-            let inner = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+            let inner = br_read_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
             ast.add_force(inner)
         }
         6 => ast.add_error()
@@ -617,15 +673,21 @@ priv fn br_read_term(
             }
             ast.add_builtin(btag)
         }
-        8 => br_read_constr_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
-        9 => br_read_case_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes)?
+        8 => br_read_constr_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
+        9 => br_read_case_term(mut br, data, version, depth, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
         _ => fail .InvalidTermTag(tag)
     }
 }
 
 /// Decode a Flat-encoded UPLC program directly into a flat `ProgramAst` and `VmArena`.
 /// Performs inline De Bruijn scope checking (Appendix C.4.1) when `check_scope` is true.
-pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> ProgramAst fails { FlatError } {
+pub fn flat_decode_for_protocol(
+    data: [u8],
+    mut arena: VmArena,
+    check_scope: bool,
+    plutus_ver: PlutusVersion,
+    proto_major: u32,
+) -> ProgramAst fails { FlatError } {
     let br = br_new()
     let major = br_read_nat_u64(mut br, data)?.to_u32()
     let minor = br_read_nat_u64(mut br, data)?.to_u32()
@@ -634,13 +696,17 @@ pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> Program
     let est = if data.len() > 128u64 { data.len() + data.len() / 4u64 } else { 256u64 }
     let ast = ProgramAst.with_capacity(version, est)
     let scratch_bytes = Vec.with_capacity<u8>(256)
-    let root = br_read_term(mut br, data, version, 0u32, check_scope, mut ast, mut arena, mut scratch_bytes)?
+    let root = br_read_term(mut br, data, version, 0u32, check_scope, mut ast, mut arena, mut scratch_bytes, plutus_ver, proto_major)?
     ast.root = root
     br_skip_filler_align(mut br, data)?
     if br.byte_pos != data.len() {
         fail .TrailingBytes
     }
     ast
+}
+
+pub fn flat_decode(data: [u8], mut arena: VmArena, check_scope: bool) -> ProgramAst fails { FlatError } {
+    flat_decode_for_protocol(data, mut arena, check_scope, .V4, PROTO_UNRESTRICTED)?
 }
 
 /// Bit-level Flat writer (MSB-first within each byte).

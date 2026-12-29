@@ -1244,3 +1244,81 @@ test "Cardano-exact Ed25519 in PureCrypto accepts mixed-order keys and rejects t
         check_ed25519_case(cm, pk_mix, "6d697810", sig_s_eq_l, false)?
     }
 }
+
+test "flat_decode_for_protocol gates BLS12-381, Array, and Value constant type tags" {
+    let a_bls = VmArena.new()
+    let ast_bls = parse_program("(program 1.1.0 (con (list bls12_381_G1_element) []))", mut a_bls)?
+    let flat_bls = flat_encode(ast_bls, mut a_bls)?
+
+    let d_bls = VmArena.new()
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_ALONZO)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v1 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_bls_v1.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_VASIL)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v2 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_bls_v2.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V3, PROTO_VALENTINE)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v3 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V3, PROTO_CHANG)?
+    assert ok_bls_v3.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_bls_v4 = flat_decode_for_protocol(flat_bls.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_bls_v4.consts.len() == 1u64
+
+    let a_pair = VmArena.new()
+    let pair_ty = a_pair.types.intern_pair(TY_BLS_G2, TY_BLS_ML)
+    let list_pair_ty = a_pair.types.intern_list(pair_ty)
+    let ast_pair = ProgramAst.new(Version.v1_1_0())
+    ast_pair.root = ast_pair.add_const(a_pair.mk_nil_list(list_pair_ty))
+    let flat_pair = flat_encode(ast_pair, mut a_pair)?
+    assert (try flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_pair_v2 = flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_pair_v2.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V3, PROTO_VALENTINE)) is .Err(.UnsupportedConstantType)
+    let ok_pair_v3 = flat_decode_for_protocol(flat_pair.view_of(), mut d_bls, true, .V3, PROTO_CHANG)?
+    assert ok_pair_v3.consts.len() == 1u64
+
+    let a_arr = VmArena.new()
+    let ast_arr_empty = parse_program("(program 1.1.0 (con (array integer) []))", mut a_arr)?
+    let flat_arr_empty = flat_encode(ast_arr_empty, mut a_arr)?
+    let ast_arr_vals = parse_program("(program 1.1.0 (con (array integer) [1, 2]))", mut a_arr)?
+    let flat_arr_vals = flat_encode(ast_arr_vals, mut a_arr)?
+    assert (try flat_decode_for_protocol(flat_arr_empty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_arr_empty = flat_decode_for_protocol(flat_arr_empty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_arr_empty.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_arr_vals = flat_decode_for_protocol(flat_arr_vals.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_arr_vals.consts.len() == 1u64
+
+    let a_val = VmArena.new()
+    let ast_val_empty = parse_program("(program 1.1.0 (con value []))", mut a_val)?
+    let flat_val_empty = flat_encode(ast_val_empty, mut a_val)?
+    let ast_val_nonempty = parse_program("(program 1.1.0 (con value [(#aa, [(#01, 5)])]))", mut a_val)?
+    let flat_val_nonempty = flat_encode(ast_val_nonempty, mut a_val)?
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V1, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V2, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V3, PROTO_PLOMIN)) is .Err(.UnsupportedConstantType)
+    let ok_val_v1_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_val_v1_empty.consts.len() == 1u64
+    let ok_val_v1_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V1, PROTO_VAN_ROSSEM)?
+    assert ok_val_v1_nonempty.consts.len() == 1u64
+    let ok_val_v2_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_val_v2_empty.consts.len() == 1u64
+    let ok_val_v2_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V2, PROTO_VAN_ROSSEM)?
+    assert ok_val_v2_nonempty.consts.len() == 1u64
+    let ok_val_v3_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_val_v3_empty.consts.len() == 1u64
+    let ok_val_v3_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V3, PROTO_VAN_ROSSEM)?
+    assert ok_val_v3_nonempty.consts.len() == 1u64
+    assert (try flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    assert (try flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V4, PROTO_VAN_ROSSEM)) is .Err(.UnsupportedConstantType)
+    let ok_val_empty = flat_decode_for_protocol(flat_val_empty.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_val_empty.consts.len() == 1u64
+    let ok_val_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
+    assert ok_val_nonempty.consts.len() == 1u64
+}
