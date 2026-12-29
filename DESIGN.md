@@ -385,6 +385,9 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
   - `balanced`: weighted `(cpu, mem, flat_bytes)`
   - `budget`: minimize ExUnits (aggressive inlining, fusion, specialization)
   - `size`: minimize Flat script bytes (aggressive `let`-sharing and deduplication)
+- **Data-Oriented Compiler Storage (`@derive(Copy, std.SoA)`)**:
+  - E-nodes, e-classes, union-find parents, and open-addressing hash-cons entries live in native Blood `@derive(Copy, std.SoA)` containers ([`packages/nash/src/egraph.blood`](packages/nash/src/egraph.blood)); `AppliedId` is a `Copy` `{id, map}` pair referencing an interned `SlotMap` word pool with memoized compose/invert/sort; `Constr`/`Case` kids share one flat side buffer (`{off, n}` slices); hash-consing uses injective `u32` word keys + `u64` FNV-1a probing with O(1) generation clear; extraction flattens node costs/children into CSR and runs topological DAG use-count passes.
+  - [`TypeArena`](packages/nash/src/types.blood) stores `@derive(Copy, std.SoA)` `TyNode` records with a shared `args` side buffer, hash-consed compound types, a `has_var` column (skipping ground subtrees in `instantiate_ty`), and CSR script/fuzz param tables; the typechecker uses a single flat scope stack and hashed `(module, name)` indexes ([`packages/nash/src/typecheck.blood`](packages/nash/src/typecheck.blood)); CLI invocations typecheck once and share one `Codegen` session across scripts, tests, and fuzzes (~1.7–2.1× faster `build`/`test` wall time & instruction count across `examples/*`, up to 3.3× fewer `check` instructions on large contracts, with byte-identical UPLC output).
 
 ### 8.3 Content-Addressable Hashing & Local Store
 1. **Incremental Build & Test Cache**: Alpha-normalized Core IR hashes make comments, formatting, and local renames zero-cost no-ops for both `nash build` and `nash test`, and enable audit checks proving zero semantic diff.
