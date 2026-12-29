@@ -1322,3 +1322,60 @@ test "flat_decode_for_protocol gates BLS12-381, Array, and Value constant type t
     let ok_val_nonempty = flat_decode_for_protocol(flat_val_nonempty.view_of(), mut d_bls, true, .V4, PROTO_DIJKSTRA)?
     assert ok_val_nonempty.consts.len() == 1u64
 }
+
+test "cbor_decode_data iterative deep nesting and Tag 102 indefinite outer arrays" {
+    let arena = VmArena.new()
+    // Deep nesting well past 1,024 must succeed without native stack overflow (Plutus cborg has no 1,024 cap).
+    let list_deep = arena.mk_data_i64(42i64)
+    for _ in 0u64..2_000u64 {
+        list_deep = arena.mk_data_list([list_deep])
+    }
+    let list_enc = cbor_encode_data(arena, list_deep)
+    let arena_dec = VmArena.new()
+    let list_got = cbor_decode_data(list_enc.view_of(), mut arena_dec)?
+    let list_re = cbor_encode_data(arena_dec, list_got)
+    assert list_re == list_enc
+
+    let constr_deep = arena.mk_data_i64(7i64)
+    for _ in 0u64..2_000u64 {
+        constr_deep = arena.mk_data_constr(0u64, [constr_deep])
+    }
+    let constr_enc = cbor_encode_data(arena, constr_deep)
+    let arena_cdec = VmArena.new()
+    let constr_got = cbor_decode_data(constr_enc.view_of(), mut arena_cdec)?
+    let constr_re = cbor_encode_data(arena_cdec, constr_got)
+    assert constr_re == constr_enc
+
+    let def_nonempty: [u8; 7] = [0xD8u8, 0x66u8, 0x82u8, 0x18u8, 0xC8u8, 0x81u8, 0x07u8]
+    let indef_def_fields: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x81u8, 0x07u8, 0xFFu8]
+    let indef_indef_fields: [u8; 9] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0x07u8, 0xFFu8, 0xFFu8]
+    let a_tag = VmArena.new()
+    let expected = a_tag.mk_data_constr(200u64, [a_tag.mk_data_i64(7i64)])
+    let d1 = cbor_decode_data(def_nonempty, mut a_tag)?
+    let d2 = cbor_decode_data(indef_def_fields, mut a_tag)?
+    let d3 = cbor_decode_data(indef_indef_fields, mut a_tag)?
+    assert a_tag.data_equals(expected, d1)
+    assert a_tag.data_equals(expected, d2)
+    assert a_tag.data_equals(expected, d3)
+
+    let def_empty: [u8; 6] = [0xD8u8, 0x66u8, 0x82u8, 0x18u8, 0xC8u8, 0x80u8]
+    let indef_empty_def: [u8; 7] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8, 0xFFu8]
+    let indef_empty_indef: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0xFFu8, 0xFFu8]
+    let expected_empty = a_tag.mk_data_constr(200u64, [])
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(def_empty, mut a_tag)?)
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(indef_empty_def, mut a_tag)?)
+    assert a_tag.data_equals(expected_empty, cbor_decode_data(indef_empty_indef, mut a_tag)?)
+
+    let bad_def_3: [u8; 7] = [0xD8u8, 0x66u8, 0x83u8, 0x18u8, 0xC8u8, 0x80u8, 0x01u8]
+    let bad_indef_3: [u8; 8] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8, 0x01u8, 0xFFu8]
+    let bad_indef_3_nonempty: [u8; 10] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x9Fu8, 0x07u8, 0xFFu8, 0x01u8, 0xFFu8]
+    let bad_indef_1: [u8; 6] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0xFFu8]
+    let bad_indef_0: [u8; 4] = [0xD8u8, 0x66u8, 0x9Fu8, 0xFFu8]
+    let bad_indef_eof: [u8; 6] = [0xD8u8, 0x66u8, 0x9Fu8, 0x18u8, 0xC8u8, 0x80u8]
+    assert (try cbor_decode_data(bad_def_3, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_3, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_3_nonempty, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_1, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_0, mut a_tag)) == .Err(.InvalidConstrForm)
+    assert (try cbor_decode_data(bad_indef_eof, mut a_tag)) == .Err(.UnexpectedEof)
+}
