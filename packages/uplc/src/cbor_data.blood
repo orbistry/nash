@@ -199,6 +199,9 @@ priv fn cbor_read_bytes_to_slab(
         if r.pos + clen > data.len() {
             fail .UnexpectedEof
         }
+        if total + clen > 0xFFFF_FFFFu64 {
+            fail .Overflow
+        }
         arena.byte_slab.reserve(clen)
         for i in 0..clen {
             arena.byte_slab.push(data[r.pos + i])
@@ -209,155 +212,342 @@ priv fn cbor_read_bytes_to_slab(
     (start_off, total.to_u32())
 }
 
-priv fn cbor_decode_list_items_into(
-    mut r: CborReader,
-    data: [u8],
-    mut arena: VmArena,
-    mut scratch: Vec<u32>,
-) -> u64 fails { CborError } {
-    let (major, len, indef) = cbor_read_head(mut r, data)?
-    if major != 4u8 {
-        fail .InvalidMajor(major)
-    }
-    let start = scratch.len()
-    if !indef {
-        for _ in 0..len {
-            let child = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-            scratch.push(child)
-        }
-        return start
-    }
-    loop {
-        if r.pos >= data.len() {
-            fail .UnexpectedEof
-        }
-        if data[r.pos] == 0xFFu8 {
-            r.pos += 1
-            break
-        }
-        let child = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-        scratch.push(child)
-    }
-    start
+const CBOR_FRAME_LIST: u8 = 0u8
+const CBOR_FRAME_MAP_KEY: u8 = 1u8
+const CBOR_FRAME_MAP_VAL: u8 = 2u8
+const CBOR_FRAME_CONSTR: u8 = 3u8
+
+@derive(Copy)
+priv struct CborDecodeFrame {
+    pub kind: u8,
+    pub indef: bool,
+    pub outer_indef: bool,
+    pub pad0: u8,
+    pub start: u32,
+    pub remaining: u64,
+    pub tag: u64,
 }
 
-priv fn cbor_decode_node(
+priv fn cbor_decode_node_iterative(
     mut r: CborReader,
     data: [u8],
     mut arena: VmArena,
-    mut scratch: Vec<u32>,
 ) -> u32 fails { CborError } {
-    let saved_pos = r.pos
-    let (major, arg, indef) = cbor_read_head(mut r, data)?
-    match major {
-        0 => {
-            if indef { fail .InvalidAddInfo(31u8) }
-            if arg <= 9_223_372_036_854_775_807u64 {
-                arena.mk_data_i64(arg.to_i64())
-            } else {
-                arena.mk_data_bigint(std.bigint.BigInt.from_u64(arg))
-            }
-        }
-        1 => {
-            if indef { fail .InvalidAddInfo(31u8) }
-            // Value is -1 - arg
-            if arg <= 9_223_372_036_854_775_807u64 {
-                arena.mk_data_i64(-1i64 - arg.to_i64())
-            } else {
-                let neg = std.bigint.BigInt.from_u64(arg).add(std.bigint.BigInt.one()).neg()
-                arena.mk_data_bigint(move neg)
-            }
-        }
-        2 => {
-            r.pos = saved_pos
-            let (off, len) = cbor_read_bytes_to_slab(mut r, data, mut arena)?
-            arena.mk_data_bytes_span(off, len)
-        }
-        4 => {
-            r.pos = saved_pos
-            let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
-            let id = arena.mk_data_list(scratch.view_of()[start..scratch.len()])
-            scratch.truncate(start)
-            id
-        }
-        5 => {
-            let start = scratch.len()
-            if !indef {
-                for _ in 0..arg {
-                    let k = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-                    let v = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-                    scratch.push(k)
-                    scratch.push(v)
-                }
-            } else {
-                loop {
-                    if r.pos >= data.len() {
-                        fail .UnexpectedEof
+    // Lazily grown only when decoding a non-empty container (zero heap alloc for leaves/empty containers).
+    let frames = Vec.new<CborDecodeFrame>()
+    let scratch = Vec.new<u32>()
+    let decoding = true
+    let produced = 0u32
+
+    loop {
+        if decoding {
+            let saved_pos = r.pos
+            let (major, arg, indef) = cbor_read_head(mut r, data)?
+            match major {
+                0 => {
+                    if indef { fail .InvalidAddInfo(31u8) }
+                    produced = if arg <= 9_223_372_036_854_775_807u64 {
+                        arena.mk_data_i64(arg.to_i64())
+                    } else {
+                        arena.mk_data_bigint(std.bigint.BigInt.from_u64(arg))
                     }
-                    if data[r.pos] == 0xFFu8 {
-                        r.pos += 1
-                        break
+                    decoding = false
+                }
+                1 => {
+                    if indef { fail .InvalidAddInfo(31u8) }
+                    // Value is -1 - arg
+                    produced = if arg <= 9_223_372_036_854_775_807u64 {
+                        arena.mk_data_i64(-1i64 - arg.to_i64())
+                    } else {
+                        let neg = std.bigint.BigInt.from_u64(arg).add(std.bigint.BigInt.one()).neg()
+                        arena.mk_data_bigint(move neg)
                     }
-                    let k = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-                    let v = cbor_decode_node(mut r, data, mut arena, mut scratch)?
-                    scratch.push(k)
-                    scratch.push(v)
+                    decoding = false
+                }
+                2 => {
+                    r.pos = saved_pos
+                    let (off, len) = cbor_read_bytes_to_slab(mut r, data, mut arena)?
+                    produced = arena.mk_data_bytes_span(off, len)
+                    decoding = false
+                }
+                4 => {
+                    if !indef && arg == 0u64 {
+                        let empty: [u32] = []
+                        produced = arena.mk_data_list(empty)
+                        decoding = false
+                    } else if indef {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] == 0xFFu8 {
+                            r.pos += 1u64
+                            let empty: [u32] = []
+                            produced = arena.mk_data_list(empty)
+                            decoding = false
+                        } else {
+                            frames.push(CborDecodeFrame {
+                                kind: CBOR_FRAME_LIST,
+                                indef: true,
+                                outer_indef: false,
+                                pad0: 0u8,
+                                start: scratch.len().to_u32(),
+                                remaining: 0u64,
+                                tag: 0u64,
+                            })
+                        }
+                    } else {
+                        frames.push(CborDecodeFrame {
+                            kind: CBOR_FRAME_LIST,
+                            indef: false,
+                            outer_indef: false,
+                            pad0: 0u8,
+                            start: scratch.len().to_u32(),
+                            remaining: arg,
+                            tag: 0u64,
+                        })
+                    }
+                }
+                5 => {
+                    if !indef && arg == 0u64 {
+                        let empty: [u32] = []
+                        produced = arena.mk_data_map(empty)
+                        decoding = false
+                    } else if indef {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] == 0xFFu8 {
+                            r.pos += 1u64
+                            let empty: [u32] = []
+                            produced = arena.mk_data_map(empty)
+                            decoding = false
+                        } else {
+                            frames.push(CborDecodeFrame {
+                                kind: CBOR_FRAME_MAP_KEY,
+                                indef: true,
+                                outer_indef: false,
+                                pad0: 0u8,
+                                start: scratch.len().to_u32(),
+                                remaining: 0u64,
+                                tag: 0u64,
+                            })
+                        }
+                    } else {
+                        frames.push(CborDecodeFrame {
+                            kind: CBOR_FRAME_MAP_KEY,
+                            indef: false,
+                            outer_indef: false,
+                            pad0: 0u8,
+                            start: scratch.len().to_u32(),
+                            remaining: arg,
+                            tag: 0u64,
+                        })
+                    }
+                }
+                6 => {
+                    if indef { fail .InvalidAddInfo(31u8) }
+                    if arg == 2u64 {
+                        let buf = Vec.with_capacity<u8>(32)
+                        cbor_read_restricted_bytes(mut r, data, mut buf)?
+                        let bi = bigint_from_be_bytes(buf.view_of())
+                        produced = arena.mk_data_bigint(move bi)
+                        decoding = false
+                    } else if arg == 3u64 {
+                        let buf = Vec.with_capacity<u8>(32)
+                        cbor_read_restricted_bytes(mut r, data, mut buf)?
+                        let bi = bigint_from_be_bytes(buf.view_of()).add(std.bigint.BigInt.one()).neg()
+                        produced = arena.mk_data_bigint(move bi)
+                        decoding = false
+                    } else {
+                        let ctag = 0u64
+                        let outer_indef = false
+                        if arg >= 121u64 && arg <= 127u64 {
+                            ctag = arg - 121u64
+                        } else if arg >= 1280u64 && arg <= 1400u64 {
+                            ctag = (arg - 1280u64) + 7u64
+                        } else if arg == 102u64 {
+                            let (lm, ll, li) = cbor_read_head(mut r, data)?
+                            if lm != 4u8 || (!li && ll != 2u64) {
+                                fail .InvalidConstrForm
+                            }
+                            let (tm, tag_val, ti) = cbor_read_head(mut r, data)?
+                            if tm != 0u8 || ti {
+                                fail .InvalidConstrForm
+                            }
+                            ctag = tag_val
+                            outer_indef = li
+                        } else {
+                            fail .InvalidTag(arg)
+                        }
+                        let (fm, fl, fi) = cbor_read_head(mut r, data)?
+                        if fm != 4u8 {
+                            if outer_indef && fm == 7u8 && fi {
+                                fail .InvalidConstrForm
+                            }
+                            fail .InvalidMajor(fm)
+                        }
+                        if !fi && fl == 0u64 {
+                            if outer_indef {
+                                if r.pos >= data.len() {
+                                    fail .UnexpectedEof
+                                }
+                                if data[r.pos] != 0xFFu8 {
+                                    fail .InvalidConstrForm
+                                }
+                                r.pos += 1u64
+                            }
+                            let empty: [u32] = []
+                            produced = arena.mk_data_constr(ctag, empty)
+                            decoding = false
+                        } else if fi {
+                            if r.pos >= data.len() {
+                                fail .UnexpectedEof
+                            }
+                            if data[r.pos] == 0xFFu8 {
+                                r.pos += 1u64
+                                if outer_indef {
+                                    if r.pos >= data.len() {
+                                        fail .UnexpectedEof
+                                    }
+                                    if data[r.pos] != 0xFFu8 {
+                                        fail .InvalidConstrForm
+                                    }
+                                    r.pos += 1u64
+                                }
+                                let empty: [u32] = []
+                                produced = arena.mk_data_constr(ctag, empty)
+                                decoding = false
+                            } else {
+                                frames.push(CborDecodeFrame {
+                                    kind: CBOR_FRAME_CONSTR,
+                                    indef: true,
+                                    outer_indef,
+                                    pad0: 0u8,
+                                    start: scratch.len().to_u32(),
+                                    remaining: 0u64,
+                                    tag: ctag,
+                                })
+                            }
+                        } else {
+                            frames.push(CborDecodeFrame {
+                                kind: CBOR_FRAME_CONSTR,
+                                indef: false,
+                                outer_indef,
+                                pad0: 0u8,
+                                start: scratch.len().to_u32(),
+                                remaining: fl,
+                                tag: ctag,
+                            })
+                        }
+                    }
+                }
+                _ => fail .InvalidMajor(major)
+            }
+        } else {
+            if frames.is_empty() {
+                return produced
+            }
+            let top = frames.len() - 1u64
+            scratch.push(produced)
+            match frames[top].kind {
+                0 => {
+                    // CBOR_FRAME_LIST
+                    if !frames[top].indef {
+                        let rem = frames[top].remaining - 1u64
+                        if rem > 0u64 {
+                            frames[top].remaining = rem
+                            decoding = true
+                            continue
+                        }
+                    } else {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] != 0xFFu8 {
+                            decoding = true
+                            continue
+                        }
+                        r.pos += 1u64
+                    }
+                    let fr = frames.pop() catch { NotFound => break }
+                    let start = fr.start.to_u64()
+                    produced = arena.mk_data_list(scratch.view_of()[start..scratch.len()])
+                    scratch.truncate(start)
+                }
+                1 => {
+                    // CBOR_FRAME_MAP_KEY -> now decode value
+                    frames[top].kind = CBOR_FRAME_MAP_VAL
+                    decoding = true
+                }
+                2 => {
+                    // CBOR_FRAME_MAP_VAL
+                    if !frames[top].indef {
+                        let rem = frames[top].remaining - 1u64
+                        if rem > 0u64 {
+                            frames[top].remaining = rem
+                            frames[top].kind = CBOR_FRAME_MAP_KEY
+                            decoding = true
+                            continue
+                        }
+                    } else {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] != 0xFFu8 {
+                            frames[top].kind = CBOR_FRAME_MAP_KEY
+                            decoding = true
+                            continue
+                        }
+                        r.pos += 1u64
+                    }
+                    let fr = frames.pop() catch { NotFound => break }
+                    let start = fr.start.to_u64()
+                    produced = arena.mk_data_map(scratch.view_of()[start..scratch.len()])
+                    scratch.truncate(start)
+                }
+                _ => {
+                    // CBOR_FRAME_CONSTR
+                    if !frames[top].indef {
+                        let rem = frames[top].remaining - 1u64
+                        if rem > 0u64 {
+                            frames[top].remaining = rem
+                            decoding = true
+                            continue
+                        }
+                    } else {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] != 0xFFu8 {
+                            decoding = true
+                            continue
+                        }
+                        r.pos += 1u64
+                    }
+                    let fr = frames.pop() catch { NotFound => break }
+                    if fr.outer_indef {
+                        if r.pos >= data.len() {
+                            fail .UnexpectedEof
+                        }
+                        if data[r.pos] != 0xFFu8 {
+                            fail .InvalidConstrForm
+                        }
+                        r.pos += 1u64
+                    }
+                    let start = fr.start.to_u64()
+                    produced = arena.mk_data_constr(fr.tag, scratch.view_of()[start..scratch.len()])
+                    scratch.truncate(start)
                 }
             }
-            let id = arena.mk_data_map(scratch.view_of()[start..scratch.len()])
-            scratch.truncate(start)
-            id
         }
-        6 => {
-            if indef { fail .InvalidAddInfo(31u8) }
-            if arg == 2u64 {
-                let buf = Vec.with_capacity<u8>(32)
-                cbor_read_restricted_bytes(mut r, data, mut buf)?
-                let bi = bigint_from_be_bytes(buf.view_of())
-                arena.mk_data_bigint(move bi)
-            } else if arg == 3u64 {
-                let buf = Vec.with_capacity<u8>(32)
-                cbor_read_restricted_bytes(mut r, data, mut buf)?
-                let bi = bigint_from_be_bytes(buf.view_of()).add(std.bigint.BigInt.one()).neg()
-                arena.mk_data_bigint(move bi)
-            } else if arg >= 121u64 && arg <= 127u64 {
-                let tag = arg - 121u64
-                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
-                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
-                scratch.truncate(start)
-                id
-            } else if arg >= 1280u64 && arg <= 1400u64 {
-                let tag = (arg - 1280u64) + 7u64
-                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
-                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
-                scratch.truncate(start)
-                id
-            } else if arg == 102u64 {
-                let (lm, ll, li) = cbor_read_head(mut r, data)?
-                if lm != 4u8 || li || ll != 2u64 {
-                    fail .InvalidConstrForm
-                }
-                let (tm, tag, ti) = cbor_read_head(mut r, data)?
-                if tm != 0u8 || ti {
-                    fail .InvalidConstrForm
-                }
-                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
-                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
-                scratch.truncate(start)
-                id
-            } else {
-                fail .InvalidTag(arg)
-            }
-        }
-        _ => fail .InvalidMajor(major)
     }
+    produced
 }
 
 /// Decode CBOR-encoded Plutus `Data` directly into `arena.data_nodes`.
 pub fn cbor_decode_data(data: [u8], mut arena: VmArena) -> u32 fails { CborError } {
     let r = CborReader { pos: 0 }
-    let scratch = Vec.with_capacity<u32>(64)
-    let root = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+    let root = cbor_decode_node_iterative(mut r, data, mut arena)?
     if r.pos != data.len() {
         fail .TrailingBytes
     }
