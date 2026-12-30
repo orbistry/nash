@@ -1,0 +1,71 @@
+---
+title: Failure & Effects
+description: Nash's 1-bit failure effect, two-continuation CPS compilation, and dev vs release traces.
+---
+
+Smart-contract validators are deterministic constraint systems: a transaction either satisfies every invariant and yields `()`, or aborts with UPLC `(error)`. Nash tracks failure statically with a **1-bit effect** (`total` vs `fail`) inspired by *The Verse Calculus*, stripped of backtracking.
+
+## `fn`, `fn?`, and `script`
+
+Every function declaration makes failure visibility explicit in its signature:
+
+- **`fn name(...) -> T`** — **total**. Guaranteed never to invoke `assert`, `let?`, `let!`, `let*`, `fail()`, or failable builtins without recovering locally.
+- **`fn? name(...) -> T`** — **failable**. May yield a value of type `T` or abort execution.
+- **`script name(...)`** — top-level failable validator entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
+
+Effect subtyping (`total <: fail`) allows passing any pure `fn(A) -> B` wherever a `fn?(A) -> B` is expected.
+
+```nash
+-- Pure helper: guaranteed never to abort
+fn min_fee(in_val: Value, out_val: Value, bps: Int) -> Int:
+    let delta = in_val[#"", #""] - out_val[#"", #""]
+    (delta * bps) / 10_000
+
+-- Failable helper: may abort if datum is missing or malformed
+fn? decode_pool(raw: Data) -> PoolDatum:
+    let? datum: PoolDatum = raw
+    assert datum.reserve_a > 0
+    datum
+```
+
+## Assertions and `fail()`
+
+- **`assert expr`** aborts if `expr` evaluates to `false` (or fails).
+- **`assert expr ? "custom message"`** attaches a custom trace label emitted in dev/test builds.
+- **`fail()`** unconditionally aborts inside a `fn?` or `script` (useful in catch-all `match` arms).
+
+```nash
+match cert:
+    Certificate::RegDRep(_, deposit) ->
+        assert deposit > 0 ? "deposit must be positive"
+    _ -> fail()
+```
+
+## Bridging `fail` to `total`
+
+Three built-in combinators recover from failable expressions inside total or failable code, strictly left-to-right with zero backtracking:
+
+| Form | Result Type | Behavior |
+| :--- | :--- | :--- |
+| `holds(expr)` | `Bool` | `true` if `expr` succeeds, `false` if it aborts |
+| `opt(expr)` | `Option<T>` | `Option::Some(v)` on success, `Option::None` on abort |
+| `expr1 else expr2` | `T` | Returns `expr1` if it succeeds; otherwise evaluates `expr2` |
+
+`holds(...)` is especially expressive in `test` and `fuzz` blocks because you can call a `script` directly and assert both positive and negative cases:
+
+```nash
+assert holds(escrow(valid_ctx))
+assert not holds(escrow(unsigned_ctx))
+```
+
+## Two-continuation CPS compilation
+
+Nash lowers failable code using two-continuation CPS (`k_ok` and `k_fail`):
+
+- At the top level of a `script`, `k_fail` is statically `(error)` — straight-line `assert` and `let?` chains compile directly with **zero** CPS closure or `Option`/`Bool` wrapper overhead.
+- Inside `holds`, `opt`, or `else`, a local `k_fail` continuation catches aborts cleanly without allocating intermediate `Option` values.
+
+## Dev vs `--release` traces
+
+- **Dev / Test (default)**: Every `assert`, `let?`, `let!`, and `let*` automatically emits `file:line: <expr> failed` (or your custom `? "msg"` label) via UPLC `trace` before `(error)`. `debug.trace(msg, val)` is active.
+- **Release (`--release`)**: All automatic traces and `debug.trace` calls strip completely to bare `(error)` with zero ExBudget or Flat byte overhead. Use `debug.trace_always(msg, val)` if a trace must survive `--release`.

@@ -1,0 +1,182 @@
+---
+title: Nash
+description: Statically typed smart-contract language and data-oriented UPLC 1.2 virtual machine.
+mode: custom
+sidebar: false
+tableOfContents: false
+---
+
+import Landing from "@/components/Landing.astro";
+
+<Landing>
+  <div slot="escrow-nash">
+```nash
+type EscrowDatum:
+    seller:      Address
+    beneficiary: PubKeyHash
+    price:       Int
+
+type EscrowAction:
+    Claim(idx: Int)
+    Cancel
+
+script escrow(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw)) = ctx.info
+    let? datum: EscrowDatum = raw
+    let? action: EscrowAction = ctx.redeemer
+    let tx = ctx.tx
+
+    match action:
+        EscrowAction::Claim(idx) ->
+            assert datum.beneficiary in tx.signatories
+            assert some out in tx.outputs by idx where
+                out.address == datum.seller and
+                out.value[#"", #""] >= datum.price
+
+        EscrowAction::Cancel ->
+            let? Credential::PubKey(pkh) = datum.seller.payment
+            assert pkh in tx.signatories
+```
+  </div>
+
+  <div slot="escrow-uplc">
+```uplc
+-- Compiled with `nash build --release -O balanced` (UPLC 1.2.0)
+-- • Sparse 16-field Tx projection via dropList + native `case` on Data
+-- • O(1) indexed witness (`by idx`) lowers to `dropList idx outputs`
+-- • Zero `ifThenElse` / `chooseList` / `unConstrData` wrapper overhead
+
+(program 1.2.0
+  (lam ctx
+    (case ctx
+      (lam tag fields
+        -- Peel ScriptContext -> (tx, redeemer, info)
+        -- Dispatch Spending + Action via native Data `case`
+        -- On Claim(idx):
+        --   dropList idx tx.outputs |> case [
+        --     (lam out _ ->
+        --       equalsData out.address datum.seller
+        --       && lookupCoin # # (unValueData out.value) >= datum.price),
+        --     (error)
+        --   ]
+        ...))))
+
+-- Plutus V4 (Dijkstra) · claim_16out_idx12:
+--   Flat size:  249 B      (Aiken: 640 B,  2.57× smaller)
+--   CPU / Mem:  7.72M / 27.3k (Aiken: 25.13M / 77.2k)
+```
+  </div>
+
+  <div slot="amm-nash">
+```nash
+type PoolDatum:
+    pool_addr: Address
+    fee_addr:  Address
+    reserve_a: Int
+    reserve_b: Int
+    min_fee:   Int
+
+script pool(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw)) = ctx.info
+    let? datum: PoolDatum = raw
+    let tx = ctx.tx
+
+    -- Horizontally fused with `sum` below into ONE `case` loop
+    let? next_out = only o in tx.outputs where
+        o.address == datum.pool_addr
+
+    let total_fees = sum o.value[#"", #""]
+        for o in tx.outputs
+        where o.address == datum.fee_addr
+
+    let? OutputDatum::InlineDatum(raw_next) = next_out.datum
+    let? next: PoolDatum = raw_next
+    assert next.reserve_a * next.reserve_b
+        >= datum.reserve_a * datum.reserve_b
+    assert total_fees >= datum.min_fee
+```
+  </div>
+
+  <div slot="amm-uplc">
+```uplc
+-- Compiled with `nash build --release -O balanced` (UPLC 1.2.0)
+-- • Horizontal multi-query fusion: `only` + `sum` over `tx.outputs`
+--   compile into a SINGLE self-application `case` traversal
+-- • `o.address` decoded once per element (query LICM + CSE)
+-- • `only` rejects 0 or >= 2 matches (prevents double-satisfaction)
+
+(program 1.2.0
+  (lam ctx
+    -- Single-pass fused scan over tx.outputs:
+    --   state = (found_flag, matched_out, fee_sum)
+    --   no intermediate lists, no `constr` tuple allocations
+    --   short-circuits directly to (error) if a 2nd pool output matches
+    ...))
+
+-- Plutus V4 (Dijkstra) · swap_16out:
+--   Flat size:  277 B       (Aiken: 963 B,  3.48× smaller)
+--   CPU / Mem:  64.77M / 97.3k (Aiken: 136.01M / 277.0k)
+```
+  </div>
+
+  <div slot="governance-nash">
+```nash
+script governance_guard(
+    admin: PubKeyHash,
+    max_withdrawal: Int,
+    ctx: ScriptContext,
+):
+    let tx = ctx.tx
+    match ctx.info:
+        ScriptInfo::Voting(voter) ->
+            assert admin in tx.signatories
+            let? votes = map.get(voter, tx.votes)
+            assert not map.is_empty(votes)
+
+        ScriptInfo::Certifying(_, cert) ->
+            assert admin in tx.signatories
+            match cert:
+                Certificate::DelegStaking(_, Delegatee::Vote(DRep::Registered(_))) -> ()
+                Certificate::RegDRep(_, deposit) -> assert deposit > 0
+                _ -> fail()
+
+        ScriptInfo::Rewarding(cred) ->
+            assert admin in tx.signatories
+            let? amount = map.get(cred, tx.withdrawals)
+            assert amount > 0 and amount <= max_withdrawal
+
+        ScriptInfo::Proposing(_, prop) ->
+            assert admin in tx.signatories
+            match prop.governance_action:
+                GovernanceAction::TreasuryWithdrawals(w, _) ->
+                    assert not map.is_empty(w)
+                GovernanceAction::InfoAction -> ()
+                _ -> fail()
+
+        _ -> fail()
+```
+  </div>
+
+  <div slot="governance-uplc">
+```uplc
+-- Compiled with `nash build --release -O balanced` (UPLC 1.2.0)
+-- • Flat leading params `(lam admin (lam max_withdrawal (lam ctx ...)))`
+-- • Single-switch nested enum dispatch on ScriptInfo & Certificate
+-- • Typed `Map<K, V>` lookups directly over raw CBOR Map Data
+-- • 100% wire-compatible with Plutus V3/V4 Conway ledger types
+
+(program 1.2.0
+  (lam admin
+    (lam max_withdrawal
+      (lam ctx
+        -- Native `case` dispatch on ScriptInfo constructor tag (0..5)
+        -- Shared `admin in tx.signatories` hoisted by Slotted E-Graph
+        ...))))
+
+-- Plutus V4 (Dijkstra) · governance_guard:
+--   Flat size:        338 B      (Aiken: 647 B, 1.91× smaller)
+--   certifying_deleg: 3.31M CPU  (Aiken: 11.48M, 3.47× faster)
+--   proposing:        3.55M CPU  (Aiken: 12.43M, 3.50× faster)
+```
+  </div>
+</Landing>

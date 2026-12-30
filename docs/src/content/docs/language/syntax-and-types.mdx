@@ -1,0 +1,114 @@
+---
+title: Syntax & Types
+description: Indentation syntax, built-in and UPLC 1.2 native types, user types, operators, pipes, and recursion.
+---
+
+Nash uses a clean, indentation-based syntax (offside rule, automatically suppressed inside `()`, `[]`, and `{}`) with Hindley-Milner type inference, whole-program monomorphization, and bidirectional lambda inference.
+
+## Built-in and native UPLC 1.2 types
+
+Every core type maps directly to an unboxed UPLC 1.2 representation:
+
+| Type | Representation | Notes |
+| :--- | :--- | :--- |
+| `Int` | Arbitrary-precision UPLC `integer` | Supports `_` digit separators (`1_700_000_000`) |
+| `Bytes` | UPLC `bytestring` | Hex `#dead_beef`, UTF-8 `#"hello"`, empty `#""` |
+| `Bool` | UPLC `bool` | `true`, `false`, native `case` dispatch |
+| `String` | UPLC `string` | UTF-8 literals `"hello"` |
+| `Data` | UPLC `data` (CBOR Plutus Data) | First-class opaque ledger payload |
+| `Unit` | UPLC `unit` | Literal `()` |
+| `Value` | Native UPLC 1.2 `value` | CIP-0153 multi-asset map |
+| `List<T>` | Native UPLC `list` | Literal `[a, b, c]`, pattern `[h, ..t]` |
+| `Array<T>` | Native UPLC 1.2 `array` | `O(1)` indexed via `array.index` |
+| `Pair<A, B>` | Native UPLC `pair` | 1-step UPLC 1.2 `case` projection |
+| `Map<K, V>` | Association map over `Data` pairs | Typed `map.get`, `map.insert`, `map.is_empty` |
+| `Option<T>` | `Option::Some(v)` / `Option::None` | Compiled via SOP `constr`/`case` |
+
+BLS12-381 cryptographic types (`G1`, `G2`, `MlResult`) are available from `crypto/bls12_381`.
+
+## User-defined types
+
+Nash supports records, sum enums, zero-cost distinct newtypes, and parametric generics (monomorphized whole-program — no higher-kinded types or user-defined type classes):
+
+```nash
+-- Record type (with functional update syntax: `datum { price: 10 }`)
+pub type PoolDatum:
+    pool_addr: Address
+    reserve_a: Int
+    reserve_b: Int
+
+-- Sum enum type
+pub type Action:
+    Swap(in_idx: Int)
+    Close
+
+-- Zero-cost distinct newtype (identical CBOR Data & runtime representation)
+pub type PolicyId = distinct Bytes
+
+-- Parametric generic type
+pub type Box<T>:
+    value: T
+```
+
+Structural equality (`==`, `!=`), ordering, and CBOR `Data` encoding/decoding are derived automatically by the compiler.
+
+## Record literals and updates
+
+Construct records with named fields and derive updated copies with `{ field: value }`:
+
+```nash
+let d = PoolDatum {
+    pool_addr: addr,
+    reserve_a: 1000,
+    reserve_b: 1000,
+}
+
+let next = d { reserve_a: 1100, reserve_b: 910 }
+```
+
+## Operators
+
+| Category | Operators | Notes |
+| :--- | :--- | :--- |
+| Arithmetic | `+`, `-`, `*`, `/`, `%` | `/` and `%` truncate toward zero (`quotientInteger` / `remainderInteger`); use `int.div` / `int.mod` for floored division |
+| Boolean | `and`, `or`, `not` | Short-circuiting |
+| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | Structural on records/enums |
+| Membership | `x in xs` | Works on lists (including raw `Data` lists) |
+| Concatenation | `a ++ b` | Works on `Bytes`, `String`, and `List<T>` |
+| Native `Value` | `v[policy, token]`, `v + w`, `k * v`, `v >= w` | `v[p, t]` is total (`lookupCoin`, returns `0` if absent); `v >= w` is `valueContains` |
+
+## Pipe (`|>`) and `_` partial application
+
+The pipe operator inserts the left-hand expression into the **last** argument position, matching Nash's data-last standard library convention. Use `_` to override the target slot:
+
+```nash
+x |> f            -- f(x)
+x |> f(a, b)      -- f(a, b, x)
+x |> f(a, _, b)   -- f(a, x, b)
+```
+
+Regular function calls do not implicitly auto-curry (preventing accidental closure allocations). For explicit partial application, place `_` holes in any argument position:
+
+```nash
+let double_val = value.scale(2, _)
+let prefix_28  = bytes.slice(0, 28, _)
+```
+
+Arrow lambdas (`x -> x + 1`, `(a, b) -> a + b`) use bidirectional type inference and inline cleanly under monomorphization.
+
+## Pattern matching and recursion
+
+`match` supports literals, records, sum enum variants, list patterns (`[]`, `[head, ..tail]`), and wildcards (`_`):
+
+```nash
+fn has_at_least_one<A>(xs: List<A>) -> Bool:
+    match xs:
+        [] -> false
+        [_, .._] -> true
+```
+
+Both direct and mutual recursion are supported on `fn` and `fn?`. Direct self-recursion compiles to bare UPLC self-application `(λf. f f) (λf x. ...)` with zero `delay`/`force` Z-combinator overhead.
+
+<Aside type="note">
+  Discarding a non-`Unit` expression is always a compile error. Every line in a block must either bind a value, assert a constraint, or return `Unit`.
+</Aside>

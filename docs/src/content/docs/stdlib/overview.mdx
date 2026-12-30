@@ -1,0 +1,58 @@
+---
+title: Standard Library Overview
+description: Implicit prelude, data-last argument order, and core UPLC 1.2 modules.
+---
+
+Nash ships a complete bundled standard library targeting UPLC 1.2 builtins directly with zero wrapper overhead. Bundled modules are imported by bare path and require no `nash.json` dependency entry.
+
+## Data-last convention
+
+Every standard library function places the primary data structure **last**, matching Nash's pipe-to-last (`|>`) operator and `_` partial application:
+
+```nash
+bytes.slice(0, 28, hash_bytes)
+xs |> list.filter(x -> x > 0) |> list.map(x -> x * 2)
+```
+
+## Implicit prelude
+
+The following types and functions are available in every module without an explicit import:
+
+- **Types**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Map<K, V>`, `Option<T>`
+- **Functions**: `holds`, `opt`, `fail`, `script_bytes`
+
+## Core modules
+
+| Module | Functions |
+| :--- | :--- |
+| `int` | `div`, `mod` (floored), `quot`, `rem` (truncated), `exp_mod`, `abs`, `min`, `max`, `to_bytes_be`, `to_bytes_le` |
+| `bytes` | `length`, `cons`, `slice(start, len, bs)`, `index(i, bs)`, `append`, `to_int_be`, `to_int_le`, `from_int_be`, `from_int_le`, `to_utf8`, `from_utf8` |
+| `bytes/bits` | `and`, `or`, `xor`, `complement`, `read_bit`, `write_bits`, `replicate`, `shift`, `rotate`, `count_set_bits`, `find_first_set_bit` |
+| `string` | `append`, `to_bytes`, `from_bytes` |
+| `list` | `head`, `tail`, `cons`, `is_empty`, `drop(n, xs)`, `take(n, xs)`, `length`, `map`, `filter`, `foldl`, `foldr`, `reverse`, `concat`, `zip` |
+| `array` | `from_list`, `length`, `index(i, arr)`, `multi_index(idxs, arr)`, `map`, `foldl` |
+| `pair` | `fst`, `snd`, `swap`, `map_fst`, `map_snd` (all 1-step UPLC 1.2 `case`) |
+| `map` | `empty`, `is_empty`, `insert(k, v, m)`, `get(k, m)`, `has(k, m)`, `length`, `keys`, `values`, `to_data`, `from_data` |
+| `value` | `empty`, `coin(p, t, n)`, `lookup(p, t, v)`, `insert(p, t, n, v)`, `union`, `contains`, `scale(k, v)`, `sub`, `to_data`, `from_data`, `policies`, `asset_count`, `keep_policies`, `drop_policies` |
+| `data` | `to_data`, `is_valid`, `serialise`, `equals`, `constr`, `map`, `list`, `int`, `bytes`, `un_constr`, `un_map`, `un_list`, `un_int`, `un_bytes` |
+| `option` | `is_some`, `is_none`, `unwrap`, `unwrap_or`, `map`, `and_then`, `filter`, `or_else`, `to_list` |
+| `debug` | `trace(msg, val)` (stripped in `--release`), `trace_always(msg, val)` |
+
+## Native `Value` and CIP-0168 operations
+
+The `value` module wraps Plutus V4's CIP-0153 and CIP-0168 native `Value` builtins directly alongside syntactic operators (`v[policy, token]`, `v + w`, `k * v`, `v >= w`):
+
+```nash
+import (
+    value,
+)
+
+fn has_only_policy(pid: Bytes, v: Value) -> Bool:
+    let kept = value.keep_policies([pid], v)
+    value.asset_count(kept) == value.asset_count(v)
+```
+
+## Further reading
+
+- [Cryptography (`crypto/*`)](/stdlib/crypto/) — hashing, Ed25519, secp256k1, and BLS12-381.
+- [Cardano (`cardano/*`)](/stdlib/cardano/) — bundled Plutus V3/V4 ledger types and test mocks.

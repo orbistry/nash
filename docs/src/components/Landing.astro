@@ -1,0 +1,420 @@
+---
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import Logo from "./Logo.astro";
+import { config } from "virtual:nimbus/config";
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
+
+const base = import.meta.env.BASE_URL;
+const href = (path: string) => withBase(path, base);
+const installCmd = "git clone https://github.com/orbistry/nash && cd nash && ./build";
+const mcpUrl = new URL(href("/mcp"), config.site).href;
+
+const showcases = [
+  {
+    id: "escrow",
+    label: "Escrow",
+    meta: "249 B Flat · 7.72M CPU · 27.3k Mem",
+    badge: "2.57× smaller · 3.26× less CPU vs Aiken",
+  },
+  {
+    id: "amm",
+    label: "AMM Pool",
+    meta: "277 B Flat · 64.77M CPU · 97.3k Mem",
+    badge: "3.48× smaller · 2.85× less Mem vs Aiken",
+  },
+  {
+    id: "governance",
+    label: "Governance",
+    meta: "338 B Flat · 3.31M–10.15M CPU",
+    badge: "1.91× smaller · up to 3.50× less CPU vs Aiken",
+  },
+] as const;
+
+const benchmarks = [
+  {
+    name: "escrow",
+    nashSize: "249 B",
+    aikenSize: "640 B",
+    sizeRatio: "2.57×",
+    nashBudget: "7.72M / 27.3k",
+    aikenBudget: "25.13M / 77.2k",
+    cpuRatio: "3.26× CPU · 2.83× Mem",
+  },
+  {
+    name: "vesting",
+    nashSize: "207 B",
+    aikenSize: "376 B",
+    sizeRatio: "1.82×",
+    nashBudget: "6.36M / 33.5k",
+    aikenBudget: "19.28M / 60.0k",
+    cpuRatio: "3.03× CPU · 1.79× Mem",
+  },
+  {
+    name: "multisig",
+    nashSize: "135 B",
+    aikenSize: "193 B",
+    sizeRatio: "1.43×",
+    nashBudget: "18.43M / 98.6k",
+    aikenBudget: "46.41M / 161.0k",
+    cpuRatio: "2.52× CPU · 1.63× Mem",
+  },
+  {
+    name: "amm_pool",
+    nashSize: "277 B",
+    aikenSize: "963 B",
+    sizeRatio: "3.48×",
+    nashBudget: "64.77M / 97.3k",
+    aikenBudget: "136.01M / 277.0k",
+    cpuRatio: "2.10× CPU · 2.85× Mem",
+  },
+  {
+    name: "batch_payout",
+    nashSize: "230 B",
+    aikenSize: "652 B",
+    sizeRatio: "2.83×",
+    nashBudget: "13.50M / 28.5k",
+    aikenBudget: "46.71M / 138.5k",
+    cpuRatio: "3.46× CPU · 4.86× Mem",
+  },
+  {
+    name: "governance_guard",
+    nashSize: "338 B",
+    aikenSize: "647 B",
+    sizeRatio: "1.91×",
+    nashBudget: "3.31M / 17.9k",
+    aikenBudget: "11.48M / 38.4k",
+    cpuRatio: "3.47× CPU · 2.15× Mem",
+  },
+] as const;
+---
+
+<div class="ns-landing">
+  {/* ---- Hero ---- */}
+  <section class="mx-auto max-w-[72rem] px-4 md:px-8 pt-14 pb-10 md:pt-20 md:pb-12">
+    <div class="max-w-3xl">
+      <h1 class="text-foreground font-semibold tracking-[-0.035em] leading-[1.05] text-[2.4rem] sm:text-[3.2rem] md:text-[3.6rem] mb-4">
+        Smart contracts for UPLC 1.2.
+      </h1>
+
+      <p class="text-base sm:text-lg leading-relaxed text-muted-foreground max-w-2xl mb-7">
+        A statically typed functional-constraint language that compiles directly to Untyped Plutus Core 1.2+ with provenance-driven <code class="font-mono text-[0.9em] text-foreground/90 bg-muted px-1.5 py-0.5 rounded-sm border border-border">Data</code> decoding, horizontal multi-query fusion, a Slotted E-Graph optimizer, and an embedded data-oriented Plutus V4 VM.
+      </p>
+
+      <div class="flex flex-wrap items-center gap-3 mb-5">
+        <a
+          href={href("/getting-started/installation/")}
+          class="inline-flex items-center gap-2 h-9 px-4 rounded-md bg-primary text-primary-foreground text-sm font-medium no-underline transition-colors hover:bg-primary-hover"
+        >
+          <span>Get Started</span>
+          <Icon name="ph:arrow-right" class="w-4 h-4" />
+        </a>
+
+        <a
+          href={href("/getting-started/quickstart/")}
+          class="inline-flex items-center h-9 px-3.5 rounded-md border border-border bg-card text-foreground text-sm font-medium no-underline transition-colors hover:bg-accent hover:border-border-strong"
+        >
+          Quickstart
+        </a>
+
+        <a
+          href={href("/benchmarks/")}
+          class="inline-flex items-center h-9 px-3.5 rounded-md border border-border bg-card text-foreground text-sm font-medium no-underline transition-colors hover:bg-accent hover:border-border-strong"
+        >
+          Benchmarks
+        </a>
+      </div>
+
+      <div class="inline-flex items-center gap-2 max-w-full rounded-md border border-border bg-card ps-3.5 pe-1.5 py-1.5 font-mono text-xs text-muted-foreground">
+        <span class="text-brand select-none" aria-hidden="true">$</span>
+        <code class="overflow-x-auto whitespace-nowrap text-foreground/90 select-all">{installCmd}</code>
+        <button
+          type="button"
+          data-ns-copy={installCmd}
+          aria-label="Copy build command"
+          class="inline-flex items-center justify-center h-6 px-2 rounded text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
+        >
+          <span data-ns-copy-label class="font-sans text-xs font-medium">Copy</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  {/* ---- Interactive Contract Showcase ---- */}
+  <section aria-label="Contract comparison" class="mx-auto max-w-[72rem] px-4 md:px-8 pb-16 md:pb-20">
+    <div data-ns-showcase class="rounded-md border border-border bg-card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 sm:px-4">
+        <div role="tablist" aria-label="Nash examples" class="flex items-center gap-1 -mb-px">
+          {showcases.map((s, i) => (
+            <button
+              type="button"
+              role="tab"
+              id={`ns-tab-${s.id}`}
+              aria-selected={i === 0 ? "true" : "false"}
+              aria-controls={`ns-panel-${s.id}`}
+              tabindex={i === 0 ? "0" : "-1"}
+              data-ns-tab={s.id}
+              class:list={[
+                "relative px-3 py-2.5 font-mono text-xs font-medium tracking-tight transition-colors cursor-pointer border-b-2",
+                i === 0
+                  ? "border-brand text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
+              ]}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+
+        <div class="hidden sm:flex items-center gap-2 py-2 font-mono text-[0.7rem] text-muted-foreground">
+          {showcases.map((s, i) => (
+            <span data-ns-meta={s.id} hidden={i !== 0}>
+              <span class="text-brand">{s.badge}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {showcases.map((s, i) => (
+        <div
+          id={`ns-panel-${s.id}`}
+          role="tabpanel"
+          aria-labelledby={`ns-tab-${s.id}`}
+          data-ns-panel={s.id}
+          hidden={i !== 0}
+        >
+          <div class="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-border">
+            <div class="min-w-0 flex flex-col">
+              <div class="px-4 py-1.5 border-b border-border font-mono text-[0.7rem] uppercase tracking-wider text-muted-foreground">
+                Nash
+              </div>
+              <div class="ns-code-pane flex-1 overflow-x-auto">
+                {s.id === "escrow" && <slot name="escrow-nash" />}
+                {s.id === "amm" && <slot name="amm-nash" />}
+                {s.id === "governance" && <slot name="governance-nash" />}
+              </div>
+            </div>
+
+            <div class="min-w-0 flex flex-col bg-background/35">
+              <div class="flex items-center justify-between gap-2 px-4 py-1.5 border-b border-border font-mono text-[0.7rem] uppercase tracking-wider text-muted-foreground">
+                <span>Lowered UPLC 1.2 &amp; ExBudget</span>
+                <span class="normal-case tracking-normal text-foreground/75">{s.meta}</span>
+              </div>
+              <div class="ns-code-pane flex-1 overflow-x-auto">
+                {s.id === "escrow" && <slot name="escrow-uplc" />}
+                {s.id === "amm" && <slot name="amm-uplc" />}
+                {s.id === "governance" && <slot name="governance-uplc" />}
+              </div>
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  {/* ---- Compiler Benchmark Summary Table ---- */}
+  <section class="mx-auto max-w-[72rem] px-4 md:px-8 pb-16">
+    <div class="flex flex-wrap items-baseline justify-between gap-3 mb-4">
+      <h2 class="text-lg font-semibold tracking-[-0.02em] text-foreground m-0">
+        Compiler output vs Aiken v1.1.24
+      </h2>
+      <a
+        href={href("/benchmarks/")}
+        class="inline-flex items-center gap-1 text-xs font-mono text-muted-foreground hover:text-foreground no-underline transition-colors"
+      >
+        <span>Full compiler &amp; VM benchmarks</span>
+        <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
+      </a>
+    </div>
+
+    <div class="overflow-x-auto rounded-md border border-border bg-card">
+      <table class="w-full border-collapse text-left text-sm">
+        <thead>
+          <tr class="border-b border-border bg-muted/40 font-mono text-[0.72rem] uppercase tracking-wider text-muted-foreground">
+            <th class="py-2.5 px-4 font-medium">Validator</th>
+            <th class="py-2.5 px-4 font-medium">Nash Flat</th>
+            <th class="py-2.5 px-4 font-medium">Aiken Flat</th>
+            <th class="py-2.5 px-4 font-medium">Size</th>
+            <th class="py-2.5 px-4 font-medium">Nash CPU / Mem</th>
+            <th class="py-2.5 px-4 font-medium">ExBudget Win</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-border">
+          {benchmarks.map((b) => (
+            <tr class="hover:bg-accent/35 transition-colors">
+              <td class="py-3 px-4 font-mono text-xs font-medium text-foreground whitespace-nowrap">{b.name}</td>
+              <td class="py-3 px-4 font-mono text-xs text-foreground whitespace-nowrap">{b.nashSize}</td>
+              <td class="py-3 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">{b.aikenSize}</td>
+              <td class="py-3 px-4 font-mono text-xs text-brand whitespace-nowrap">{b.sizeRatio} smaller</td>
+              <td class="py-3 px-4 font-mono text-xs text-foreground whitespace-nowrap">{b.nashBudget}</td>
+              <td class="py-3 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">{b.cpuRatio}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  {/* ---- Embedded UPLC VM Strip ---- */}
+  <section class="mx-auto max-w-[72rem] px-4 md:px-8 pb-20">
+    <div class="rounded-md border border-border bg-card px-5 py-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div class="space-y-1">
+        <div class="font-mono text-[0.72rem] uppercase tracking-wider text-brand">
+          Embedded UPLC 1.2 VM · packages/uplc
+        </div>
+        <p class="text-sm text-muted-foreground m-0 max-w-2xl leading-relaxed">
+          Every <code class="font-mono text-xs text-foreground">nash test</code>, <code class="font-mono text-xs text-foreground">fuzz</code>, and compile-time <code class="font-mono text-xs text-foreground">script_bytes</code> evaluation runs on Nash's data-oriented Blood VM: <strong class="text-foreground font-medium">1,097/1,097</strong> Plutus 1.73 conformance tests, <strong class="text-foreground font-medium">89/89</strong> mainnet validators with 0 CPU/Mem diffs, and <strong class="text-foreground font-medium">1.58×–2.41×</strong> faster evaluation than Plutigo, Amaru, and Plutuz.
+        </p>
+      </div>
+      <a
+        href={href("/uplc-vm/architecture/")}
+        class="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border bg-background text-foreground text-xs font-mono no-underline shrink-0 transition-colors hover:bg-accent hover:border-border-strong self-start md:self-center"
+      >
+        <span>Explore UPLC VM</span>
+        <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
+      </a>
+    </div>
+  </section>
+
+  {/* ---- Footer ---- */}
+  <footer class="border-t border-border">
+    <div class="mx-auto max-w-[72rem] px-4 md:px-8 py-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-muted-foreground">
+      <div class="flex items-center gap-2.5">
+        <Logo class="h-5 w-5 text-brand shrink-0" />
+        <span class="font-mono font-semibold tracking-[0.1em] uppercase text-foreground">NASH</span>
+        <span class="text-border-strong" aria-hidden="true">·</span>
+        <span>
+          Built in <a href="https://blood-lang.org" target="_blank" rel="noopener" class="text-muted-foreground hover:text-foreground underline underline-offset-4">Blood</a>
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <a href={href("/getting-started/installation/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Docs</a>
+        <a href={href("/language/queries-and-fusion/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Queries</a>
+        <a href={href("/stdlib/cardano/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Stdlib</a>
+        <a href={href("/uplc-vm/architecture/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">UPLC VM</a>
+        <a href={href("/benchmarks/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Benchmarks</a>
+        {config.github && (
+          <a href={config.github} target="_blank" rel="noopener" class="text-muted-foreground hover:text-foreground no-underline transition-colors">GitHub</a>
+        )}
+        <a href={href("/llms.txt")} class="font-mono text-muted-foreground hover:text-foreground no-underline transition-colors">llms.txt</a>
+        <button
+          type="button"
+          data-ns-copy={mcpUrl}
+          class="font-mono text-muted-foreground hover:text-foreground transition-colors cursor-pointer bg-transparent border-0 p-0"
+          title={`Copy MCP endpoint (${mcpUrl})`}
+        >
+          <span data-ns-copy-label>MCP</span>
+        </button>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<style>
+  .ns-code-pane :global(.nb-code-figure) {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .ns-code-pane :global(.nb-code-figure::before) {
+    display: none;
+  }
+
+  .ns-code-pane :global(.nb-code-figure > pre.astro-code),
+  .ns-code-pane :global(pre.astro-code) {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    padding: 1rem 1.25rem;
+    font-size: 0.8125rem;
+    line-height: 1.45rem;
+    background: transparent;
+  }
+</style>
+
+<script>
+  import { mount } from "@cloudflare/nimbus-docs/client";
+
+  mount("[data-ns-showcase]", (root) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-ns-tab]"));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>("[data-ns-panel]"));
+    const metas = Array.from(root.querySelectorAll<HTMLElement>("[data-ns-meta]"));
+
+    const activate = (id: string) => {
+      for (const tab of tabs) {
+        const active = tab.dataset.nsTab === id;
+        tab.setAttribute("aria-selected", String(active));
+        tab.tabIndex = active ? 0 : -1;
+        tab.classList.toggle("border-brand", active);
+        tab.classList.toggle("text-foreground", active);
+        tab.classList.toggle("border-transparent", !active);
+        tab.classList.toggle("text-muted-foreground", !active);
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.dataset.nsPanel !== id;
+      }
+      for (const meta of metas) {
+        meta.hidden = meta.dataset.nsMeta !== id;
+      }
+    };
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        if (tab.dataset.nsTab) activate(tab.dataset.nsTab);
+      }, { signal });
+
+      tab.addEventListener("keydown", (event) => {
+        let next = -1;
+        if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+        else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = tabs.length - 1;
+        if (next >= 0) {
+          event.preventDefault();
+          const target = tabs[next];
+          if (target?.dataset.nsTab) {
+            activate(target.dataset.nsTab);
+            target.focus();
+          }
+        }
+      }, { signal });
+    });
+
+    return () => controller.abort();
+  });
+
+  mount(".ns-landing", (root) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    root.querySelectorAll<HTMLButtonElement>("[data-ns-copy]").forEach((btn) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      btn.addEventListener("click", async () => {
+        const text = btn.dataset.nsCopy;
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          const label = btn.querySelector<HTMLElement>("[data-ns-copy-label]");
+          if (label) {
+            const original = label.dataset.orig ?? label.textContent ?? "Copy";
+            label.dataset.orig = original;
+            label.textContent = "Copied";
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+              label.textContent = original;
+            }, 1600);
+          }
+        } catch {
+          // Clipboard blocked; ignore silently.
+        }
+      }, { signal });
+    });
+
+    return () => controller.abort();
+  });
+</script>

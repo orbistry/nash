@@ -1,0 +1,61 @@
+---
+title: UPLC VM Architecture
+description: Data-Oriented Design UPLC 1.2 virtual machine in Blood — packed 64-bit Val, 8-byte bytecode IR, uniform CEK loop, and zero-alloc warm resets.
+---
+
+`packages/uplc` is an aggressive Data-Oriented Design (DOD) Untyped Plutus Core virtual machine written in [Blood](https://blood-lang.org). It powers Nash's compile-time evaluation, in-process `nash test` / `fuzz` runner, and can also be embedded directly in Blood applications.
+
+## Packed 64-bit `Val`
+
+Every hot-path runtime value fits in a single 64-bit register (`Val`) using a 4-bit tag and 60-bit payload — zero `Box<T>` pointers and zero recursive heap enums:
+
+- **Inline `SmallInt`**: Signed 60-bit integer fast path (with arbitrary-precision `BigInt` slow path for overflow).
+- **Zero-allocation closures**: `Lam` and `Delay` pack `(body_pc, env_idx)` directly inside the 64-bit value.
+- **Zero-copy byte/string slices**: Direct `(offset, len)` slices into immutable arena slabs.
+- **Zero-allocation `Builtin0`**: Unapplied and forced builtin states live inline without touching the arena.
+- **Dense SoA handles**: `u32` indices into `@derive(Copy, std.SoA)` pools for `Data`, lists, pairs, SOP constructors, arrays, and `VAL_EXT` sub-tags for `Value` and BLS12-381 elements.
+
+## Linearized 8-byte bytecode IR
+
+`ProgramIR` compiles compact 12-byte `ProgramAst` nodes (`TermNode.SoA`) into a straight-line 8-byte instruction stream (8 instructions per 64-byte cache line) with left-spine fallthrough and 12 exact-CEK, ExBudget-identical superinstructions:
+
+- `OP_FORCE_BUILTIN`, `OP_FORCE_VAR`, `OP_FORCE_DELAY`
+- `OP_APPLY_VAR`, `OP_APPLY_CONST`, `OP_APPLY_LAM`, `OP_APPLY_DELAY`, `OP_APPLY_LAMBDA`
+- `OP_LET_VAR`, `OP_LET_CONST`, `OP_LET_LAM`, `OP_LET_DELAY`
+
+Every optimization is differentially verified against raw unoptimized IR (`compile_ir(ast, false)`) for 100% identical outputs, errors, and exact `ExBudget`.
+
+## Uniform CEK dispatch loop
+
+`run_ir_uniform` executes a tight L1i-resident nested Compute/Return dispatch loop:
+
+- **Zero mode flag**: Compute and Return are separate inner loops.
+- **`slippage = 200` step-budget batching**: Matches Plutus CEK exact `ExBudget` semantics with overflow-safe uniform step checks, falling back to `run_ir_nonuniform` when step costs differ.
+- **In-place frame overwrite**: Transitions `FRAME_APPLY_ARG` → `FRAME_APPLY_FUN` directly on top of the frame stack.
+- **Cold helper outlining**: Builtin dispatch, `case` branching, and deep De Bruijn lookups stay out of line so the hot loop stays instruction-cache resident.
+
+## Contiguous SoA `VmArena` and zero-alloc warm reuse
+
+`VmArena` stores hot stacks and runtime pools contiguously:
+
+- **Myers random-access De Bruijn environment (`EnvSlot`)**: Inline `O(1)` lookup for De Bruijn indices 1 and 2, `O(log d)` deep lookup.
+- **SoA pools (`@derive(Copy, std.SoA)`)**: `DataNode.SoA` (zero-alloc `unConstrData`/`unMapData`/`unListData`/`constrData`/`mapData`/`listData` + leaf fast paths), persistent `O(1)` lists, pairs, SOP constructors, arrays, canonical sorted `Value` tables (inline signed 128-bit `I128`), and partial builtin applications.
+- **`O(1)` warm reset**: `arena.reset_to(mark)` reclaims all per-evaluation state in constant time, verified under Blood's `@budget(max_heap_allocs: 0)` check.
+
+## Embedding `packages/uplc` in Blood
+
+```blood
+use uplc
+
+fn evaluate_validator(flat_bytes: [u8]) -> uplc.EvalResult fails { uplc.FlatError, uplc.EvalError } {
+    let mut arena = uplc.VmArena.new()
+    let budget = uplc.ExBudget { cpu: 10_000_000_000, mem: 14_000_000 }
+
+    provide { uplc.PureCrypto } {
+        let ast = uplc.flat_decode(flat_bytes, mut arena, true)?
+        let ir = uplc.compile_ir(ast, true)
+        let cm = uplc.CostModel.v3_default()
+        uplc.run_ir_with_model(ir, mut arena, budget, cm)?
+    }
+}
+```

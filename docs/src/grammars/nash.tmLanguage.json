@@ -1,0 +1,146 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Nash",
+  "scopeName": "source.nash",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#attribute" },
+    { "include": "#bytes-utf8" },
+    { "include": "#bytes-hex" },
+    { "include": "#string" },
+    { "include": "#binding-keyword" },
+    { "include": "#fn-keyword" },
+    { "include": "#keyword-declaration" },
+    { "include": "#keyword-query" },
+    { "include": "#keyword-control" },
+    { "include": "#keyword-operator" },
+    { "include": "#boolean" },
+    { "include": "#prelude-fn" },
+    { "include": "#number" },
+    { "include": "#variant-path" },
+    { "include": "#builtin-type" },
+    { "include": "#type-name" },
+    { "include": "#function-call" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "--.*$",
+      "name": "comment.line.double-dash.nash"
+    },
+    "attribute": {
+      "begin": "(@)([a-z_][a-z0-9_]*)",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.annotation.nash" },
+        "2": { "name": "entity.name.attribute.nash" }
+      },
+      "end": "(?<=\\))|(?=[\\s,:\\n])",
+      "patterns": [
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [
+            { "include": "#number" },
+            { "include": "#string" },
+            { "include": "#boolean" }
+          ]
+        }
+      ]
+    },
+    "string-escape": {
+      "match": "\\\\[nrt0\\\\\"]",
+      "name": "constant.character.escape.nash"
+    },
+    "bytes-utf8": {
+      "begin": "(#)\"",
+      "beginCaptures": {
+        "1": { "name": "storage.type.bytes.nash" }
+      },
+      "end": "\"",
+      "name": "string.quoted.double.bytes.nash",
+      "patterns": [
+        { "include": "#string-escape" }
+      ]
+    },
+    "bytes-hex": {
+      "match": "#[0-9a-fA-F][0-9a-fA-F_]*",
+      "name": "constant.numeric.hex.nash"
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.nash",
+      "patterns": [
+        { "include": "#string-escape" }
+      ]
+    },
+    "binding-keyword": {
+      "match": "\\b(let)([?!*])?",
+      "captures": {
+        "1": { "name": "keyword.declaration.nash" },
+        "2": { "name": "keyword.operator.effect.nash" }
+      }
+    },
+    "fn-keyword": {
+      "match": "\\b(fn)(\\?)?",
+      "captures": {
+        "1": { "name": "keyword.declaration.function.nash" },
+        "2": { "name": "keyword.operator.effect.nash" }
+      }
+    },
+    "keyword-declaration": {
+      "match": "\\b(script|type|distinct|const|pub|import|as|test|fuzz)\\b",
+      "name": "keyword.declaration.nash"
+    },
+    "keyword-query": {
+      "match": "\\b(some|only|all|none|sum|count|fold|for|where|by|with|in)\\b",
+      "name": "keyword.control.query.nash"
+    },
+    "keyword-control": {
+      "match": "\\b(match|if|else|assert|assume)\\b",
+      "name": "keyword.control.nash"
+    },
+    "keyword-operator": {
+      "match": "\\b(and|or|not)\\b",
+      "name": "keyword.operator.logical.nash"
+    },
+    "boolean": {
+      "match": "\\b(true|false)\\b",
+      "name": "constant.language.boolean.nash"
+    },
+    "prelude-fn": {
+      "match": "\\b(holds|opt|fail|script_bytes)\\b",
+      "name": "support.function.builtin.nash"
+    },
+    "number": {
+      "match": "\\b[0-9][0-9_]*\\b",
+      "name": "constant.numeric.integer.nash"
+    },
+    "variant-path": {
+      "match": "\\b([A-Z][A-Za-z0-9_]*)(::)([A-Z][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "entity.name.type.nash" },
+        "2": { "name": "punctuation.separator.namespace.nash" },
+        "3": { "name": "entity.name.type.enum.nash" }
+      }
+    },
+    "builtin-type": {
+      "match": "\\b(Int|Bytes|Bool|String|Data|Unit|Value|List|Array|Pair|Map|Option|G1|G2|MlResult)\\b",
+      "name": "support.type.primitive.nash"
+    },
+    "type-name": {
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b",
+      "name": "entity.name.type.nash"
+    },
+    "function-call": {
+      "match": "\\b([a-z_][a-z0-9_]*)(?=\\s*\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.nash" }
+      }
+    },
+    "operator": {
+      "match": "\\|>|->|\\+\\+|::|\\.\\.|==|!=|<=|>=|[+\\-*/%<>=?]",
+      "name": "keyword.operator.nash"
+    }
+  }
+}

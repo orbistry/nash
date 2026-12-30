@@ -1,0 +1,67 @@
+---
+title: Queries & Fusion
+description: First-class collection queries, vertical and horizontal fusion, cost-driven array hoisting, and query lints.
+---
+
+Most Plutus validators spend the majority of their ExBudget scanning `tx.inputs`, `tx.outputs`, and `tx.signatories`. Nash makes collection queries first-class syntax so the compiler can fuse traversals, hoist shared projections, and warn against common smart-contract pitfalls.
+
+## Failable witness & quantifier queries
+
+Valid inside `fn?`, `script`, or a local recovery (`holds`, `opt`, `else`):
+
+| Query | Semantics |
+| :--- | :--- |
+| `some x in xs [by idx] where P` | Yields the first matching `x` (aborts if none). Adding `by idx` turns an `O(N)` scan into an `O(1)` indexed witness check. |
+| `only x in xs where P` | Yields the **unique** matching `x` — aborts if `0` or `>= 2` elements match, preventing double-satisfaction and output-splitting bugs. |
+| `all x in xs: P` | Asserts `P` for every element, short-circuiting straight to `(error)` on the first failure. |
+| `none x in xs where P` | Asserts `not P` for every element, short-circuiting on the first match. |
+| `xs[idx] [where P]` | `O(1)` indexed element access with an optional inline predicate guard. |
+
+## Total aggregate queries
+
+Valid anywhere (including pure `fn`):
+
+| Query | Return Type |
+| :--- | :--- |
+| `sum expr for x in xs [where P]` | `Int` |
+| `count x in xs [where P]` | `Int` |
+| `fold init with acc, x in xs [where P]: step` | `Acc` |
+
+## Horizontal multi-query fusion
+
+When multiple independent queries scan the same immutable collection in a block, Nash **horizontally fuses** them into a single UPLC 1.2 `case` loop with tupled unboxed state. Shared element projections (such as `o.address` and `o.value`) are decoded at most once per element.
+
+```nash
+-- These two queries over `tx.outputs` fuse into ONE single UPLC `case` traversal:
+let? next_out = only o in tx.outputs where
+    o.address == datum.pool_addr
+
+let total_fees = sum o.value[#"", #""]
+    for o in tx.outputs
+    where o.address == datum.fee_addr
+```
+
+Chained list pipelines (`list.filter |> list.map |> sum`) also **vertically fuse** with zero intermediate list allocations.
+
+## Cost-driven `listToArray` hoisting
+
+A single indexed lookup (`some out in tx.outputs by idx` or `tx.outputs[idx]`) lowers directly to `dropList idx xs |> case`.
+
+When **two or more** dynamic indexed lookups target the same immutable list in a block or function (for example, a multi-output batch payout), Nash queries Plutus V4's `CostModel` under the active `-O` profile (`balanced`, `budget`, or `size`) and automatically hoists `listToArray(xs)` + `indexArray`, preserving `RawData` element representations:
+
+```nash
+let? o0 = tx.outputs[i0] where o0.value[#"", #""] >= min_amt
+let? o1 = tx.outputs[i1] where o1.value[#"", #""] >= min_amt
+let? o2 = tx.outputs[i2] where o2.value[#"", #""] >= min_amt
+```
+
+On the 16-output `batch_payout` benchmark, automatic array hoisting cuts memory by **4.86×** and CPU by **3.46×** compared to idiomatic Aiken.
+
+## Smart-contract query lints
+
+Nash runs non-fatal security and performance lints on root-package modules during `nash check`, `nash build`, and `nash test`:
+
+| Lint Code | What it catches | Suggested fix |
+| :--- | :--- | :--- |
+| `nash::lint::some_continuing_output` | Using `some` to match a continuing script output risks double-satisfaction if two outputs match. | Use `only` to enforce uniqueness. |
+| `nash::lint::linear_scan_indexable` | Using an `O(N)` `some` scan over a transaction collection inside a `script` or script-reachable `fn?`. | Pass a redeemer index and use `by idx` or `xs[idx] where P`. |

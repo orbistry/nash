@@ -1,0 +1,63 @@
+---
+title: Testing & Fuzzing
+description: In-process Plutus V4 VM testing, @budget ceilings, per-constraint --profile attribution, and property fuzzing.
+---
+
+Because Nash embeds [`packages/uplc`](/uplc-vm/architecture/) directly inside the compiler binary (~300 µs/script geomean, 0 CPU/Mem diffs against Haskell Plutus 1.73), `nash test` executes unit tests and thousands of fuzz trials per second in-process with mainnet-exact ExBudget accounting.
+
+## Unit tests and `@budget` assertions
+
+Write `test` blocks directly alongside your validators and helpers. Annotate any test with `@budget(cpu, mem, size)` to enforce hard Plutus V4 execution and script-size ceilings in CI:
+
+```nash
+@budget(cpu: 80_000_000, mem: 250_000, size: 1200)
+test "swap stays under budget":
+    let ctx = mock_swap_ctx(500_000)
+    assert holds(pool(ctx))
+```
+
+All three fields (`cpu`, `mem`, `size`) are optional; specify any subset you want to gate. If a refactor regresses execution cost or compiled Flat bytes past the ceiling, `nash test` fails immediately.
+
+## Per-constraint profiling (`--profile`)
+
+Pass `--profile` to attribute ExBudget down to individual constraints:
+
+```sh
+nash test . --profile
+```
+
+Profiling instruments `assert`, `let?` / `let!` / `let*`, and queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, fused groups, `xs[i]`) using opt-in `BI_TRACE` timestamps on `packages/uplc` (zero hot-path overhead when disabled). Nash subtracts trace instrumentation overhead automatically and reports:
+
+- Hit counts per constraint
+- Self and total CPU & Mem percentages (including inside `script` calls wrapped in `holds(...)`)
+
+## Type-driven property fuzzing (`fuzz`)
+
+`fuzz` blocks derive generators and automatic shrinking directly from Nash parameter types — including primitives (`Int`, `Bytes`, `Bool`, `String`), lists, records, sum enums, `distinct` newtypes, and generic user types.
+
+Use `assume` to filter preconditions without counting discarded trials as failures:
+
+```nash
+fuzz "escrow cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
+    assume seller_bs != other_bs
+    let seller_pkh = PubKeyHash(seller_bs)
+    let other_pkh = PubKeyHash(other_bs)
+    let datum = EscrowDatum {
+        seller: address.from_pub_key(seller_pkh),
+        beneficiary: other_pkh,
+        price: price,
+    }
+    let ok_tx = mock.tx() { signatories: [seller_pkh] }
+    let bad_tx = mock.tx() { signatories: [other_pkh] }
+    assert holds(escrow(mock.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    assert not holds(escrow(mock.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+```
+
+### Controlling trial count and reproducibility
+
+```sh
+nash test . --fuzz-runs 1000 --seed 42
+```
+
+- `--fuzz-runs N` sets the number of passing trials per `fuzz` property (default: `200`).
+- `--seed S` fixes the 64-bit PRNG seed so any failing counterexample can be replayed deterministically in CI or locally after automatic shrinking.

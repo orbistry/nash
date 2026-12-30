@@ -1,0 +1,72 @@
+---
+title: Cryptography
+description: Cryptographic hashing, Ed25519, secp256k1 ECDSA and Schnorr, and BLS12-381 pairing primitives.
+---
+
+Nash exposes every Plutus V1–V4 cryptographic builtin (Batches 1–6) through the bundled `crypto/*` hierarchy. All operations execute natively on Nash's pure-Blood `uplc.Crypto` engine during testing and compile directly to UPLC 1.2 builtins for on-chain execution.
+
+## Module hierarchy
+
+- `crypto` — umbrella module re-exporting `crypto/hash.*` and `crypto/sig.*`
+- `crypto/hash` — digest functions
+- `crypto/sig` — digital signature verification
+- `crypto/bls12_381` — pairing (`MlResult`, `miller_loop`, `mul_ml_result`, `final_verify`)
+- `crypto/bls12_381/g1` — `G1` curve operations and multi-scalar multiplication
+- `crypto/bls12_381/g2` — `G2` curve operations and multi-scalar multiplication
+
+## Hashing (`crypto/hash`)
+
+| Function | Algorithm | Digest Size |
+| :--- | :--- | :--- |
+| `hash.blake2b_256(bs)` | BLAKE2b-256 | 32 bytes |
+| `hash.blake2b_224(bs)` | BLAKE2b-224 (Cardano script & key hashes) | 28 bytes |
+| `hash.sha2_256(bs)` | SHA-256 | 32 bytes |
+| `hash.sha3_256(bs)` | SHA3-256 | 32 bytes |
+| `hash.keccak_256(bs)` | Keccak-256 (Ethereum / EVM bridges) | 32 bytes |
+| `hash.ripemd_160(bs)` | RIPEMD-160 (Bitcoin / Batch 5) | 20 bytes |
+
+```nash
+import (
+    crypto/hash,
+    data,
+)
+
+fn datum_digest(d: Data) -> Bytes:
+    d |> data.serialise |> hash.blake2b_256
+```
+
+## Signatures (`crypto/sig`)
+
+| Function | Scheme | Notes |
+| :--- | :--- | :--- |
+| `sig.verify_ed25519(vk, msg, sig)` | Ed25519 | 32-byte key, 64-byte signature |
+| `sig.verify_ecdsa_secp256k1(vk, msg_hash, sig)` | secp256k1 ECDSA | Strict LOW-S enforcement, 32-byte digest |
+| `sig.verify_schnorr_secp256k1(vk, msg, sig)` | BIP-340 Schnorr | 32-byte x-only pubkey, 64-byte signature |
+
+## BLS12-381 (`crypto/bls12_381/*`)
+
+Full pairing-friendly elliptic curve support including Batch 6 multi-scalar multiplication (`msm`) and RFC 9380 `hash_to_group`:
+
+- **`crypto/bls12_381/g1`**: `G1`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal`
+- **`crypto/bls12_381/g2`**: `G2`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal`
+- **`crypto/bls12_381`**: `MlResult`, `miller_loop`, `mul_ml_result`, `final_verify`
+
+```nash
+import (
+    crypto/bls12_381,
+    crypto/bls12_381/g1,
+    crypto/bls12_381/g2,
+)
+
+fn verify_bls_pairing(pk_bytes: Bytes, sig_bytes: Bytes, msg: Bytes, dst: Bytes) -> Bool:
+    let pk = g2.uncompress(pk_bytes)
+    let sig = g1.uncompress(sig_bytes)
+    let h = g1.hash_to_group(msg, dst)
+    let lhs = bls12_381.miller_loop(sig, g2.uncompress(G2_GEN))
+    let rhs = bls12_381.miller_loop(h, pk)
+    bls12_381.final_verify(lhs, rhs)
+```
+
+<Aside type="note">
+  Per UPLC Appendix C.3.4, BLS12-381 group elements (`G1`, `G2`, `MlResult`) cannot be serialized as Flat constants directly. Store compressed `Bytes` constants (48 bytes for `G1`, 96 bytes for `G2`) and decompress them with `g1.uncompress` / `g2.uncompress`.
+</Aside>

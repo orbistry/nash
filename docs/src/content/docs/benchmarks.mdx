@@ -1,0 +1,71 @@
+---
+title: Benchmarks & Conformance
+description: Head-to-head Nash vs Aiken v1.1.24 compiler benchmarks and 89 mainnet validator VM benchmarks against Plutigo, Amaru, and Plutuz.
+---
+
+All benchmarks below were measured on Linux x86-64-v3 (`-O3`, Blood `0.0.22`) using exact Plutus ledger cost models and byte-for-byte identical canonical inputs.
+
+## Compiler benchmarks: Nash vs Aiken `v1.1.24`
+
+All 6 real-world validators were compiled in silent release mode (Nash `--release -O balanced` targeting UPLC `1.2.0`; Aiken `v1.1.24` with `aiken-lang/stdlib v4.0.0`, `aiken build --trace-level silent` targeting UPLC `1.1.0`, CIP-57 CBOR wrapper unwrapped to raw Flat bytes) and evaluated on `packages/uplc` under the identical Plutus V4 (Dijkstra) `CostModel` with **byte-for-byte identical canonical Plutus V3 CBOR `ScriptContext` inputs** (**275/275** positive and negative evaluations matched with 0 mismatches).
+
+### Raw Flat script size (unapplied, lower is better)
+
+| Validator | Nash (`-O balanced`) | Aiken (Idiomatic) | Aiken (Hand-Tuned / Fused) | Nash vs Aiken Idiomatic |
+| :--- | ---: | ---: | ---: | ---: |
+| `escrow` | **249 B** | 640 B | 453 B (`drop_list` + `Value`) | **2.57× smaller** (1.82× vs tuned) |
+| `vesting` | **207 B** | 376 B | — | **1.82× smaller** |
+| `multisig` | **135 B** | 193 B | — | **1.43× smaller** |
+| `amm_pool` | **277 B** | 963 B | 862 B (single-pass + `Value`) | **3.48× smaller** (3.11× vs fused+Val) |
+| `batch_payout` (3-idx) | **230 B** | 652 B | 490 B (`drop_list` + `Value`) | **2.83× smaller** (2.13× vs tuned) |
+| `governance_guard` | **338 B** | 647 B | — | **1.91× smaller** |
+
+### Execution budget (Plutus V4 / Dijkstra `CostModel`, lower is better)
+
+| Validator / Case | Nash (`-O balanced`) CPU / Mem / Steps | Aiken `v1.1.24` CPU / Mem / Steps | Nash vs Aiken |
+| :--- | ---: | ---: | :--- |
+| `escrow` `claim_16out_idx12` | **7.72M / 27.3k / 213** | 25.13M / 77.2k / 601 *(tuned: 17.35M / 47.0k / 368)* | **3.26× CPU · 2.83× Mem** *(tuned: 2.25× / 1.72×)* |
+| `escrow` `cancel` | **3.08M / 16.5k / 132** | 9.76M / 29.9k / 235 | **3.17× CPU · 1.81× Mem** |
+| `vesting` `claim_10sig` | **6.36M / 33.5k / 266** | 19.28M / 60.0k / 487 | **3.03× CPU · 1.79× Mem** |
+| `vesting` `reclaim_10sig` | **5.12M / 27.3k / 214** | 14.84M / 48.8k / 393 | **2.90× CPU · 1.78× Mem** |
+| `multisig` `3of5_10sig` | **18.43M / 98.6k / 744** | 46.41M / 161.0k / 1,318 | **2.52× CPU · 1.63× Mem** |
+| `amm_pool` `swap_16out` | **64.77M / 97.3k / 743** | 136.01M / 277.0k / 2,186 *(fused+Val: 133.54M / 256.4k / 2,055)* | **2.10× CPU · 2.85× Mem** *(fused+Val: 2.06× / 2.63×)* |
+| `batch_payout` `16out (2,9,14)` | **13.50M / 28.5k / 225** | 46.71M / 138.5k / 1,074 *(tuned: 27.90M / 63.4k / 498)* | **3.46× CPU · 4.86× Mem** *(tuned: 2.07× / 2.22×)* |
+| `governance` `voting` | **10.15M / 26.2k / 199** | 20.03M / 45.0k / 349 | **1.97× CPU · 1.72× Mem** |
+| `governance` `certifying_deleg` | **3.31M / 17.9k / 140** | 11.48M / 38.4k / 300 | **3.47× CPU · 2.15× Mem** |
+| `governance` `rewarding` | **9.99M / 27.2k / 206** | 18.64M / 46.5k / 358 | **1.87× CPU · 1.71× Mem** |
+| `governance` `proposing_treasury` | **3.55M / 18.5k / 142** | 12.43M / 38.6k / 302 | **3.50× CPU · 2.08× Mem** |
+
+These gains combine **UPLC 1.2+ native casing** (`case` on `Data`/`List`/`Pair`/`Bool`, zero `unConstrData`/`ifThenElse`/`chooseList`/`delay` wrapper overhead) with **Nash compiler optimizations** (sparse 16-field `Tx` `Data` projection, peeled `let?` field reuse, direct short-circuiting `assert`, horizontal `only` + `sum` query fusion, cost-driven `listToArray` hoisting, query LICM + per-element projection CSE, native leaf comparisons, single-switch nested enum dispatch, and Slotted E-Graph closed-eclass CSE).
+
+---
+
+## UPLC VM benchmarks: 89 Plutus mainnet validators
+
+Evaluated across the real-world 89 Plutus mainnet validator suite (`plutigo/tests/bench/*.flat`, 20-iteration medians, full dynamic `CostModel` ExBudget):
+
+| Engine | Eval Sum | Eval Geomean | Decode + Compile | End-to-End Sum | E2E Geomean | Nash Script Wins (Eval / E2E) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Nash (`packages/uplc`, Blood)** | **33.35 ms** | **298.3 µs** | **20.12 ms** | **53.48 ms** | **507.9 µs** | — |
+| Plutigo (Go 1.26) | 52.63 ms | 483.2 µs | 23.24 ms | 75.88 ms | 731.3 µs | **89/89** (1.58×) / **89/89** (1.42×) |
+| Amaru `uplc-turbo` (Rust Bytecode) | 55.69 ms | 516.1 µs | 23.08 ms | 78.77 ms | 763.9 µs | **89/89** (1.67×) / **89/89** (1.47×) |
+| Amaru `uplc` (Rust AST CEK) | 80.43 ms | 736.5 µs | 17.91 ms | 98.34 ms | 931.9 µs | **89/89** (2.41×) / **89/89** (1.84×) |
+| Plutuz (Zig 0.15.2 `ReleaseFast`) | 77.52 ms | 693.2 µs | 31.33 ms | 108.85 ms | 1026.5 µs | **89/89** (2.32×) / **89/89** (2.04×) |
+
+- **89/89 mainnet validators pass** with **0 CPU diffs and 0 Mem diffs** against Plutigo and Haskell `uplc` `1.73.0.0`.
+- Nash's **End-to-End** total (**53.48 ms**, including Flat decode, De Bruijn scope check, CBOR `Data` decode, IR compilation, and dynamic-cost-model VM evaluation) beats Amaru `uplc-turbo`'s **Eval-only** total (**55.69 ms**).
+
+## Conformance & microbenchmarks (`blood bench`)
+
+- **Upstream `IntersectMBO/plutus` Conformance (`1.73.0.0`)**: **1,097 / 1,097** released V1–V4 tests pass (**791/791** exact CPU and Mem budget matches with **0 diffs**, **240/240** eval failures, **66/66** parse failures).
+
+| Microbenchmark | Median | Peak RSS |
+| :--- | ---: | ---: |
+| `uplc.bench_value_ops` | 883 ns | 1.5 MiB |
+| `uplc.bench_data_serialise_blake2b` | 1.41 µs | 1.6 MiB |
+| `uplc.bench_flat_decode_and_compile` | 3.03 µs | 1.6 MiB |
+| `uplc.bench_sop_loop_100` | 65.2 µs | 1.6 MiB |
+| `uplc.bench_secp256k1_schnorr` (pure Blood) | 166.2 µs | 1.5 MiB |
+| `uplc.bench_fib15_opt_ir` | 1.00 ms | 1.9 MiB |
+| `uplc.bench_fib15_raw_ir` | 1.21 ms | 2.0 MiB |
+| `uplc.bench_bls12_381_pairing` (pure Blood) | 11.3 ms | 1.5 MiB |

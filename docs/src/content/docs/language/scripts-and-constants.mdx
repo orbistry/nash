@@ -1,0 +1,76 @@
+---
+title: Scripts & Constants
+description: Parameterized validators, canonical constant evaluation order, and compile-time script_bytes hashing.
+---
+
+Every `script` declaration in your root package's `src/` directory is implicitly public and compiles to a standalone UPLC 1.2 Flat validator.
+
+## Parameterized scripts
+
+On-chain validator parameters are declared as flat leading arguments before the runtime context argument:
+
+```nash
+script multisig(config: MultisigConfig, ctx: ScriptContext):
+    assert config.threshold > 0
+    let signatories = ctx.tx.signatories
+    let signed = count k in config.signers where k in signatories
+    assert signed >= config.threshold
+```
+
+This compiles to `(lam config (lam ctx ...))`, allowing off-chain tooling to apply parameters directly in UPLC before hashing the script.
+
+## Multi-purpose validators
+
+With Plutus V3/V4's unified `ScriptContext`, a single `script` can guard spending, minting, voting, certifying, rewarding, and proposing by matching on `ctx.info`:
+
+```nash
+script governance_guard(admin: PubKeyHash, max_withdrawal: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    match ctx.info:
+        ScriptInfo::Voting(voter) ->
+            assert admin in tx.signatories
+            let? voter_votes = map.get(voter, tx.votes)
+            assert not map.is_empty(voter_votes)
+        ScriptInfo::Rewarding(cred) ->
+            assert admin in tx.signatories
+            let? amount = map.get(cred, tx.withdrawals)
+            assert amount > 0
+            assert amount <= max_withdrawal
+        _ -> fail()
+```
+
+## Compile-time `const` and `script_bytes(...)`
+
+Multi-validator protocols frequently need one validator (such as an LP token minting policy) to embed the script hash of another validator (such as an AMM pool).
+
+Nash provides `script_bytes(module.script_name)`, which forms a compile-time dependency DAG:
+
+1. The compiler detects any cyclic `script_bytes` dependency statically.
+2. Referenced scripts compile first into their final UPLC 1.2 Flat bytes.
+3. Enclosing `const` expressions execute at compile time on Nash's embedded `packages/uplc` VM and splice the resulting literal constant directly into the dependent script (**zero runtime ExBudget**).
+
+```nash
+import (
+    cardano/address,
+    cardano/address.{ScriptHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    crypto/hash,
+
+    ~/pool,
+)
+
+-- Compiles `pool.pool`, hashes `#03 ++ flat_bytes` at compile time,
+-- and splices a 28-byte literal constant into `lp_mint`.
+pub const POOL_SCRIPT_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
+
+script lp_mint(ctx: ScriptContext):
+    let? ScriptInfo::Minting(pid) = ctx.info
+    let pool_addr = address.from_script(ScriptHash(POOL_SCRIPT_HASH))
+    assert some out in ctx.tx.outputs where
+        out.address == pool_addr and
+        out.value[pid, #"LP"] > 0
+```
+
+## Constant initialization order
+
+Dependencies evaluate compile-time `const` definitions before their importers in canonical module-identity order, completely independent of import declaration order.

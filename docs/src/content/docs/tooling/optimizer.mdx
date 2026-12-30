@@ -1,0 +1,60 @@
+---
+title: Compiler & Optimizer
+description: Five-stage compilation pipeline, demand-driven representation inference, and the Slotted E-Graph optimizer.
+---
+
+Nash pushes representation selection, multi-query fusion, and Plutus cost-model optimization into the compiler so surface contracts remain concise and auditable.
+
+## Compilation pipeline
+
+```text
+Surface .nash Sources + nash.json
+  │
+  ▼  Stage 1: Frontend
+     Indent-aware lexer, parser, HM type + 1-bit effect checker, whole-program monomorphizer
+  │
+  ▼  Alpha-Normalized Core IR + Semantic BLAKE2b-256 Hash
+     └── Cache Hit in .nash/store.db ──────────────────────────────► Stage 5: UPLC 1.2 Flat
+  │
+  ▼  Stage 2: Query & Failure Lowering
+     Scan IR, vertical + horizontal multi-query fusion, cost-driven listToArray hoisting, 2-cont CPS
+  │
+  ▼  Stage 3: Demand-Driven Representation Inference
+     Lattice classification: RawData / Projected(fields) / Native + boundary specialization
+  │
+  ▼  Stage 4: Slotted E-Graph Optimizer
+     Alpha-equivalent rewrites + CostModel-weighted extraction (balanced / budget / size)
+  │
+  ▼  Compile-Time Evaluation (packages/uplc)
+     const folding + script_bytes DAG evaluation
+  │
+  ▼  Stage 5: UPLC 1.2 Flat Emission
+```
+
+## Demand-driven representation inference
+
+Whole-program dataflow over monomorphic Core IR classifies every `Data`-originating binding on a three-point lattice:
+
+- **`RawData`**: Never unpacked — lowered directly to `equalsData` for `==`, `serialiseData` for hashing, or forwarded untouched as `Data`.
+- **`Projected(fields)`**: Struct cursor over a raw `Data` field list — lowers to sorted minimal `dropList` + UPLC 1.2 `case` steps, skipping unused fields at zero cost.
+- **`Native`**: Unboxed UPLC 1.2 `integer`, `bytestring`, `bool`, `value`, `array`, `list`, `pair`, or SOP `constr`/`case`.
+
+When a function is called with both `RawData` and `Native` arguments across different call sites, Nash automatically specializes up to 2 clones or converts at the cheaper boundary according to the Plutus V4 `CostModel`.
+
+## Slotted E-Graph optimizer
+
+Nash implements a **Slotted E-Graph** optimizer (PLDI 2025) tailored for lambda terms:
+
+- **Native bound-variable slots** handle alpha-equivalence and capture-avoiding substitution without fragile de Bruijn re-indexing during rewrites.
+- **Unified rewrite suite**: beta/eta reduction, `case`-of-`constr`/`case`/`const`, `Data`↔`Native` cancellations (`unIData(iData(x)) == x`, `equalsData(iData(x), iData(y)) == equalsInteger(x, y)`), query LICM + per-element projection CSE, dead-binding elimination, single-switch nested enum dispatch, and cross-module alpha-equivalent subterm deduplication.
+- **Data-oriented compiler internals**: E-nodes, e-classes, union-find parents, and open-addressing hash-cons tables live in Blood `@derive(Copy, std.SoA)` arenas with CSR extraction passes.
+
+## Cost-model-guided extraction profiles
+
+Extraction queries [`packages/uplc`'s Plutus V4 `CostModel`](/uplc-vm/spec-and-cost-models/) directly under three profiles:
+
+| Profile | Flag | Objective |
+| :--- | :--- | :--- |
+| Balanced (default) | `-O balanced` | Jointly minimizes weighted `(cpu, mem, flat_bytes)` |
+| Budget | `-O budget` | Minimizes CPU & Mem ExUnits (aggressive inlining, fusion, specialization) |
+| Size | `-O size` | Minimizes Flat script bytes (aggressive `let`-sharing and deduplication) |

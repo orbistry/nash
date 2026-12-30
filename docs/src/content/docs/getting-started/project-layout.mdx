@@ -1,0 +1,102 @@
+---
+title: Project Layout
+description: Manifest configuration, module resolution, imports, re-exports, and canonical formatting.
+---
+
+A Nash project has a root `nash.json`, a single `"src"` directory, committed vendored dependencies under `packages/<author>/<pkg>/`, and a hash-pinned `nash.lock`. There is no split between `lib/` and `validators/` — every `script` declaration inside the root package's `"src"` is implicitly public and compiled by `nash build`.
+
+## `nash.json`
+
+```json
+{
+  "name": "@rvcas/dex",
+  "version": "0.1.0",
+  "src": "src",
+  "optimize": "balanced",
+  "dependencies": {
+    "@acme/math": "v0.2.0",
+    "@acme/local": "../local-lib"
+  }
+}
+```
+
+| Field | Description |
+| :--- | :--- |
+| `name` | Scoped package identifier (`@author/package`). |
+| `version` | Package semver string. |
+| `src` | Root of `~/` imports (defaults to `"src"`). |
+| `optimize` | Default extraction profile: `"balanced"`, `"budget"`, or `"size"`. |
+| `dependencies` | Map of `@author/package` to a Git ref/tag/SHA, a local relative path, or an object `{ path, git, rev, subdir, version, hash }`. |
+
+Bundled standard library modules (including `cardano/*`) require no entry in `dependencies`.
+
+## Files and visibility
+
+- **A file is a module** (`*.nash`) with no module header declaration.
+- Items are **private by default** unless marked `pub`. (`script` declarations are always public.)
+- Package root is `<src>/mod.nash`. A directory's index is either `dir/mod.nash` or a sibling `dir.nash`.
+- There are no `./` relative imports and no `@/` alias.
+
+## Three disjoint import roots
+
+Nash separates imports into three unambiguous roots with zero fallback between them:
+
+1. **Bundled stdlib** (bare paths): `bytes`, `crypto/hash`, `crypto/bls12_381/g1`, `cardano/context`.
+2. **Current package** (`~/`): `~/models/pool`, `~/types.*` (resolved locally inside each external package as well).
+3. **External packages** (`@author/package[/...]`): `@acme/math`, `@acme/math/vec` (`@author/package` resolves to its root `mod.nash` and binds under `package`).
+
+```nash
+import (
+    bytes,
+    cardano/address.{Address},
+    cardano/context.{ScriptContext, ScriptInfo},
+    crypto/hash,
+
+    ~/models/pool,
+
+    @acme/math.{Vec2},
+)
+```
+
+## Namespaces, paths, and re-exports
+
+- Module namespaces are lowercase `snake_case` and are not first-class values.
+- **Value members** use `.`: `bytes.length`, `array.map`, `pool.min_fee`.
+- **Types and constructors** use `::`: `context::ScriptContext`, `ScriptInfo::Spending`, `Option::Some(x)`.
+- **Re-exports** use `pub import`:
+
+```nash
+pub import ~/leaf.{ helper }
+pub import ~/leaf.*
+pub import bytes as codec
+pub import @acme/math
+```
+
+Resolution rules prevent silent collisions:
+
+- Ordinary imports never become exports automatically; re-exports expose `pub` items only.
+- Conflicting explicit bindings are compile errors, regardless of import order.
+- Repeated imports of the same declaration identity are idempotent.
+- A lexical local variable may shadow a namespace inside its scope; two explicit imports cannot silently shadow each other.
+
+## Canonical import formatting
+
+`nash fmt` groups consecutive imports of the same visibility into a sorted `import ( ... )` block with three blank-line-separated sections: **stdlib**, **local (`~`)**, and **external (`@`)**, sorted alphabetically by path. A single import stays ungrouped, and `pub import` stays separate from private `import`.
+
+## Directory layout
+
+```text
+my-contract/
+├── nash.json                  # Project manifest
+├── nash.lock                  # Provenance + BLAKE2b-256 lockfile (committed)
+├── packages/                  # Audit-clean vendored dependencies (committed)
+│   └── acme/math/
+│       ├── nash.json
+│       ├── LICENSE
+│       └── src/mod.nash
+├── src/
+│   ├── mod.nash
+│   └── types.nash
+└── .nash/
+    └── store.db               # Gitignored pure-Blood SQLite build & test cache
+```

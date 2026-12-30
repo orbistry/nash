@@ -1,0 +1,119 @@
+---
+title: Quickstart
+description: Scaffold a Nash project, write an escrow validator, and test it on the embedded Plutus V4 VM.
+---
+
+This walkthrough scaffolds a new Nash validator project, writes a Plutus V4 escrow contract with an `O(1)` indexed witness query, verifies it with `@budget` unit tests and property fuzzing, and compiles a release UPLC 1.2 Flat binary.
+
+<Steps>
+  <Step title="Scaffold a project">
+    Create a new Nash project offline with `nash new`:
+
+    ```sh
+    nash new @acme/escrow
+    cd escrow
+    ```
+
+    This generates `nash.json`, `.gitignore`, and a starter `src/mod.nash`.
+  </Step>
+
+  <Step title="Define types and validator">
+    Replace `src/mod.nash` with an escrow validator using the bundled `cardano/*` Plutus V3/V4 modules:
+
+    ```nash
+    import (
+        cardano/address,
+        cardano/address.{Address, Credential, PubKeyHash},
+        cardano/assets,
+        cardano/context.{ScriptContext, ScriptInfo},
+        cardano/mock,
+        data,
+    )
+
+    pub type EscrowDatum:
+        seller:      Address
+        beneficiary: PubKeyHash
+        price:       Int
+
+    pub type EscrowAction:
+        Claim(idx: Int)
+        Cancel
+
+    script escrow(ctx: ScriptContext):
+        let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+        let? datum: EscrowDatum = raw_datum
+        let? action: EscrowAction = ctx.redeemer
+        let tx = ctx.tx
+
+        match action:
+            EscrowAction::Claim(idx) ->
+                assert datum.beneficiary in tx.signatories
+                assert some out in tx.outputs by idx where
+                    out.address == datum.seller and
+                    out.value[#"", #""] >= datum.price
+
+            EscrowAction::Cancel ->
+                let? Credential::PubKey(seller_pkh) = datum.seller.payment
+                assert seller_pkh in tx.signatories
+    ```
+  </Step>
+
+  <Step title="Add @budget tests and a fuzz property">
+    Append an in-process test and a type-driven fuzz property directly to `src/mod.nash`:
+
+    ```nash
+    @budget(cpu: 250_000_000, mem: 800_000)
+    test "escrow claim and cancel":
+        let seller_pkh = PubKeyHash(#aa01)
+        let seller_addr = address.from_pub_key(seller_pkh)
+        let buyer = PubKeyHash(#bb02)
+        let datum = EscrowDatum {
+            seller: seller_addr,
+            beneficiary: buyer,
+            price: 5_000_000,
+        }
+        let pay_out = mock.output(seller_addr, assets.lovelace(5_000_000))
+        let claim_tx = mock.tx() { outputs: [pay_out], signatories: [buyer] }
+        let ctx = mock.spend_ctx(
+            claim_tx,
+            data.to_data(datum),
+            data.to_data(EscrowAction::Claim(0)),
+        )
+        assert holds(escrow(ctx))
+
+    fuzz "cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
+        assume seller_bs != other_bs
+        let seller_pkh = PubKeyHash(seller_bs)
+        let other_pkh = PubKeyHash(other_bs)
+        let datum = EscrowDatum {
+            seller: address.from_pub_key(seller_pkh),
+            beneficiary: other_pkh,
+            price: price,
+        }
+        let ok_tx = mock.tx() { signatories: [seller_pkh] }
+        let bad_tx = mock.tx() { signatories: [other_pkh] }
+        assert holds(escrow(mock.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+        assert not holds(escrow(mock.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    ```
+  </Step>
+
+  <Step title="Test, profile, and build for release">
+    Run tests and fuzzing in-process on Nash's embedded Plutus V4 VM:
+
+    ```sh
+    nash test . --profile
+    ```
+
+    Then build a stripped release UPLC 1.2 Flat artifact:
+
+    ```sh
+    nash build . --release -O balanced
+    ```
+  </Step>
+</Steps>
+
+## Next steps
+
+- Learn how modules, imports, and vendored packages work in [Project Layout](/getting-started/project-layout/).
+- Understand `let?`, `let!`, and `let*` in [Data & Decoding](/language/data-and-decoding/).
+- Explore multi-query fusion and lints in [Queries & Fusion](/language/queries-and-fusion/).

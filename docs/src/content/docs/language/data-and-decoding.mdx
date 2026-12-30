@@ -1,0 +1,75 @@
+---
+title: Data & Decoding
+description: Canonical CBOR Data encoding, layout attributes, and provenance-driven let / let! / let? / let* decoding.
+---
+
+On Plutus, ledger inputs (`ScriptContext`, datums, redeemers) arrive as CBOR-encoded `Data`. Nash separates **wire layout** from **trust provenance**, eliminating redundant decoding without sacrificing safety.
+
+## Canonical CBOR `Data` encoding
+
+Every Nash type has a deterministic default `Data` representation matching Plutus V3/V4 and Aiken `v4.0.0` wire formats:
+
+| Nash Type | CBOR `Data` Encoding |
+| :--- | :--- |
+| `Int` | `I(n)` |
+| `Bytes` | `B(bs)` |
+| `Bool` | `Constr(0, [])` (`false`), `Constr(1, [])` (`true`) |
+| `List<T>` | `List([d0, d1, ...])` |
+| `Pair<A, B>` | `Constr(0, [da, db])` (raw `Pair<Data, Data>` inside `Map`) |
+| `Value` | `valueData(v)` (`Map [PolicyId -> Map [TokenName -> Int]]`) |
+| Record `type R:` | `Constr(0, [f0, f1, ...])` in field order |
+| Enum `type E:` | `Constr(tag, [f0, ...])` with `tag = 0, 1, 2, ...` |
+| `distinct` newtype | Identical to underlying type |
+
+### Custom layout attributes
+
+For custom on-chain protocols, override a record's wire encoding with layout attributes:
+
+- `@list` — record encodes as a bare `List [f0, f1, ...]`.
+- `@map` — record encodes as `Map [(B("field"), val), ...]`.
+- `@transparent` — single-field record encodes directly as its inner field.
+
+```nash
+@list
+pub type CompactOrder:
+    owner: PubKeyHash
+    price: Int
+```
+
+## Provenance-driven decoding
+
+Trust is a property of **where data came from at the decode site**, not of the type definition itself. The same `PoolDatum` type can be deeply validated once at creation and trusted zero-copy in downstream spends once an NFT proves provenance.
+
+Nash provides four binding forms plus a pure predicate:
+
+| Form | Context | Behavior |
+| :--- | :--- | :--- |
+| `let x = expr` | Anywhere (total) | Irrefutable binding; never fails. |
+| `let? d: T = raw` | `fn?`, `script`, or recovery | **Shallow / lazy checked (default)**. Validates outer constructor tag/layout and exact field arity, skipping unread fields. CPS-safe inside `holds` / `opt` / `else`. |
+| `let! d: T = raw` | `fn?`, `script`, or recovery | **Trusted / unchecked**. Elides upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already proven (0 extra instructions). |
+| `let* d: T = raw` | `fn?`, `script`, or recovery | **Deep / recursive checked**. Single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints). CPS-safe. |
+| `data.is_valid(d)` | Anywhere (total) | Pure `Bool` predicate for composable checks (`assert data.is_valid(d)`, `if`, queries, and tests). |
+
+### Example: provenance at work
+
+```nash
+script spend_pool(ctx: ScriptContext):
+    -- Ledger-constructed `ctx` enters directly as zero-copy RawData.
+    -- Untrusted fields (`ctx.redeemer`, `InlineDatum(raw)`) stay typed as `Data`.
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+
+    -- Provenance proven by NFT custody: zero-copy trusted decode
+    let! datum: PoolDatum = raw_datum
+
+    -- Untrusted user redeemer: shallow tag & arity checked
+    let? action: PoolAction = ctx.redeemer
+
+    -- New continuing datum written by user: deep recursive validation
+    let? OutputDatum::InlineDatum(raw_next) = next_out.datum
+    let* next: PoolDatum = raw_next
+    assert next.reserve_a > 0
+```
+
+## Sparse `Data` projection
+
+When `ctx: ScriptContext` enters a script, Nash does **not** eagerly unpack the 16-field `Tx` record. Demand-driven representation inference tracks which fields are actually read (for example, only `tx.outputs` and `tx.signatories`) and lowers projection to minimal `dropList` + UPLC 1.2 `case` steps, skipping every unread field at zero CPU and memory cost.

@@ -1,0 +1,42 @@
+---
+title: Spec, Builtins & Cost Models
+description: Full Plutus V1–V4 specification coverage, all 106 Batch 1–7 builtins, dynamic ledger CostModel, Appendix B/C codecs, and pluggable PureCrypto.
+---
+
+`packages/uplc` implements the full Untyped Plutus Core specification (through Nov 2026 / Plutus V4 Dijkstra) and passes **1,097 / 1,097** released upstream `IntersectMBO/plutus` `1.73.0.0` conformance tests with **0 CPU diffs and 0 Mem diffs**.
+
+## All 106 builtins (Batches 1–7)
+
+| Batch | Tags | Coverage |
+| :--- | :--- | :--- |
+| Batches 1–2 | `0..=51` | Integers, bytestrings, SHA-256, SHA3-256, BLAKE2b-256, Ed25519, strings, control, pairs, lists, `Data`, `serialiseData` |
+| Batch 3 | `52..=53` | secp256k1 ECDSA (strict LOW-S) & BIP-340 Schnorr |
+| Batch 4 | `54..=74` | BLS12-381 G1/G2/Pairing + RFC 9380 `hashToGroup`, Keccak-256, BLAKE2b-224, `integerToByteString`, `byteStringToInteger` |
+| Batch 5 | `75..=86` | All 11 bitwise bytestring operations + RIPEMD-160 |
+| Batch 6 | `87..=100` | `expModInteger`, `dropList`, `array` builtins, BLS12-381 G1/G2 `multiScalarMul`, CIP-0153 `Value` builtins |
+| Batch 7 | `101..=105` | `multiIndexArray`, CIP-0168 `policies`, `assetCount`, `keepPolicies`, `dropPolicies` |
+
+### SOP & casing on built-in constants (Table 4.8)
+
+Supports `constr` / `case` sums-of-products plus native `case` branching on `unit`, `bool`, `integer`, `list`, `pair`, and UPLC `1.2.0+` `data` (`Constr`).
+
+## Dynamic Cardano ledger cost models
+
+`CostModel` uses a flat inline `[BuiltinCostModel; 106]` table (zero pointers, zero heap allocations, `CF_CONST` `O(1)` bypass, saturating `SatInt` arithmetic):
+
+- **`CostModel.from_ledger_params`**: Loads positional Cardano ledger cost-model arrays for **V1** (351 params), **V2** (351 params), and **V3/V4** (369 params), matching Plutus `maxBound` short-list fill semantics.
+- **`SemanticsVariant` A–E overrides**: Exact historical ledger semantics across Plutus versions.
+- **`O(1)` protocol gating**: Enforces `PlutusVersion × ProtocolVersion` (Alonzo PV5 through Dijkstra PV12) availability for every builtin and `Data`-case construct.
+
+## Appendix B & C codecs + textual UPLC
+
+- **Flat binary codec (`src/flat.blood`)**: 64-bit shift-register encoder/decoder operating directly over `ProgramAst` and `VmArena` with inline De Bruijn scope checking, direct-to-slab byte/string/CBOR decoding, `array`/`value` support, and Appendix C.3.4 BLS12-381 constant rejection.
+- **Canonical Cardano CBOR `Data` (`src/cbor_data.blood`)**: 64-byte chunked indefinite byte strings, constructor tags 121–127 / 1280–1400 / 102, tags 2/3 bignums, single-chunk zero-copy slices, and canonical `serialiseData`.
+- **Textual UPLC (`src/text.blood`)**: Full parser (named lexical scoping to De Bruijn, comments, constants including `array`/`value`/BLS, nested `Data`, `constr`/`case`) and runtime `Val` formatter.
+
+## Pluggable pure-Blood `uplc.Crypto` service
+
+All cryptographic primitives sit behind Blood's `uplc.Crypto` service effect with `uplc.PureCrypto` as the default layer:
+
+- 100% pure-Blood implementations of SHA-256, SHA3-256, Keccak-256, BLAKE2b-256/224, RIPEMD-160, Ed25519, `[u64; 4]` secp256k1 ECDSA/Schnorr, and Montgomery CIOS `[u64; 6]` BLS12-381 (`Fp`/`Fp2`/`Fp6`/`Fp12`, `G1`/`G2`, Zcash compress/uncompress with Scott-2021 subgroup checks, Optimal Ate pairing, MSM, RFC 9380 `hashToGroup`).
+- **Zero C FFI** — portable across native and WebAssembly targets out of the box, while allowing optional native FFI layers to be swapped in via Blood's `provide` effect system.

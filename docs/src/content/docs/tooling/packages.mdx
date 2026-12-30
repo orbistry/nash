@@ -1,0 +1,52 @@
+---
+title: Packages & Vendoring
+description: Audit-clean committed vendoring under packages/, BLAKE2b-256 hash-pinned nash.lock, and offline builds.
+---
+
+Smart-contract toolchains should never silently download mutable code during compilation. Nash uses a **vendor-first, strictly offline** package model designed for security audits and reproducible builds.
+
+## Security guarantees
+
+1. **Strictly offline compilation**: `nash check`, `nash build`, `nash test`, `nash fmt`, `nash new`, `nash init`, `nash pkg prune`, `nash pkg verify`, and `nash pkg lock` never touch the network — enforced statically by Blood's effect system.
+2. **Audit-clean vendoring**: Only `nash pkg add` and `nash pkg update` fetch upstream Git or local path sources. Everything except `nash.json`, top-level `LICENSE*`/`NOTICE` files, and `<src>/**/*.nash` is stripped when vendoring into `packages/<author>/<pkg>/` — no `.git/`, build scripts, or extraneous fixtures.
+3. **Reviewable diffs**: Commit `packages/` and `nash.lock` to version control so every dependency upgrade shows up as a clean, line-by-line `git diff`.
+4. **Tamper detection**: `nash.lock` records both upstream provenance (`source`, `ref`, resolved 40-character Git `rev`, `subdir`, `version`, `path`) **and** a deterministic BLAKE2b-256 hash across sorted `<src>/**/*.nash` files. Every offline build verifies that disk contents match `nash.lock`.
+
+## Adding dependencies
+
+```sh
+# Fetch from GitHub (defaults to https://github.com/<author>/<pkg>.git)
+nash pkg add @acme/math@v0.2.0
+
+# Fetch from an explicit Git URL and commit/branch
+nash pkg add @acme/math --git https://example.com/acme/math.git --rev main
+
+# Vendor a package from a monorepo subdirectory
+nash pkg add @acme/math --git https://github.com/acme/monorepo.git --subdir libs/math
+
+# Vendor from a local sibling directory
+nash pkg add @acme/local --path ../local-lib
+```
+
+This updates `nash.json`, copies clean sources into `packages/<author>/<pkg>/`, and writes the resolved provenance and BLAKE2b-256 hash to `nash.lock`.
+
+## Updating, verifying, and pruning
+
+```sh
+# Update a single dependency (or all dependencies if omitted)
+nash pkg update @acme/math --rev v0.3.0
+nash pkg update
+
+# Verify every vendored package matches its BLAKE2b-256 hash in nash.lock (offline)
+nash pkg verify
+
+# Remove unreferenced directories from packages/ (offline)
+nash pkg prune
+
+# Recompute nash.lock from current manifest and vendored trees (offline)
+nash pkg lock
+```
+
+<Aside type="tip">
+  Run `nash pkg verify` in CI before `nash test` and `nash build` to guarantee nobody hand-edited vendored code under `packages/` without updating the lockfile.
+</Aside>

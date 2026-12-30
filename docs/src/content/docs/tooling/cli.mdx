@@ -1,0 +1,94 @@
+---
+title: CLI Reference
+description: All Nash CLI subcommands, optimization profiles, semantic hashing, and local SQLite caching.
+---
+
+The `nash` CLI manages project scaffolding, typechecking, optimization, testing, formatting, and vendored packages.
+
+## Global flags
+
+```sh
+nash [GLOBAL FLAGS] <COMMAND> [ARGS]
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `-q`, `--quiet` | Suppress non-error status output (keeps diagnostics, failures, and explicit hash output). |
+| `-v`, `--verbose` | Print detailed optimizer and VM step metrics. |
+| `--format <FMT>` | Diagnostic output format: `auto`, `graphical`, `rgb`, `plain`, `ascii`, `narratable`, `json`, or `compact`. |
+
+## Subcommands
+
+### `nash new` / `nash init` *(offline)*
+
+Scaffold a new Nash project or initialize one in an existing directory:
+
+```sh
+nash new <path|@author/pkg> [--name @author/pkg] [--lib]
+nash init [path] [--name @author/pkg] [--lib]
+```
+
+Pass `--lib` to scaffold a reusable library package instead of a validator script.
+
+### `nash check` *(offline)*
+
+Typecheck, effect-check, and run smart-contract query lints across a `.nash` file or project directory:
+
+```sh
+nash check <path> [--release] [--semantic-hash] [-O balanced|budget|size] [--no-opt]
+```
+
+Passing `--semantic-hash` prints the alpha-normalized semantic **BLAKE2b-256** hash of the Core IR alongside the compiled Flat **BLAKE2b-224** script hash. Comments, whitespace, and local variable renames produce identical semantic hashes — useful for proving zero semantic diff during audits.
+
+### `nash build` *(offline)*
+
+Compile all `script` declarations in the root package to UPLC 1.2 Flat binaries:
+
+```sh
+nash build <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache]
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--release` | Strip automatic dev traces and `debug.trace` calls for production deployment. |
+| `-O`, `--optimize` | Extraction profile: `balanced` (default), `budget` (minimize CPU/Mem), or `size` (minimize Flat bytes). |
+| `--no-opt` | Bypass the Slotted E-Graph optimizer. |
+| `--no-cache` | Bypass the local `.nash/store.db` artifact cache. |
+
+### `nash test` *(offline)*
+
+Compile and execute all `test` and `fuzz` declarations in-process on `packages/uplc`:
+
+```sh
+nash test <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]
+```
+
+See [Testing & Fuzzing](/tooling/testing-and-fuzzing/) for `@budget`, `--profile`, and deterministic fuzzing details.
+
+### `nash fmt` *(offline)*
+
+Format `.nash` source files with canonical 3-section sorted imports and normalized whitespace:
+
+```sh
+nash fmt <path> [--check]
+```
+
+Use `--check` in CI to exit with status `1` if any file is unformatted.
+
+### `nash pkg`
+
+Manage audit-clean vendored dependencies under `packages/<author>/<pkg>/` and `nash.lock`:
+
+```sh
+nash pkg add <@author/pkg[@ref]> [-C DIR] [--git URL] [--rev REF] [--path DIR] [--subdir DIR]
+nash pkg update [@author/pkg] [-C DIR] [--rev REF]
+nash pkg prune [-C DIR]    # offline
+nash pkg verify [-C DIR]   # offline
+nash pkg lock [-C DIR]     # offline
+```
+
+See [Packages & Vendoring](/tooling/packages/) for the full workflow.
+
+## Content-addressed `.nash/store.db` cache
+
+Nash persists compiled artifacts and historical `nash test` CPU/Mem/size deltas in a gitignored `.nash/store.db` database powered by Blood's pure-Blood `bsqlite` package (zero C dependencies, crash-safe atomic transactions). Cache keys are `(core_hash, profile, release_flag)`, so formatting changes or comment edits hit the cache immediately.

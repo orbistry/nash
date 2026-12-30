@@ -1,0 +1,53 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "UPLC",
+  "scopeName": "source.uplc",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#bytes" },
+    { "include": "#keyword" },
+    { "include": "#type" },
+    { "include": "#boolean" },
+    { "include": "#number" },
+    { "include": "#builtin-name" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "--.*$",
+      "name": "comment.line.double-dash.uplc"
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.uplc",
+      "patterns": [
+        { "match": "\\\\.", "name": "constant.character.escape.uplc" }
+      ]
+    },
+    "bytes": {
+      "match": "#[0-9a-fA-F]*",
+      "name": "constant.numeric.hex.uplc"
+    },
+    "keyword": {
+      "match": "\\b(program|lam|delay|force|con|builtin|constr|case|error)\\b",
+      "name": "keyword.control.uplc"
+    },
+    "type": {
+      "match": "\\b(integer|bytestring|string|unit|bool|list|pair|data|array|value|bls12_381_G1_element|bls12_381_G2_element|bls12_381_mlresult)\\b",
+      "name": "support.type.uplc"
+    },
+    "boolean": {
+      "match": "\\b(True|False)\\b",
+      "name": "constant.language.boolean.uplc"
+    },
+    "number": {
+      "match": "(?<![A-Za-z0-9_])-?[0-9]+(\\.[0-9]+)*\\b",
+      "name": "constant.numeric.uplc"
+    },
+    "builtin-name": {
+      "match": "(?<=builtin\\s+)[a-zA-Z][a-zA-Z0-9_]*",
+      "name": "entity.name.function.uplc"
+    }
+  }
+}

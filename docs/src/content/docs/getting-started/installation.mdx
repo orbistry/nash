@@ -1,0 +1,51 @@
+---
+title: Installation
+description: Build the Nash compiler and UPLC 1.2 virtual machine from source with Blood.
+---
+
+Nash is written in [Blood](https://blood-lang.org) and ships as a single native binary containing the compiler, formatter, vendor-first package manager, and embedded Plutus V4 UPLC virtual machine.
+
+## Prerequisites
+
+Install the [Blood](https://blood-lang.org) toolchain (v0.0.24+) and verify it is on your `PATH`:
+
+```sh
+blood --version
+```
+
+## Build from source
+
+Clone the repository and run the included build script to install `nash` into `~/.local/bin/nash`:
+
+```sh
+git clone https://github.com/orbistry/nash
+cd nash
+./build
+```
+
+The `./build` script compiles the `nash.main` target in release mode:
+
+```sh
+blood build nash.main --release -o ~/.local/bin/nash
+```
+
+Make sure `~/.local/bin` is on your `PATH`, then verify the installation:
+
+```sh
+nash --help
+```
+
+## Workspace verification
+
+If you plan to contribute to the compiler (`packages/nash`) or the UPLC virtual machine (`packages/uplc`), run the workspace quality gates from the repository root:
+
+```sh
+blood check                                          # Type & ownership verification (uplc + nash)
+blood lint packages/uplc/src/ packages/nash/src/     # Zero-warning lint gate
+blood test                                           # UPLC conformance + Nash compiler tests
+blood bench                                          # UPLC VM microbenchmarks (-O3)
+```
+
+<Aside type="note">
+  All compiler commands (`nash check`, `nash build`, `nash test`, `nash fmt`, `nash new`, `nash init`) run 100% offline. Network access is statically excluded from compilation by Blood's effect system and restricted solely to `nash pkg add` and `nash pkg update`.
+</Aside>

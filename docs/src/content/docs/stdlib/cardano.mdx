@@ -1,0 +1,71 @@
+---
+title: Cardano Modules
+description: Bundled Plutus V3/V4 ledger types, Conway governance, time intervals, and mock transaction builders.
+---
+
+Nash's compiler is **chain-agnostic** — it understands UPLC 1.2 and CBOR `Data` layouts, with zero hardcoded blockchain ledger hooks.
+
+Cardano Plutus V3/V4 support ships out of the box as 9 ordinary Nash-source modules under `cardano/*`, verified 100% wire-compatible with `aiken-lang/stdlib v4.0.0` canonical CBOR `ScriptContext` encodings.
+
+## Bundled modules
+
+| Module | Contents |
+| :--- | :--- |
+| `cardano` | Umbrella re-export of core Cardano ledger types |
+| `cardano/address` | `Address`, `Credential` (`PubKey`, `Script`), `PubKeyHash`, `ScriptHash`, `StakeCredential`, `from_pub_key`, `from_script` |
+| `cardano/assets` | `PolicyId`, `AssetName`, `lovelace(amount)` |
+| `cardano/certificate` | Conway staking & governance certificates (`Certificate`, `Delegatee`, `DRep`, `DRepCredential`) |
+| `cardano/context` | `ScriptContext`, `ScriptInfo` (`Minting`, `Spending`, `Rewarding`, `Certifying`, `Voting`, `Proposing`) |
+| `cardano/governance` | `Voter`, `Vote`, `GovernanceActionId`, `GovernanceAction`, `ProposalProcedure` |
+| `cardano/interval` | `Interval`, `IntervalBound`, `Bound` (`NegInf`, `Finite`, `PosInf`), `after`, `before`, `between` |
+| `cardano/transaction` | 16-field `Tx`, `Input`, `Output`, `OutputReference`, `OutputDatum`, `TxId` |
+| `cardano/mock` | Test builders (`mock.tx()`, `mock.output`, `mock.inline_output`, `mock.spend_ctx`, `mock.mint_ctx`, `mock.vote_ctx`, `mock.cert_ctx`, `mock.reward_ctx`, `mock.propose_ctx`) |
+
+## Using `ScriptContext` and sparse projection
+
+Because `cardano/context::ScriptContext` and `cardano/transaction::Tx` are ordinary Nash record types, they receive full demand-driven sparse `Data` projection:
+
+```nash
+import (
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/interval.{Bound},
+)
+
+script time_lock(beneficiary: PubKeyHash, lock_until: Int, ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, _) = ctx.info
+    let tx = ctx.tx
+    assert beneficiary in tx.signatories
+    let? Bound::Finite(now) = tx.valid_range.lower.bound
+    assert now >= lock_until
+```
+
+Here, only `tx.valid_range` and `tx.signatories` are accessed; the other 14 fields of `Tx` are skipped via minimal `dropList` steps at zero ExBudget cost.
+
+## Building test fixtures with `cardano/mock`
+
+`cardano/mock` constructs canonical Plutus V3/V4 `ScriptContext` values directly inside `test` and `fuzz` blocks:
+
+```nash
+import (
+    cardano/address,
+    cardano/address.{PubKeyHash},
+    cardano/assets,
+    cardano/interval,
+    cardano/mock,
+    data,
+)
+
+test "time lock after deadline":
+    let ben = PubKeyHash(#bb02)
+    let tx = mock.tx() {
+        valid_range: interval.after(1_700_000_000),
+        signatories: [ben],
+    }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+    assert holds(time_lock(ben, 1_700_000_000, ctx))
+```
+
+## Custom UPLC chains and rollups
+
+Because `cardano/*` uses no compiler-special hooks, any alternative UPLC chain, Hydra head, or custom rollup can define its own ledger schema in an external `@author/package` and automatically receive identical sparse `Data` projection, provenance-driven decoding, and horizontal query fusion.
