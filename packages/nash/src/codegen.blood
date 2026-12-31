@@ -11562,6 +11562,73 @@ pub struct CompiledTest {
 
 /// One codegen session shared by the `test` and `fuzz` compilations of a single CLI invocation, so
 /// `script_bytes(...)` dependencies are compiled once (memoized per `fuzz_mode`).
+/// Name filter for `nash test` (`-k TEXT` repeatable, `--exact` for exact-name matching).
+pub struct TestFilter {
+    pub patterns: Vec<str>,
+    pub exact: bool,
+}
+
+/// Return true if `name` matches any configured pattern (or if no patterns were supplied).
+pub fn TestFilter.matches(f: TestFilter, name: str) -> bool {
+    if f.patterns.is_empty() {
+        return true
+    }
+    for i in 0..f.patterns.len() {
+        if f.exact {
+            if name == f.patterns[i] {
+                return true
+            }
+        } else if name.contains(f.patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Test or fuzz entry returned by `list_checked_tests` for `nash test --list`.
+pub struct ListedTest {
+    pub kind: str,
+    pub module_path: str,
+    pub name: str,
+}
+
+/// List matching root-package `test` and `fuzz` declarations without compiling or running them.
+pub fn list_checked_tests(prog: CheckedProgram, filter: TestFilter) -> Vec<ListedTest> {
+    let out = Vec.new<ListedTest>()
+    let nm = prog.modules.len()
+    for m in 0..nm {
+        let mp = prog.modules[m].parsed.module_path
+        if !is_root_pkg_module(mp) { continue }
+        let nt = prog.modules[m].parsed.tests.len()
+        for ti in 0..nt {
+            let tname = prog.modules[m].parsed.tests[ti].name
+            if filter.matches(tname) {
+                out.push(ListedTest {
+                    kind: "test",
+                    module_path: mp.clone(),
+                    name: tname.clone(),
+                })
+            }
+        }
+    }
+    for m in 0..nm {
+        let mp = prog.modules[m].parsed.module_path
+        if !is_root_pkg_module(mp) { continue }
+        let nf = prog.modules[m].parsed.fuzzes.len()
+        for fi in 0..nf {
+            let fname = prog.modules[m].parsed.fuzzes[fi].name
+            if filter.matches(fname) {
+                out.push(ListedTest {
+                    kind: "fuzz",
+                    module_path: mp.clone(),
+                    name: fname.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
 pub struct TestSession {
     g: Codegen,
 }
@@ -11571,8 +11638,12 @@ pub fn TestSession.new(move prog: CheckedProgram, opts: CodegenOpts) -> TestSess
     TestSession { g: Codegen.new_state(move prog, 0u64, opts) }
 }
 
-/// Compile every `test` block across all root-package modules.
-pub fn TestSession.compile_tests(mut s: TestSession, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
+/// Compile matching `test` blocks across all root-package modules.
+pub fn TestSession.compile_tests(
+    mut s: TestSession,
+    opts: CodegenOpts,
+    filter: TestFilter,
+) -> Vec<CompiledTest> fails { CompileError } {
     s.g.opts = opts
     let out = Vec.new<CompiledTest>()
     let nm = s.g.prog.modules.len()
@@ -11582,6 +11653,7 @@ pub fn TestSession.compile_tests(mut s: TestSession, opts: CodegenOpts) -> Vec<C
         let nt = s.g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
             let tname = s.g.prog.modules[m].parsed.tests[ti].name.clone()
+            if !filter.matches(tname) { continue }
             let budget = s.g.prog.modules[m].parsed.tests[ti].budget
             let (ast_out, arena_out) = s.g.emit_test_item(m, ti)?
             let art = finalize_artifact(tname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count)?
@@ -11594,10 +11666,11 @@ pub fn TestSession.compile_tests(mut s: TestSession, opts: CodegenOpts) -> Vec<C
     out
 }
 
-/// Compile every `test` block in root-package modules backed by `.nash/store.db`.
+/// Compile matching `test` blocks in root-package modules backed by `.nash/store.db`.
 pub fn TestSession.compile_tests_cached(
     mut s: TestSession,
     opts: CodegenOpts,
+    filter: TestFilter,
     mut store: ContentStore,
 ) -> Vec<CompiledTest> needs { std.sys.Fs } fails { CompileError } {
     s.g.opts = opts
@@ -11609,6 +11682,7 @@ pub fn TestSession.compile_tests_cached(
         let nt = s.g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
             let tname = s.g.prog.modules[m].parsed.tests[ti].name.clone()
+            if !filter.matches(tname) { continue }
             let budget = s.g.prog.modules[m].parsed.tests[ti].budget
             let (ast_out, arena_out) = s.g.emit_test_item(m, ti)?
             let art = finalize_artifact_cached(tname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count, mut store)?
@@ -11628,12 +11702,16 @@ pub struct CompiledFuzz {
     pub param_tys: Vec<u32>,
 }
 
-/// Compile every `fuzz` property across all root-package modules.
+/// Compile matching `fuzz` properties across all root-package modules.
 /// Each fuzz compiles to a UPLC lambda accepting CBOR `Data` arguments matching its parameters:
 /// - `assume cond` emits `Constr(1, [])` (Discard) when false
 /// - normal completion returns `Unit` or `Constr(0, [])` (Pass)
 /// - violated `assert` / `let?` / query / error emits `(error)` (Counterexample)
-pub fn TestSession.compile_fuzzes(mut s: TestSession, opts: CodegenOpts) -> Vec<CompiledFuzz> fails { CompileError } {
+pub fn TestSession.compile_fuzzes(
+    mut s: TestSession,
+    opts: CodegenOpts,
+    filter: TestFilter,
+) -> Vec<CompiledFuzz> fails { CompileError } {
     s.g.opts = opts
     s.g.pending_prof_end = ""
     s.g.pending_prof_end_cps = ""
@@ -11646,6 +11724,7 @@ pub fn TestSession.compile_fuzzes(mut s: TestSession, opts: CodegenOpts) -> Vec<
         let nf = s.g.prog.modules[m].parsed.fuzzes.len()
         for fi in 0..nf {
             let fname = s.g.prog.modules[m].parsed.fuzzes[fi].name.clone()
+            if !filter.matches(fname) { continue }
             let (pnames, ptys, ast_out, arena_out) = s.g.emit_fuzz_item(m, fi)?
             let art = finalize_artifact(fname, move ast_out, move arena_out, opts, s.g.fused_query_count, s.g.hoisted_array_count)?
             out.push(CompiledFuzz {
@@ -11662,4 +11741,3 @@ pub fn TestSession.compile_fuzzes(mut s: TestSession, opts: CodegenOpts) -> Vec<
 pub fn TestSession.into_types(move s: TestSession) -> TypeArena {
     move s.g.prog.types
 }
-

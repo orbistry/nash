@@ -5363,9 +5363,13 @@ priv fn compile_sources_scripts_cached(
     compile_all_scripts_cached(move prog, opts, mut store)?
 }
 
+priv fn no_test_filter() -> TestFilter {
+    TestFilter { patterns: Vec.new<str>(), exact: false }
+}
+
 priv fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
     let s = TestSession.new(move prog, opts)
-    s.compile_tests(opts)?
+    s.compile_tests(opts, no_test_filter())?
 }
 
 priv fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
@@ -5390,7 +5394,7 @@ priv fn run_sources_tests_cached(
     }
     let prog = check_sources(units)?
     let s = TestSession.new(move prog, opts)
-    let compiled = s.compile_tests_cached(opts, mut store)?
+    let compiled = s.compile_tests_cached(opts, no_test_filter(), mut store)?
     execute_compiled_tests_cached(compiled, opts, mut store)?
 }
 
@@ -5403,7 +5407,89 @@ priv fn run_source_fuzzes(src: str, opts: CodegenOpts, cfg: FuzzConfig) -> Vec<F
 priv fn run_sources_fuzzes(units: [SourceUnit], opts: CodegenOpts, cfg: FuzzConfig) -> Vec<FuzzRunResult> fails { CompileError } {
     let prog = check_sources(units)?
     let s = TestSession.new(move prog, opts)
-    let compiled = s.compile_fuzzes(opts)?
+    let compiled = s.compile_fuzzes(opts, no_test_filter())?
     let types = s.into_types()
     execute_compiled_fuzzes(mut types, compiled, cfg)
 }
+
+test "nash test filtering (-k repeatable, --exact) and --list" {
+    // 1. TestFilter unit checks: empty, substring, repeatable OR, and exact mode
+    let f_none = no_test_filter()
+    assert(f_none.matches("alpha"))
+    assert(f_none.matches("anything"))
+
+    let p_sub = Vec.new<str>()
+    p_sub.push("swap")
+    let f_sub = TestFilter { patterns: p_sub, exact: false }
+    assert(f_sub.matches("swap"))
+    assert(f_sub.matches("AMM pool swap works"))
+    assert(!f_sub.matches("mint lp"))
+
+    let p_multi = Vec.new<str>()
+    p_multi.push("swap")
+    p_multi.push("mint")
+    let f_multi = TestFilter { patterns: p_multi, exact: false }
+    assert(f_multi.matches("AMM pool swap works"))
+    assert(f_multi.matches("mint lp"))
+    assert(!f_multi.matches("burn lp"))
+
+    let p_exact = Vec.new<str>()
+    p_exact.push("swap")
+    let f_exact = TestFilter { patterns: p_exact, exact: true }
+    assert(f_exact.matches("swap"))
+    assert(!f_exact.matches("AMM pool swap works"))
+
+    // 2. Multi-module listing skips external @acme/dep tests and respects filter + exact
+    let dep_src = "pub const K: Int = 1\n\ntest \"dep swap hidden\":\n    assert false\n"
+    let mod_a = "test \"swap\":\n    assert 1 + 1 == 2\n\ntest \"swap extended\":\n    assert 2 + 2 == 4\n\ntest \"failing skipped\":\n    assert false\n"
+    let mod_b = "fuzz \"mint property\"(x: Int):\n    assert x + 0 == x\n"
+    let units = Vec.with_capacity<SourceUnit>(3)
+    units.push(SourceUnit { module_path: "@acme/dep", src: dep_src })
+    units.push(SourceUnit { module_path: "~/a", src: mod_a })
+    units.push(SourceUnit { module_path: "~/b", src: mod_b })
+
+    let prog0 = check_sources(units)?
+    let all_listed = list_checked_tests(prog0, no_test_filter())
+    assert(all_listed.len() == 4u64)
+    assert(all_listed[0].kind == "test" && all_listed[0].module_path == "~/a" && all_listed[0].name == "swap")
+    assert(all_listed[1].kind == "test" && all_listed[1].name == "swap extended")
+    assert(all_listed[2].kind == "test" && all_listed[2].name == "failing skipped")
+    assert(all_listed[3].kind == "fuzz" && all_listed[3].module_path == "~/b" && all_listed[3].name == "mint property")
+
+    let sub_listed = list_checked_tests(prog0, f_sub)
+    assert(sub_listed.len() == 2u64)
+    assert(sub_listed[0].name == "swap")
+    assert(sub_listed[1].name == "swap extended")
+
+    let exact_listed = list_checked_tests(prog0, f_exact)
+    assert(exact_listed.len() == 1u64)
+    assert(exact_listed[0].name == "swap")
+
+    let p_miss = Vec.new<str>()
+    p_miss.push("does_not_exist")
+    let f_miss = TestFilter { patterns: p_miss, exact: false }
+    assert(list_checked_tests(prog0, f_miss).is_empty())
+
+    // 3. Filtered execution runs ONLY matching tests/fuzzes (skips "failing skipped" completely!)
+    let opts = CodegenOpts.release_balanced()
+    let fcfg = FuzzConfig { runs: 20u32, seed: 11u64, max_discards: 100u32 }
+    let (t_multi, f_multi_res) = run_checked_tests_and_fuzzes_uncached(move prog0, opts, opts, fcfg, f_multi)?
+    assert(t_multi.len() == 2u64)
+    assert(t_multi[0].name == "swap" && t_multi[0].passed)
+    assert(t_multi[1].name == "swap extended" && t_multi[1].passed)
+    assert(f_multi_res.len() == 1u64)
+    assert(f_multi_res[0].name == "mint property" && f_multi_res[0].passed)
+
+    // 4. Exact filter selects only "swap" and 0 fuzzes
+    let prog1 = check_sources(units)?
+    let (t_ex, f_ex) = run_checked_tests_and_fuzzes_uncached(move prog1, opts, opts, fcfg, f_exact)?
+    assert(t_ex.len() == 1u64 && t_ex[0].name == "swap" && t_ex[0].passed)
+    assert(f_ex.is_empty())
+
+    // 5. Non-matching filter executes 0 tests and 0 fuzzes
+    let prog2 = check_sources(units)?
+    let (t_none, f_none_res) = run_checked_tests_and_fuzzes_uncached(move prog2, opts, opts, fcfg, f_miss)?
+    assert(t_none.is_empty())
+    assert(f_none_res.is_empty())
+}
+

@@ -60,10 +60,10 @@ nash build <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache]
 Compile and execute all `test` and `fuzz` declarations in-process on `packages/uplc`:
 
 ```sh
-nash test <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]
+nash test <path> [-k TEXT]... [--exact] [--list] [--release] [-O balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]
 ```
 
-See [Testing & Fuzzing](/tooling/testing-and-fuzzing/) for `@budget`, `--profile`, and deterministic fuzzing details.
+See [Testing & Fuzzing](/tooling/testing-and-fuzzing/) for `-k`/`--exact`/`--list` filtering, `@budget`, `--profile`, and deterministic fuzzing details.
 
 ### `nash fmt` *(offline)*
 

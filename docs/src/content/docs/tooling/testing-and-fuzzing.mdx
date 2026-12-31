@@ -18,6 +18,21 @@ test "swap stays under budget":
 
 All three fields (`cpu`, `mem`, `size`) are optional; specify any subset you want to gate. If a refactor regresses execution cost or compiled Flat bytes past the ceiling, `nash test` fails immediately.
 
+## Filtering and listing (`-k`, `--exact`, `--list`)
+
+Filter which `test` and `fuzz` declarations run by name, mirroring `blood test`:
+
+```sh
+nash test . --list                      # preview all tests and fuzzes without compiling
+nash test . -k swap                     # run tests/fuzzes whose name contains "swap"
+nash test . -k swap -k mint             # repeatable: matches any supplied pattern
+nash test . -k "swap stays under budget" --exact
+```
+
+- `-k TEXT` / `--filter TEXT`: substring name filter (repeatable; runs any test or fuzz matching at least one pattern).
+- `--exact`: require `-k` patterns to match the full test or fuzz name.
+- `--list`: print matching tests and fuzzes (and their modules) without compiling or executing them.
+
 ## Per-constraint profiling (`--profile`)
 
 Pass `--profile` to attribute ExBudget down to individual constraints:

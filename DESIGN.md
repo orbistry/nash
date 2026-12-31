@@ -431,7 +431,7 @@ Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|pl
 - `nash init [path] [--name @author/pkg] [--lib]` *(offline)*
 - `nash check <path> [--release] [--semantic-hash] [-O|--optimize balanced|budget|size] [--no-opt]` *(offline)*
 - `nash build <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache]` *(offline)*
-- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]` *(offline)*
+- `nash test <path> [-k|--filter TEXT]... [--exact] [--list] [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]` *(offline)*
 - `nash fmt <path> [--check]` *(offline)*
 - `nash pkg add <@author/pkg[@ref]> [-C|--project DIR] [--git URL] [--rev REF] [--path DIR] [--subdir DIR]`
 - `nash pkg update [@author/pkg] [-C|--project DIR] [--rev REF]`

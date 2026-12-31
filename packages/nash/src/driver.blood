@@ -609,40 +609,42 @@ priv fn execute_compiled_fuzzes(
     out
 }
 
-/// Run all tests, then all fuzzes, of an already-checked program through one shared codegen
-/// session (tests use the content store unless `test_opts.profile_constraints` is set).
+/// Run matching tests, then matching fuzzes, of an already-checked program through one shared
+/// codegen session (tests use the content store unless `test_opts.profile_constraints` is set).
 pub fn run_checked_tests_and_fuzzes(
     move prog: CheckedProgram,
     test_opts: CodegenOpts,
     fuzz_opts: CodegenOpts,
     cfg: FuzzConfig,
+    filter: TestFilter,
     mut store: ContentStore,
 ) -> (Vec<TestRunResult>, Vec<FuzzRunResult>) needs { std.sys.Fs } fails { CompileError } {
     let sess = TestSession.new(move prog, test_opts)
     let t_res = if test_opts.profile_constraints {
-        let compiled = sess.compile_tests(test_opts)?
+        let compiled = sess.compile_tests(test_opts, filter)?
         execute_compiled_tests(compiled, true)
     } else {
-        let compiled = sess.compile_tests_cached(test_opts, mut store)?
+        let compiled = sess.compile_tests_cached(test_opts, filter, mut store)?
         execute_compiled_tests_cached(compiled, test_opts, mut store)?
     }
-    let f_compiled = sess.compile_fuzzes(fuzz_opts)?
+    let f_compiled = sess.compile_fuzzes(fuzz_opts, filter)?
     let types = sess.into_types()
     let f_res = execute_compiled_fuzzes(mut types, f_compiled, cfg)
     (t_res, f_res)
 }
 
-/// Run all tests, then all fuzzes, of an already-checked program without a content store.
+/// Run matching tests, then matching fuzzes, of an already-checked program without a content store.
 pub fn run_checked_tests_and_fuzzes_uncached(
     move prog: CheckedProgram,
     test_opts: CodegenOpts,
     fuzz_opts: CodegenOpts,
     cfg: FuzzConfig,
+    filter: TestFilter,
 ) -> (Vec<TestRunResult>, Vec<FuzzRunResult>) fails { CompileError } {
     let sess = TestSession.new(move prog, test_opts)
-    let compiled = sess.compile_tests(test_opts)?
+    let compiled = sess.compile_tests(test_opts, filter)?
     let t_res = execute_compiled_tests(compiled, test_opts.profile_constraints)
-    let f_compiled = sess.compile_fuzzes(fuzz_opts)?
+    let f_compiled = sess.compile_fuzzes(fuzz_opts, filter)?
     let types = sess.into_types()
     let f_res = execute_compiled_fuzzes(mut types, f_compiled, cfg)
     (t_res, f_res)

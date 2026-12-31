@@ -12,6 +12,7 @@ pub service Status {
     fn test_result(res: TestRunResult);
     fn fuzz_result(res: FuzzRunResult);
     fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64);
+    fn test_list(items: [ListedTest]);
     fn fmt_file(path: str, check_only: bool);
     fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool);
     fn semantic_hash(name: str, semantic: str, flat_hash: str);
@@ -420,6 +421,40 @@ pub layer Status.Styled(color: bool, verbose: bool): Status needs { std.sys.Stdi
         status_write_out(format_test_summary_line(tests_passed, tests_total, fuzz_passed, fuzz_total, color))
     }
 
+    fn test_list(items: [ListedTest]) {
+        let p = make_palette(color)
+        let n_tests: u64 = 0u64
+        let n_fuzz: u64 = 0u64
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.kind == "fuzz" { n_fuzz += 1u64 } else { n_tests += 1u64 }
+            let kind_col = status_pad_right(it.kind, 7u64)
+            status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply(kind_col)} ${it.name}${dot_sep(p)}${p.dim.apply(it.module_path)}")
+        }
+        if !items.is_empty() {
+            status_write_out(format_rule_line(color))
+        }
+        let parts = Vec.new<str>()
+        if n_tests > 0u64 {
+            let tn = if n_tests == 1u64 { "test" } else { "tests" }
+            parts.push("${std.text.show(n_tests)} ${tn}")
+        }
+        if n_fuzz > 0u64 {
+            let fn_noun = if n_fuzz == 1u64 { "fuzz" } else { "fuzzes" }
+            parts.push("${std.text.show(n_fuzz)} ${fn_noun}")
+        }
+        if parts.is_empty() {
+            status_write_out("  ${p.accent.apply("◆")} ${p.dim.apply("0 tests matched")}")
+        } else {
+            let joined: str = ""
+            for i in 0..parts.len() {
+                if i > 0u64 { joined.push(dot_sep(p)) }
+                joined.push(parts[i])
+            }
+            status_write_out("  ${p.accent.apply("◆")} ${joined} listed")
+        }
+    }
+
     fn fmt_file(path: str, check_only: bool) {
         let p = make_palette(color)
         if check_only {
@@ -578,6 +613,13 @@ pub layer Status.Quiet(color: bool): Status needs { std.sys.Stdio, biopsy.Sink }
         }
     }
 
+    fn test_list(items: [ListedTest]) {
+        for i in 0..items.len() {
+            let it = items[i]
+            status_write_out("${it.kind}\t${it.module_path}\t${it.name}")
+        }
+    }
+
     fn fmt_file(path: str, check_only: bool) {
         if check_only {
             status_write_out(path)
@@ -681,6 +723,21 @@ pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
     fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64) {
         status_write_out(
             "{\"event\":\"test_summary\",\"tests_passed\":${std.text.show(tests_passed)},\"tests_total\":${std.text.show(tests_total)},\"fuzz_passed\":${std.text.show(fuzz_passed)},\"fuzz_total\":${std.text.show(fuzz_total)}}",
+        )
+    }
+
+    fn test_list(items: [ListedTest]) {
+        let n_tests: u64 = 0u64
+        let n_fuzz: u64 = 0u64
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.kind == "fuzz" { n_fuzz += 1u64 } else { n_tests += 1u64 }
+            status_write_out(
+                "{\"event\":\"test_list_item\",\"kind\":${json_escape(it.kind)},\"module\":${json_escape(it.module_path)},\"name\":${json_escape(it.name)}}",
+            )
+        }
+        status_write_out(
+            "{\"event\":\"test_list_summary\",\"tests\":${std.text.show(n_tests)},\"fuzzes\":${std.text.show(n_fuzz)}}",
         )
     }
 

@@ -69,6 +69,13 @@ pub enum NashCmd {
         seed: Option<u64>,
         /// Profile per-constraint ExBudget (CPU & Mem) for assertions, `let?`/`let!`/`let*`, and queries.
         profile: bool,
+        /// Filter tests and fuzz properties by name (repeatable; matches any pattern).
+        @cli.Command(short: "k", value_name: "TEXT")
+        filter: Vec<str>,
+        /// Match `-k` patterns against the exact full test/fuzz name instead of a substring.
+        exact: bool,
+        /// List matching tests and fuzz properties without compiling or running them.
+        list: bool,
     },
     /// Format .nash source files (canonical 3-section sorted imports and whitespace).
     Fmt {
@@ -430,8 +437,9 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             0u8
         }
 
-        .Test { path, release, no_opt, no_cache, optimize, fuzz_runs, seed, profile } => {
+        .Test { path, release, no_opt, no_cache, optimize, fuzz_runs, seed, profile, filter, exact, list } => {
             let fcfg = make_fuzz_cfg(fuzz_runs, seed)
+            let tf = TestFilter { patterns: filter.clone(), exact }
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let base_opts = make_opts(release, no_opt, optimize, .Balanced)
@@ -441,7 +449,12 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
                 emit_file_warnings(lint_program(prog).view_of(), path, src, quiet)
-                let (t_res, f_res) = run_checked_tests_and_fuzzes_uncached(move prog, test_opts, base_opts, fcfg) catch {
+                if list {
+                    let items = list_checked_tests(prog, tf)
+                    Status.test_list(items.view_of())
+                    return 0u8
+                }
+                let (t_res, f_res) = run_checked_tests_and_fuzzes_uncached(move prog, test_opts, base_opts, fcfg, tf) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
                 return emit_test_and_fuzz_results(t_res, f_res)
@@ -454,9 +467,14 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
                 CompileError.Error(d) => return report_units_err(d, units)
             }
             emit_units_warnings(lint_program(prog).view_of(), units, quiet)
+            if list {
+                let items = list_checked_tests(prog, tf)
+                Status.test_list(items.view_of())
+                return 0u8
+            }
             let store = open_project_store(path, no_cache || profile) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let (t_res, f_res) = run_checked_tests_and_fuzzes(move prog, test_opts, base_opts, fcfg, mut store) catch {
+            let (t_res, f_res) = run_checked_tests_and_fuzzes(move prog, test_opts, base_opts, fcfg, tf, mut store) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
             emit_test_and_fuzz_results(t_res, f_res)
