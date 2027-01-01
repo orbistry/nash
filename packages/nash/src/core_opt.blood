@@ -2221,7 +2221,7 @@ pub fn should_hoist_list_to_array(
 priv fn is_const_zero_core(cp: CoreProgram, nid: u32) -> bool {
     if nid == NO_NODE { return false }
     let nv = cp.nodes.view_of()
-    nv.kind[nid.to_u64()] == CK_INT && cp.ints[nv.a[nid.to_u64()].to_u64()] == 0i64
+    nv.kind[nid.to_u64()] == CK_INT && cp.ints[nv.a[nid.to_u64()].to_u64()].is_zero()
 }
 
 priv fn core_pure_path_root(cp: CoreProgram, nid: u32) -> Option<(u32, bool)> {
@@ -2473,6 +2473,8 @@ priv fn hoist_in_node(mut cp: CoreProgram, nid: u32, is_cps: bool, mut in_scope:
             }
             let cnt = count_hoist_lookups(cp, nid, src)
             if cnt < 2u32 { continue }
+            let src_el = cp.core_types.list_elem_ty(cp.node_ty(src))
+            if !cp.core_types.is_const_ty(src_el) { continue }
             let use_array = should_hoist_list_to_array(
                 cm,
                 opts.profile,

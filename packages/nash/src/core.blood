@@ -285,6 +285,15 @@ pub fn CoreTypeArena.is_data_like(a: CoreTypeArena, cid: u32) -> bool {
     }
 }
 
+/// UPLC constants cannot hold lambdas or `constr` terms, so a list of them is itself built from `constr`.
+pub fn CoreTypeArena.is_const_ty(a: CoreTypeArena, cid: u32) -> bool {
+    match a.ty(cid) {
+        .Fn { params: _, ret: _, failable: _ } | .Sop(_, _) | .Option(.Sop, _) | .Pair(.Sop, _, _) => false
+        .List(.Native, e) | .Array(.Native, e) => a.is_const_ty(e)
+        _ => true
+    }
+}
+
 pub fn CoreTypeArena.is_sop_or_data_repr(a: CoreTypeArena, cid: u32) -> bool {
     match a.ty(cid) {
         .Sop(_, _) | .DataRepr(_, _) => true
@@ -350,6 +359,8 @@ priv fn format_named_core(a: CoreTypeArena, ntypes: TypeArena, prefix: str, did:
 
 /// True iff elements of `List<ty>` / `Array<ty>` are kept as CBOR `Data` in canonical layout.
 pub fn is_data_elem_nash_ty(ntypes: TypeArena, ty: u32) -> bool {
+    let seen = Vec.new<u32>()
+    if ntypes.contains_fn(ty, mut seen) { return false }
     let u = ntypes.underlying(ty)
     match ntypes.ty(u) {
         .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
@@ -1017,7 +1028,7 @@ pub struct CoreProgram {
     pub entry_fn: u32,
     pub strs: Vec<str>,
     pub str_intern: Map<str, u32>,
-    pub ints: Vec<i64>,
+    pub ints: Vec<std.bigint.BigInt>,
     pub bytes_pool: Vec<u8>,
     pub bytes_offs: Vec<u32>,
     pub bytes_lens: Vec<u32>,
@@ -1040,7 +1051,7 @@ pub fn CoreProgram.new(move nash_types: TypeArena, move stdlib: Vec<StdFnSpec>) 
         entry_fn: 0u32,
         strs: Vec.with_capacity<str>(64),
         str_intern: Map.with_capacity<str, u32>(64),
-        ints: Vec.with_capacity<i64>(32),
+        ints: Vec.with_capacity<std.bigint.BigInt>(32),
         bytes_pool: Vec.with_capacity<u8>(64),
         bytes_offs: Vec.with_capacity<u32>(16),
         bytes_lens: Vec.with_capacity<u32>(16),
@@ -1068,9 +1079,9 @@ pub fn CoreProgram.str_of(cp: CoreProgram, id: u32) -> str {
     cp.strs[id.to_u64()].clone()
 }
 
-pub fn CoreProgram.intern_int(mut cp: CoreProgram, n: i64) -> u32 {
+pub fn CoreProgram.intern_int(mut cp: CoreProgram, n: std.bigint.BigInt) -> u32 {
     let id = cp.ints.len().to_u32()
-    cp.ints.push(n)
+    cp.ints.push(n.clone())
     id
 }
 

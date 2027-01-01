@@ -1,0 +1,265 @@
+namespace nash
+
+@derive(Copy)
+priv struct Cell {
+    pat: u32,
+    skip: u32,
+}
+
+@derive(Copy)
+priv enum Head {
+    Any,
+    Ctor(u64),
+    Partial,
+}
+
+priv fn any_cell() -> Cell {
+    Cell { pat: NO_NODE, skip: 0u32 }
+}
+
+/// Maranget, "Warnings for pattern matching" (JFP 2007). Returns an uncovered pattern.
+pub fn find_unmatched(mut types: TypeArena, m: CheckedModule, pats: [u32], ty: u32) -> Option<str> {
+    let rows = Vec.with_capacity<Vec<Cell>>(pats.len())
+    for p in pats {
+        let row = Vec.with_capacity<Cell>(1)
+        row.push(Cell { pat: p, skip: 0u32 })
+        rows.push(row)
+    }
+    let tys = Vec.with_capacity<u32>(1)
+    tys.push(ty)
+    match unmatched_row(mut types, m, rows, tys) {
+        .Some(w) => .Some(w[0].clone())
+        .None => .None
+    }
+}
+
+priv fn unmatched_row(mut types: TypeArena, m: CheckedModule, rows: Vec<Vec<Cell>>, tys: Vec<u32>) -> Option<Vec<str>> {
+    if rows.is_empty() {
+        let w = Vec.with_capacity<str>(tys.len())
+        for _ in 0..tys.len() { w.push("_") }
+        return .Some(w)
+    }
+    if tys.is_empty() {
+        return .None
+    }
+    let ty = types.underlying_mut(tys[0])
+    let tests_ctor = for r in 0..rows.len() {
+        match head_of(types, m, rows[r][0], ty) {
+            .Ctor(_) => break true
+            _ => {}
+        }
+    } else {
+        false
+    }
+
+    if !tests_ctor {
+        let rest_rows = Vec.with_capacity<Vec<Cell>>(rows.len())
+        for r in 0..rows.len() {
+            match head_of(types, m, rows[r][0], ty) {
+                .Any => {
+                    let row = Vec.with_capacity<Cell>(tys.len())
+                    for i in 1..rows[r].len() { row.push(rows[r][i]) }
+                    rest_rows.push(row)
+                }
+                _ => {}
+            }
+        }
+        let rest_tys = Vec.with_capacity<u32>(tys.len())
+        for i in 1..tys.len() { rest_tys.push(tys[i]) }
+        return match unmatched_row(mut types, m, rest_rows, rest_tys) {
+            .Some(rest) => {
+                let w = Vec.with_capacity<str>(tys.len())
+                w.push("_")
+                for i in 0..rest.len() { w.push(rest[i].clone()) }
+                .Some(w)
+            }
+            .None => .None
+        }
+    }
+
+    for tag in 0..ctor_count(types, ty) {
+        let fields = ctor_fields(mut types, ty, tag)
+        let nf = fields.len()
+        let sub_rows = Vec.with_capacity<Vec<Cell>>(rows.len())
+        for r in 0..rows.len() {
+            let row = Vec.with_capacity<Cell>(nf + tys.len())
+            let keep = match head_of(types, m, rows[r][0], ty) {
+                .Any => {
+                    for _ in 0..nf { row.push(any_cell()) }
+                    true
+                }
+                .Ctor(t) => {
+                    if t == tag { push_args(m, rows[r][0], nf, mut row) }
+                    t == tag
+                }
+                .Partial => false
+            }
+            if keep {
+                for i in 1..rows[r].len() { row.push(rows[r][i]) }
+                sub_rows.push(row)
+            }
+        }
+        let sub_tys = Vec.with_capacity<u32>(nf + tys.len())
+        for i in 0..nf { sub_tys.push(fields[i]) }
+        for i in 1..tys.len() { sub_tys.push(tys[i]) }
+        match unmatched_row(mut types, m, sub_rows, sub_tys) {
+            .Some(sub) => {
+                let w = Vec.with_capacity<str>(tys.len())
+                w.push(render_ctor(types, ty, tag, sub, nf))
+                for i in nf..sub.len() { w.push(sub[i].clone()) }
+                return .Some(w)
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn strip_tail(m: CheckedModule, cell: Cell) -> Cell {
+    let cur = cell
+    while cur.pat != NO_NODE {
+        match m.parsed.pats[cur.pat.to_u64()] {
+            .List { elems, tail, span: _ } => {
+                if cur.skip.to_u64() < elems.len() || tail == NO_NODE {
+                    return cur
+                }
+                cur = Cell { pat: tail, skip: 0u32 }
+            }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+priv fn head_of(types: TypeArena, m: CheckedModule, cell: Cell, ty: u32) -> Head {
+    let cur = strip_tail(m, cell)
+    if cur.pat == NO_NODE {
+        return .Any
+    }
+    match m.parsed.pats[cur.pat.to_u64()] {
+        .Wildcard { span: _ } => .Any
+        .Bind { name: _, ty: ann, span: _ } => {
+            if ann == NO_NODE {
+                return .Any
+            }
+            let decodes = match types.ty(ty) { .Data => true, _ => false }
+            let to_data = match types.ty(types.resolve(m.pat_tys[cur.pat.to_u64()])) { .Data => true, _ => false }
+            if decodes && !to_data { .Partial } else { .Any }
+        }
+        .IntLit { value: _, span: _ } => .Partial
+        .BytesLit { value: _, span: _ } => .Partial
+        .BoolLit { value, span: _ } => .Ctor(if value { 1u64 } else { 0u64 })
+        .Ctor { path: _, args: _, span: _ } => .Ctor(m.pat_tags[cur.pat.to_u64()])
+        .Pair { fst: _, snd: _, span: _ } => .Ctor(0u64)
+        .List { elems, tail: _, span: _ } => .Ctor(if cur.skip.to_u64() < elems.len() { 1u64 } else { 0u64 })
+    }
+}
+
+priv fn push_args(m: CheckedModule, cell: Cell, nf: u64, mut row: Vec<Cell>) {
+    let cur = strip_tail(m, cell)
+    match m.parsed.pats[cur.pat.to_u64()] {
+        .Ctor { path: _, args, span: _ } => {
+            for i in 0..nf { row.push(Cell { pat: args[i], skip: 0u32 }) }
+        }
+        .Pair { fst, snd, span: _ } => {
+            row.push(Cell { pat: fst, skip: 0u32 })
+            row.push(Cell { pat: snd, skip: 0u32 })
+        }
+        .List { elems, tail: _, span: _ } => {
+            if nf == 2u64 {
+                row.push(Cell { pat: elems[cur.skip.to_u64()], skip: 0u32 })
+                row.push(Cell { pat: cur.pat, skip: cur.skip + 1u32 })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ctor_count(types: TypeArena, ty: u32) -> u64 {
+    match types.ty(ty) {
+        .Bool | .Option(_) | .List(_) => 2u64
+        .Pair(_, _) => 1u64
+        .Named(did, _) => match types.defs[did.to_u64()].kind {
+            .Enum(vars) => vars.len()
+            _ => 1u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn ctor_fields(mut types: TypeArena, ty: u32, tag: u64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match types.ty(ty) {
+        .Option(e) => {
+            if tag == 0u64 { out.push(e) }
+        }
+        .List(e) => {
+            if tag == 1u64 {
+                out.push(e)
+                out.push(ty)
+            }
+        }
+        .Pair(x, y) => {
+            out.push(x)
+            out.push(y)
+        }
+        .Named(did, args) => {
+            let raw = Vec.new<u32>()
+            match types.defs[did.to_u64()].kind {
+                .Enum(vars) => {
+                    for i in 0..vars[tag].fields.len() { raw.push(vars[tag].fields[i].ty) }
+                }
+                .Record(fields) => {
+                    for i in 0..fields.len() { raw.push(fields[i].ty) }
+                }
+                .Distinct(_) => {}
+            }
+            let targs = types.args_vec(args)
+            for i in 0..raw.len() { out.push(types.subst_def_ty(did, targs.view_of(), raw[i])) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn render_ctor(types: TypeArena, ty: u32, tag: u64, sub: Vec<str>, nf: u64) -> str {
+    match types.ty(ty) {
+        .Bool => if tag == 1u64 { "true" } else { "false" }
+        .List(_) => {
+            if tag == 0u64 {
+                return "[]"
+            }
+            let rest = sub[1].clone()
+            if rest == "_" {
+                "[${sub[0]}, .._]"
+            } else if rest == "[]" {
+                "[${sub[0]}]"
+            } else {
+                "[${sub[0]}, ${rest[1u64..rest.len()].clone()}"
+            }
+        }
+        .Pair(_, _) => "(${sub[0]}, ${sub[1]})"
+        _ => {
+            let s = match types.ty(ty) {
+                .Option(_) => if tag == 0u64 { "Option::Some" } else { "Option::None" }
+                .Named(did, _) => {
+                    let def_name = types.defs[did.to_u64()].name.clone()
+                    match types.defs[did.to_u64()].kind {
+                        .Enum(vars) => "${def_name}::${vars[tag].name}"
+                        _ => def_name
+                    }
+                }
+                _ => "_"
+            }
+            if nf == 0u64 {
+                return s
+            }
+            s = "${s}("
+            for i in 0..nf {
+                if i > 0u64 { s = "${s}, " }
+                s = "${s}${sub[i]}"
+            }
+            "${s})"
+        }
+    }
+}

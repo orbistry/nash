@@ -34,7 +34,16 @@ pub fn lint_program(prog: CheckedProgram) -> Vec<Diag> {
             lint_expr(prog, m, body, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
         }
     }
-    diags
+    let seen = Set.new<str>()
+    let unique = Vec.with_capacity<Diag>(diags.len())
+    for d in move diags {
+        let code = match d.code {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        if seen.insert("${std.text.show(d.span)}:${code}") { unique.push(d) }
+    }
+    unique
 }
 
 priv fn lint_is_root_module(mpath: str) -> bool {
@@ -433,7 +442,7 @@ priv fn is_int_lit_val(prog: CheckedProgram, m: u64, expr_id: u32, expected: i64
         return false
     }
     match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
-        .IntLit { value, span: _ } => value == expected
+        .IntLit { value, span: _ } => value == std.bigint.BigInt.from_i64(expected)
         _ => false
     }
 }

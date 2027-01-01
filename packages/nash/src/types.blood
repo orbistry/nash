@@ -216,6 +216,7 @@ pub struct TypeArena {
     intern: Map<u64, u32>,
     /// Unification links for `Ty.Var(vid)`: `NO_NODE` means unbound, else target `TyId`.
     pub var_links: Vec<u32>,
+    pub rigid: Map<u32, str>,
     pub defs: Vec<ResolvedTypeDef>,
 }
 
@@ -225,6 +226,7 @@ pub fn TypeArena.new() -> TypeArena {
         args: Vec.with_capacity<u32>(64),
         intern: Map.with_capacity<u64, u32>(64),
         var_links: Vec.with_capacity<u32>(64),
+        rigid: Map.new<u32, str>(),
         defs: Vec.new<ResolvedTypeDef>(),
     }
     // Pre-allocated primitives `TY_NASH_INT` (0) ..= `TY_NASH_BLS_ML` (9).
@@ -552,19 +554,127 @@ pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
                 "${s}>"
             }
         }
-        .Fn { params: _, ret, failable } => {
-            if failable {
-                "fn?(...) -> ${a.format_ty(ret)}"
-            } else {
-                "fn(...) -> ${a.format_ty(ret)}"
+        .Fn { params, ret, failable } => {
+            let s = if failable { "fn?(" } else { "fn(" }
+            for i in 0..params.len() {
+                if i > 0u64 { s = "${s}, " }
+                s = "${s}${a.format_ty(a.arg(params, i))}"
             }
+            "${s}) -> ${a.format_ty(ret)}"
         }
-        .Var(vid) => "?T${std.text.show(vid)}"
+        .Var(vid) => match a.rigid.get_cloned(vid) {
+            .Some(name) => name
+            .None => "?T${std.text.show(vid)}"
+        }
     }
 }
 
-/// Hindley-Milner type unification with `total <: fail` function subtyping.
-pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { CompileError } {
+priv fn TypeArena.occurs(a: TypeArena, vid: u32, tid: u32) -> bool {
+    a.finds_var(tid, .Some(vid))
+}
+
+pub fn TypeArena.mentions_rigid(a: TypeArena, tid: u32) -> bool {
+    a.finds_var(tid, .None)
+}
+
+priv fn TypeArena.finds_var(a: TypeArena, tid: u32, want: Option<u32>) -> bool {
+    let r = a.resolve(tid)
+    if !a.has_var(r) {
+        return false
+    }
+    match a.ty(r) {
+        .Var(v) => match want {
+            .Some(vid) => v == vid
+            .None => a.rigid.contains(v)
+        }
+        .List(e) => a.finds_var(e, want)
+        .Array(e) => a.finds_var(e, want)
+        .Option(e) => a.finds_var(e, want)
+        .Pair(x, y) => a.finds_var(x, want) || a.finds_var(y, want)
+        .Map(k, v) => a.finds_var(k, want) || a.finds_var(v, want)
+        .Named(_, args) => a.any_finds_var(args, want)
+        .Fn { params, ret, failable: _ } => a.any_finds_var(params, want) || a.finds_var(ret, want)
+        _ => false
+    }
+}
+
+priv fn TypeArena.any_finds_var(a: TypeArena, r: TyArgs, want: Option<u32>) -> bool {
+    for i in 0..r.len() {
+        if a.finds_var(a.arg(r, i), want) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn TypeArena.contains_fn(a: TypeArena, tid: u32, mut seen: Vec<u32>) -> bool {
+    match a.ty(a.resolve(tid)) {
+        .Fn { params: _, ret: _, failable: _ } => true
+        .List(e) => a.contains_fn(e, mut seen)
+        .Array(e) => a.contains_fn(e, mut seen)
+        .Option(e) => a.contains_fn(e, mut seen)
+        .Pair(x, y) => a.contains_fn(x, mut seen) || a.contains_fn(y, mut seen)
+        .Map(k, v) => a.contains_fn(k, mut seen) || a.contains_fn(v, mut seen)
+        .Named(did, args) => {
+            for i in 0..args.len() {
+                if a.contains_fn(a.arg(args, i), mut seen) { return true }
+            }
+            for i in 0..seen.len() {
+                if seen[i] == did { return false }
+            }
+            seen.push(did)
+            match a.defs[did.to_u64()].kind {
+                .Distinct(base) => a.contains_fn(base, mut seen)
+                .Record(fields) => {
+                    for i in 0..fields.len() {
+                        if a.contains_fn(fields[i].ty, mut seen) { return true }
+                    }
+                    false
+                }
+                .Enum(vars) => {
+                    for vi in 0..vars.len() {
+                        for i in 0..vars[vi].fields.len() {
+                            if a.contains_fn(vars[vi].fields[i].ty, mut seen) { return true }
+                        }
+                    }
+                    false
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+/// A total `fn` is accepted where an outermost `fn?` is expected, never the reverse.
+pub fn TypeArena.unify(mut a: TypeArena, expected: u32, found: u32, span: Span) fails { CompileError } {
+    a.unify_at(expected, found, true, span)?
+}
+
+pub fn TypeArena.join(mut a: TypeArena, t1: u32, t2: u32, span: Span) -> u32 fails { CompileError } {
+    let t1_total = match a.ty(a.resolve(t1)) {
+        .Fn { params: _, ret: _, failable } => !failable
+        _ => false
+    }
+    let t2_failable = match a.ty(a.resolve(t2)) {
+        .Fn { params: _, ret: _, failable } => failable
+        _ => false
+    }
+    if t1_total && t2_failable {
+        a.unify(t2, t1, span)?
+        return t2
+    }
+    a.unify(t1, t2, span)?
+    t1
+}
+
+priv fn TypeArena.link_var(mut a: TypeArena, vid: u32, target: u32, span: Span) fails { CompileError } {
+    if a.occurs(vid, target) {
+        fail diag_err(span, "nash::type::infinite_type", "this expression would need the infinite type `?T${std.text.show(vid)}` = `${a.format_ty(target)}`", "type refers to itself").with_help("a function cannot be applied to itself; use a named recursive `fn`")
+    }
+    a.var_links[vid.to_u64()] = target
+}
+
+priv fn TypeArena.unify_at(mut a: TypeArena, t1: u32, t2: u32, outermost: bool, span: Span) fails { CompileError } {
     let r1 = a.resolve(t1)
     let r2 = a.resolve(t2)
     if r1 == r2 {
@@ -572,15 +682,19 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
     }
     match a.ty(r1) {
         .Var(v1) => {
-            a.var_links[v1.to_u64()] = r2
-            return
+            if !a.rigid.contains(v1) {
+                a.link_var(v1, r2, span)?
+                return
+            }
         }
         _ => {}
     }
     match a.ty(r2) {
         .Var(v2) => {
-            a.var_links[v2.to_u64()] = r1
-            return
+            if !a.rigid.contains(v2) {
+                a.link_var(v2, r1, span)?
+                return
+            }
         }
         _ => {}
     }
@@ -599,37 +713,37 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
         .BlsMl => match a.ty(r2) { .BlsMl => return, _ => {} }
         .List(e1) => match a.ty(r2) {
             .List(e2) => {
-                a.unify(e1, e2, span)?
+                a.unify_at(e1, e2, false, span)?
                 return
             }
             _ => {}
         }
         .Array(e1) => match a.ty(r2) {
             .Array(e2) => {
-                a.unify(e1, e2, span)?
+                a.unify_at(e1, e2, false, span)?
                 return
             }
             _ => {}
         }
         .Option(e1) => match a.ty(r2) {
             .Option(e2) => {
-                a.unify(e1, e2, span)?
+                a.unify_at(e1, e2, false, span)?
                 return
             }
             _ => {}
         }
         .Pair(a1, b1) => match a.ty(r2) {
             .Pair(a2, b2) => {
-                a.unify(a1, a2, span)?
-                a.unify(b1, b2, span)?
+                a.unify_at(a1, a2, false, span)?
+                a.unify_at(b1, b2, false, span)?
                 return
             }
             _ => {}
         }
         .Map(k1, v1) => match a.ty(r2) {
             .Map(k2, v2) => {
-                a.unify(k1, k2, span)?
-                a.unify(v1, v2, span)?
+                a.unify_at(k1, k2, false, span)?
+                a.unify_at(v1, v2, false, span)?
                 return
             }
             _ => {}
@@ -645,16 +759,24 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
                         c2.push(a.arg(args2, i))
                     }
                     for i in 0..n {
-                        a.unify(c1[i], c2[i], span)?
+                        a.unify_at(c1[i], c2[i], false, span)?
                     }
                     return
                 }
             }
             _ => {}
         }
-        .Fn { params: p1, ret: ret1, failable: _ } => match a.ty(r2) {
-            .Fn { params: p2, ret: ret2, failable: _ } => {
-                if p1.len() == p2.len() {
+        .Fn { params: p1, ret: ret1, failable: f1 } => match a.ty(r2) {
+            .Fn { params: p2, ret: ret2, failable: f2 } => {
+                if p1.len() == p2.len() && f2 && !f1 {
+                    fail .Error(
+                        Diag.new(span, "type mismatch: expected total `${a.format_ty(r1)}`, found failable `${a.format_ty(r2)}`")
+                            .with_code("nash::type::mismatch")
+                            .with_label("this function can fail")
+                            .with_help("recover inside the function with `holds`, `opt`, or `else`, or declare the expected type as `fn?`"),
+                    )
+                }
+                if p1.len() == p2.len() && (f1 == f2 || outermost) {
                     let n = p1.len()
                     let c1 = Vec.with_capacity<u32>(n)
                     let c2 = Vec.with_capacity<u32>(n)
@@ -663,9 +785,9 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
                         c2.push(a.arg(p2, i))
                     }
                     for i in 0..n {
-                        a.unify(c1[i], c2[i], span)?
+                        a.unify_at(c1[i], c2[i], false, span)?
                     }
-                    a.unify(ret1, ret2, span)?
+                    a.unify_at(ret1, ret2, false, span)?
                     return
                 }
             }

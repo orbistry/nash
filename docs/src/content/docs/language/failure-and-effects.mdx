@@ -13,7 +13,7 @@ Every function declaration makes failure visibility explicit in its signature:
 - **`fn? name(...) -> T`** — **failable**. May yield a value of type `T` or abort execution.
 - **`script name(...)`** — top-level failable validator entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
 
-Effect subtyping (`total <: fail`) allows passing any pure `fn(A) -> B` wherever a `fn?(A) -> B` is expected.
+Effect subtyping (`total <: fail`) allows passing any pure `fn(A) -> B` wherever a `fn?(A) -> B` is expected. The reverse is a type error. A lambda is failable when its body is, and a standard library call such as `list.map(f, xs)` is failable when its callback is.
 
 ```nash
 -- Pure helper: guaranteed never to abort

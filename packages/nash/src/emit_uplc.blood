@@ -368,6 +368,11 @@ priv fn Emitter.emit_int(mut e: Emitter, n: i64) -> u32 {
     e.ast.add_const(v)
 }
 
+priv fn Emitter.emit_big_int(mut e: Emitter, n: std.bigint.BigInt) -> u32 {
+    let v = e.arena.intern_bigint(n.clone())
+    e.ast.add_const(v)
+}
+
 priv fn Emitter.emit_bytes(mut e: Emitter, bs: [u8]) -> u32 {
     let v = e.arena.intern_bytes(bs)
     e.ast.add_const(v)
@@ -436,6 +441,30 @@ priv fn Emitter.emit_case_list(mut e: Emitter, xs: u32, cons_lam: u32, nil_br: u
     brs.push(cons_lam)
     brs.push(nil_br)
     e.ast.add_case(xs, brs)
+}
+
+priv fn Emitter.emit_nil(mut e: Emitter, el_cty: u32) -> u32 {
+    if !e.cp.core_types.is_const_ty(el_cty) { return e.ast.add_constr(1u64, Vec.new<u32>()) }
+    e.ast.add_const(e.arena.mk_nil_list(e.core_ty_to_uplc_ty(el_cty)))
+}
+
+priv fn Emitter.emit_cons(mut e: Emitter, el_cty: u32, head: u32, tail: u32) -> u32 {
+    if !e.cp.core_types.is_const_ty(el_cty) { return e.ast.add_constr(0u64, [head, tail]) }
+    e.emit_app2(uplc.BI_MK_CONS, head, tail)
+}
+
+priv fn Emitter.emit_drop(mut e: Emitter, el_cty: u32, n: u32, xs: u32) -> u32 {
+    if e.cp.core_types.is_const_ty(el_cty) { return e.emit_app2(uplc.BI_DROP_LIST, n, xs) }
+    // λself k l. case (k <= 0) [case l [λh t. self self (k - 1) t, l], l]
+    let rec = e.ast.add_apply(e.ast.add_var(5u32), e.ast.add_var(5u32))
+    let k1 = e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.ast.add_var(4u32), e.emit_int(1i64))
+    let step = e.ast.add_apply(e.ast.add_apply(rec, k1), e.ast.add_var(1u32))
+    let walk = e.emit_case_list(e.ast.add_var(1u32), e.ast.add_lam(e.ast.add_lam(step)), e.ast.add_var(1u32))
+    let done = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.ast.add_var(2u32), e.emit_int(0i64))
+    let body = e.emit_case_bool(done, walk, e.ast.add_var(1u32))
+    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
+    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
+    e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), n), xs)
 }
 
 priv fn Emitter.emit_case_pair(mut e: Emitter, pair_term: u32, body_lam2: u32) -> u32 {
@@ -526,20 +555,20 @@ priv fn Emitter.is_var_term(e: Emitter, tid: u32) -> bool {
     e.ast.terms[tid.to_u64()].tag == uplc.TERM_VAR
 }
 
-priv fn Emitter.emit_list_dyn_nth(mut e: Emitter, xs: u32, idx_term: u32, err_msg: str) -> u32 {
+priv fn Emitter.emit_list_dyn_nth(mut e: Emitter, el_cty: u32, xs: u32, idx_term: u32, err_msg: str) -> u32 {
     if e.is_nonneg_int_const(idx_term) {
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_term, xs)
+        let dropped = e.emit_drop(el_cty, idx_term, xs)
         let cons_lam = e.ast.add_lam(e.ast.add_lam(e.ast.add_var(2u32)))
         return e.emit_case_list(dropped, cons_lam, e.emit_fail(err_msg))
     }
     if e.is_var_term(idx_term) {
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_term, xs)
+        let dropped = e.emit_drop(el_cty, idx_term, xs)
         let cons_lam = e.ast.add_lam(e.ast.add_lam(e.ast.add_var(2u32)))
         let lookup = e.emit_case_list(dropped, cons_lam, e.emit_fail(err_msg))
         let is_neg = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, idx_term, e.emit_int(0i64))
         return e.emit_case_bool(is_neg, lookup, e.emit_fail(err_msg))
     }
-    let dropped = e.emit_app2(uplc.BI_DROP_LIST, e.ast.add_var(1u32), e.ast.add_var(2u32))
+    let dropped = e.emit_drop(el_cty, e.ast.add_var(1u32), e.ast.add_var(2u32))
     let cons_lam = e.ast.add_lam(e.ast.add_lam(e.ast.add_var(2u32)))
     let lookup = e.emit_case_list(dropped, cons_lam, e.emit_fail(err_msg))
     let is_neg = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.ast.add_var(1u32), e.emit_int(0i64))
@@ -2860,9 +2889,9 @@ priv fn Emitter.emit_pat_work_core(
         return e.ast.add_apply(e.ast.add_lam(rest), bound_v)
     }
     if pk == CP_INT_LIT {
-        let want_i = e.cp.ints[pa.to_u64()]
+        let want = e.emit_big_int(e.cp.ints[pa.to_u64()].clone())
         let sn = if scrut_cty == CTY_DATA { e.emit_app1(uplc.BI_UN_I_DATA, scrut_v) } else { scrut_v }
-        let eq = e.emit_app2(uplc.BI_EQUALS_INTEGER, sn, e.emit_int(want_i))
+        let eq = e.emit_app2(uplc.BI_EQUALS_INTEGER, sn, want)
         let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
         return e.emit_case_bool(eq, e.emit_pat_fail(fail_var, err_msg), rest)
     }
@@ -3605,7 +3634,7 @@ priv fn Emitter.emit_assert_some_by_idx_core(mut e: Emitter, qi: u64, err_msg: s
     let fail_neg = e.emit_fail("line ${std.text.show(q_line)}: `some ... by idx` negative index")
     if e.is_nonneg_int_const(idx_nat) {
         let src_list = e.emit_node(q_src)
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        let dropped = e.emit_drop(q_el_cty, idx_nat, src_list)
         e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
         e.push_tmp("__aq_tl", e.cp.node_ty(q_src), e.cp.queries[qi].src_nash_ty)
         let rest_t = if rest_node == NO_NODE { e.emit_unit() } else { e.emit_node(rest_node) }
@@ -3615,7 +3644,7 @@ priv fn Emitter.emit_assert_some_by_idx_core(mut e: Emitter, qi: u64, err_msg: s
     }
     if e.is_var_term(idx_nat) {
         let src_list = e.emit_node(q_src)
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        let dropped = e.emit_drop(q_el_cty, idx_nat, src_list)
         e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
         e.push_tmp("__aq_tl", e.cp.node_ty(q_src), e.cp.queries[qi].src_nash_ty)
         let rest_t = if rest_node == NO_NODE { e.emit_unit() } else { e.emit_node(rest_node) }
@@ -3628,7 +3657,7 @@ priv fn Emitter.emit_assert_some_by_idx_core(mut e: Emitter, qi: u64, err_msg: s
     let idx_tmp = e.fresh_tmp("__aq_idx")
     e.push_tmp(idx_tmp, CTY_INT, TY_NASH_INT)
     let src_list = e.emit_node(q_src)
-    let dropped = e.emit_app2(uplc.BI_DROP_LIST, e.tmp_term(idx_tmp), src_list)
+    let dropped = e.emit_drop(q_el_cty, e.tmp_term(idx_tmp), src_list)
     e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
     e.push_tmp("__aq_tl", e.cp.node_ty(q_src), e.cp.queries[qi].src_nash_ty)
     let rest_t = if rest_node == NO_NODE { e.emit_unit() } else { e.emit_node(rest_node) }
@@ -3806,7 +3835,7 @@ priv fn Emitter.emit_query_core(mut e: Emitter, qi: u64, res_cty: u32) -> u32 {
         let fail_oob = e.emit_fail("line ${std.text.show(q_line)}: `some ... by idx` out of bounds")
         let fail_neg = e.emit_fail("line ${std.text.show(q_line)}: `some ... by idx` negative index")
         if e.is_nonneg_int_const(idx_nat) {
-            let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_nat, e.emit_node(q_src))
+            let dropped = e.emit_drop(q_el_cty, idx_nat, e.emit_node(q_src))
             e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
             e.push_tmp("__tl", src_cty, TY_NASH_DATA)
             let pb = e.emit_node(q_pred)
@@ -3815,7 +3844,7 @@ priv fn Emitter.emit_query_core(mut e: Emitter, qi: u64, res_cty: u32) -> u32 {
             return e.emit_case_list(dropped, e.ast.add_lam(e.ast.add_lam(body)), fail_oob)
         }
         if e.is_var_term(idx_nat) {
-            let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_nat, e.emit_node(q_src))
+            let dropped = e.emit_drop(q_el_cty, idx_nat, e.emit_node(q_src))
             e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
             e.push_tmp("__tl", src_cty, TY_NASH_DATA)
             let pb = e.emit_node(q_pred)
@@ -3826,7 +3855,7 @@ priv fn Emitter.emit_query_core(mut e: Emitter, qi: u64, res_cty: u32) -> u32 {
         }
         let idx_tmp = e.fresh_tmp("__by_idx")
         e.push_tmp(idx_tmp, CTY_INT, TY_NASH_INT)
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, e.tmp_term(idx_tmp), e.emit_node(q_src))
+        let dropped = e.emit_drop(q_el_cty, e.tmp_term(idx_tmp), e.emit_node(q_src))
         e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
         e.push_tmp("__tl", src_cty, TY_NASH_DATA)
         let pb = e.emit_node(q_pred)
@@ -4134,7 +4163,7 @@ priv fn Emitter.emit_list_concat_core(
     e.push_tmp(t_n, lhs_c, TY_NASH_DATA)
     let elem_out = e.emit_coerce_core(e.tmp_term(h_n), el_l, el_r)
     let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t_n))
-    let cons_body = e.emit_app2(uplc.BI_MK_CONS, elem_out, rec)
+    let cons_body = e.emit_cons(el_r, elem_out, rec)
     e.pop_vars(2u64)
     let loop_body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_br)
     e.pop_vars(3u64)
@@ -4358,16 +4387,15 @@ priv fn Emitter.emit_option_special_core(
     }
     // SP_OPTION_TO_LIST
     let out_el = e.cp.core_types.list_elem_ty(ret_cty)
-    let nil_ty = e.core_ty_to_uplc_ty(out_el)
-    let nil_t1 = e.ast.add_const(e.arena.mk_nil_list(nil_ty))
-    let nil_t2 = e.ast.add_const(e.arena.mk_nil_list(nil_ty))
+    let nil_t1 = e.emit_nil(out_el)
+    let nil_t2 = e.emit_nil(out_el)
     if is_data {
         let f_n = e.fresh_tmp("__otlf")
         e.push_tmp(f_n, CTY_UNIT, TY_NASH_DATA)
         e.push_tmp("__otlh", elem_c, TY_NASH_DATA)
         e.push_tmp("__otlt", CTY_UNIT, TY_NASH_DATA)
         let el_out = e.emit_coerce_core(e.ast.add_var(2u32), elem_c, out_el)
-        let singleton = e.emit_app2(uplc.BI_MK_CONS, el_out, nil_t1)
+        let singleton = e.emit_cons(out_el, el_out, nil_t1)
         e.pop_vars(2u64)
         let some_br = e.ast.add_lam(e.emit_case_list(e.tmp_term(f_n), e.ast.add_lam(e.ast.add_lam(singleton)), e.emit_fail("option Some missing field")))
         e.pop_vars(1u64)
@@ -4375,7 +4403,7 @@ priv fn Emitter.emit_option_special_core(
     }
     e.push_tmp("__otlx", elem_c, TY_NASH_DATA)
     let el_out = e.emit_coerce_core(e.ast.add_var(1u32), elem_c, out_el)
-    let singleton = e.emit_app2(uplc.BI_MK_CONS, el_out, nil_t1)
+    let singleton = e.emit_cons(out_el, el_out, nil_t1)
     e.pop_vars(1u64)
     e.ast.add_case(opt_t, [e.ast.add_lam(singleton), nil_t2])
 }
@@ -4491,9 +4519,8 @@ priv fn Emitter.emit_stdlib_special_core(
     }
     if sid == SP_LIST_TAKE {
         let el_c = e.cp.core_types.list_elem_ty(ctys[1])
-        let nil_ty = e.core_ty_to_uplc_ty(el_c)
-        let nil_t1 = e.ast.add_const(e.arena.mk_nil_list(nil_ty))
-        let nil_t2 = e.ast.add_const(e.arena.mk_nil_list(nil_ty))
+        let nil_t1 = e.emit_nil(el_c)
+        let nil_t2 = e.emit_nil(el_c)
         let f_n = e.fresh_tmp("__ltkf")
         let k_n = e.fresh_tmp("__ltkk")
         let l_n = e.fresh_tmp("__ltkl")
@@ -4506,7 +4533,7 @@ priv fn Emitter.emit_stdlib_special_core(
         e.push_tmp(h_n, el_c, TY_NASH_DATA)
         e.push_tmp(t_n, ctys[1], TY_NASH_DATA)
         let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.tmp_term(k_n), e.emit_int(1i64))), e.tmp_term(t_n))
-        let cons_body = e.emit_app2(uplc.BI_MK_CONS, e.tmp_term(h_n), rec)
+        let cons_body = e.emit_cons(el_c, e.tmp_term(h_n), rec)
         e.pop_vars(2u64)
         let body = e.emit_case_bool(le0, e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_t1), nil_t2)
         e.pop_vars(3u64)
@@ -4661,7 +4688,7 @@ priv fn Emitter.emit_stdlib_special_core(
     }
     if sid == SP_LIST_REVERSE {
         let el_c = e.cp.core_types.list_elem_ty(ctys[0])
-        let nil_t = e.ast.add_const(e.arena.mk_nil_list(e.core_ty_to_uplc_ty(el_c)))
+        let nil_t = e.emit_nil(el_c)
         let f_n = e.fresh_tmp("__lrf")
         let acc_n = e.fresh_tmp("__lra")
         let l_n = e.fresh_tmp("__lrl")
@@ -4671,7 +4698,7 @@ priv fn Emitter.emit_stdlib_special_core(
         let nil_br = e.tmp_term(acc_n)
         e.push_tmp("__lrh", el_c, TY_NASH_DATA)
         e.push_tmp("__lrt", ctys[0], TY_NASH_DATA)
-        let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.emit_app2(uplc.BI_MK_CONS, e.ast.add_var(2u32), e.tmp_term(acc_n))), e.ast.add_var(1u32))
+        let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.emit_cons(el_c, e.ast.add_var(2u32), e.tmp_term(acc_n))), e.ast.add_var(1u32))
         e.pop_vars(2u64)
         let body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(rec)), nil_br)
         e.pop_vars(3u64)
@@ -4684,7 +4711,7 @@ priv fn Emitter.emit_stdlib_special_core(
         let cb_p0 = if cb_ps.is_empty() { in_el } else { cb_ps[0] }
         let cb_r = e.fn_ret_cty(ctys[0])
         let out_el = e.cp.core_types.list_elem_ty(ret_cty)
-        let nil_t = e.ast.add_const(e.arena.mk_nil_list(e.core_ty_to_uplc_ty(out_el)))
+        let nil_t = e.emit_nil(out_el)
         let cb_n = e.fresh_tmp("__lmcb")
         let f_n = e.fresh_tmp("__lmf")
         let l_n = e.fresh_tmp("__lml")
@@ -4696,7 +4723,7 @@ priv fn Emitter.emit_stdlib_special_core(
         let cb_arg = e.cb_arg_coerce(e.ast.add_var(2u32), in_el, cb_p0)
         let mapped = e.emit_coerce_core(e.ast.add_apply(e.tmp_term(cb_n), cb_arg), cb_r, out_el)
         let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.ast.add_var(1u32))
-        let cons_body = e.emit_app2(uplc.BI_MK_CONS, mapped, rec)
+        let cons_body = e.emit_cons(out_el, mapped, rec)
         e.pop_vars(2u64)
         let loop_body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_t)
         e.pop_vars(3u64)
@@ -4708,7 +4735,7 @@ priv fn Emitter.emit_stdlib_special_core(
         let cb_ps = e.fn_param_ctys(ctys[0])
         let in_el = e.cp.core_types.list_elem_ty(ctys[1])
         let cb_p0 = if cb_ps.is_empty() { in_el } else { cb_ps[0] }
-        let nil_t = e.ast.add_const(e.arena.mk_nil_list(e.core_ty_to_uplc_ty(in_el)))
+        let nil_t = e.emit_nil(in_el)
         let pred_n = e.fresh_tmp("__lfp")
         let f_n = e.fresh_tmp("__lff")
         let l_n = e.fresh_tmp("__lfl")
@@ -4719,7 +4746,7 @@ priv fn Emitter.emit_stdlib_special_core(
         e.push_tmp("__lft", ctys[1], TY_NASH_DATA)
         let keep = e.ast.add_apply(e.tmp_term(pred_n), e.cb_arg_coerce(e.ast.add_var(2u32), in_el, cb_p0))
         let skip_t = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.ast.add_var(1u32))
-        let keep_t = e.emit_app2(uplc.BI_MK_CONS, e.ast.add_var(2u32), e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.ast.add_var(1u32)))
+        let keep_t = e.emit_cons(in_el, e.ast.add_var(2u32), e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.ast.add_var(1u32)))
         let cons_body = e.emit_case_bool(keep, skip_t, keep_t)
         e.pop_vars(2u64)
         let loop_body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_t)
@@ -4880,7 +4907,10 @@ priv fn Emitter.emit_stdlib_lowered_core(
             if !is_data_in && terms.len() == 2u64 && btag == uplc.BI_MK_CONS {
                 let el_c = e.cp.core_types.list_elem_ty(ctys[1])
                 let a0 = e.emit_coerce_core(terms[0], ctys[0], el_c)
-                return e.emit_app2(btag, a0, terms[1])
+                return e.emit_cons(el_c, a0, terms[1])
+            }
+            if btag == uplc.BI_DROP_LIST {
+                return e.emit_drop(e.cp.core_types.list_elem_ty(ctys[1]), terms[0], terms[1])
             }
             let t = e.emit_builtin(btag)
             for i in 0..terms.len() {
@@ -5470,7 +5500,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
 
     if kind == CK_UNIT { return e.emit_unit() }
     if kind == CK_BOOL { return e.emit_bool(a != 0u32) }
-    if kind == CK_INT { return e.emit_int(e.cp.ints[a.to_u64()]) }
+    if kind == CK_INT { return e.emit_big_int(e.cp.ints[a.to_u64()].clone()) }
     if kind == CK_BYTES { return e.emit_bytes(e.cp.bytes_of(a).view_of()) }
     if kind == CK_STR { return e.emit_str(e.cp.str_of(a)) }
     if kind == CK_VAR { return e.core_var_term(a) }
@@ -5591,12 +5621,12 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
     if kind == CK_LIST_LIT {
         let elems = e.cp.kids_vec(off, n)
         let el_c = e.cp.core_types.list_elem_ty(ty)
-        let acc = e.ast.add_const(e.arena.mk_nil_list(e.core_ty_to_uplc_ty(el_c)))
+        let acc = e.emit_nil(el_c)
         let k = elems.len()
         while k > 0u64 {
             k -= 1u64
             let et = e.emit_coerce_core(e.emit_node(elems[k]), e.cp.node_ty(elems[k]), el_c)
-            acc = e.emit_app2(uplc.BI_MK_CONS, et, acc)
+            acc = e.emit_cons(el_c, et, acc)
         }
         return acc
     }
@@ -5659,7 +5689,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
         let lookup = if is_arr {
             e.emit_app2(uplc.BI_INDEX_ARRAY, tt, it)
         } else {
-            e.emit_list_dyn_nth(tt, it, "line ${std.text.show(line)}: index out of bounds")
+            e.emit_list_dyn_nth(e.cp.core_types.list_elem_ty(tgt_c), tt, it, "line ${std.text.show(line)}: index out of bounds")
         }
         if c != NO_NODE {
             let gt = e.emit_node(c)

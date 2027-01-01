@@ -250,16 +250,19 @@ const POOL_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
 - **User-defined types**:
   - Records (`type Escrow: ...`)
   - Sum enums (`type Action: ...`)
-  - Zero-cost distinct newtypes (`type PolicyId = distinct Bytes`)
-  - Lightweight parametric generics (`type Box<T>: value: T`) — monomorphized whole-program.
-- **No HKTs, no user-defined type classes**: Structural `==`, ordering, and `Data` encoding/decoding are compiler-provided.
+  - Zero-cost distinct newtypes (`type PolicyId = distinct Bytes`), unwrapped by pattern (`let PolicyId(raw) = id`)
+  - Lightweight parametric generics (`type Box<T>: value: T`) — monomorphized whole-program: each function body is compiled once per set of concrete type arguments. Inside a generic body a type parameter is opaque; recursion that needs ever larger type arguments is a compile error.
+  - Recursive types must go through a record or an enum.
+- **No HKTs, no user-defined type classes**: Structural `==`, ordering, and `Data` encoding/decoding are compiler-provided, for every type that contains no function.
 
 ### 4.2 1-Bit Failure Effect (`total` vs `fail`)
 Every function and expression has a 1-bit effect:
 - `fn name(...) -> T` — **total** (cannot invoke `assert`, `let?`, `let!`, `let*`, `fail`, or failable builtins without handling failure).
 - `fn? name(...) -> T` — **failable** (may yield `T` or abort).
 - `script name(...)` — top-level failable entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
-- **Effect subtyping**: `total <: fail` (a `fn(A) -> B` can always be passed where a `fn?(A) -> B` is expected).
+- **Effect subtyping**: `total <: fail` (a `fn(A) -> B` can always be passed where a `fn?(A) -> B` is expected, never the reverse). Function types nested inside another type must match exactly.
+- **Lambdas** carry the effect of their own body, so a total `fn` may create or return a `fn?`. A stdlib call is failable when a callback passed to it is.
+- **`match`** in a total `fn` must be exhaustive (guarded arms do not count). In a failable context an unmatched value is a failure. A plain `let` pattern must always be irrefutable.
 - **Bridging `fail` → `total`**:
   - `holds(expr)` → `Bool` (whether `expr` succeeded)
   - `opt(expr)` → `Option<T>` (`Some(v)` on success, `None` on failure)
