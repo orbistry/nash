@@ -4,6 +4,7 @@ import (
     cardano/interval,
     cardano/interval.{Bound},
     cardano/mock,
+    cardano/transaction.{Tx},
     data,
 )
 
@@ -29,33 +30,35 @@ script vesting(ctx: ScriptContext):
         VestingAction::Reclaim ->
             assert datum.owner in tx.signatories
 
-@budget(cpu: 250_000_000, mem: 800_000)
-test "vesting time-lock and nested ScriptInfo with real ScriptContext":
-    let owner = PubKeyHash(#aa)
-    let ben = PubKeyHash(#bb)
-    let d = VestingDatum { owner: owner, beneficiary: ben, lock_until: 1_700_000_000 }
-    let d_data = data.to_data(d)
-    let claim_r = data.to_data(VestingAction::Claim)
-    let reclaim_r = data.to_data(VestingAction::Reclaim)
-
-    -- Unlocked after lock_until
-    let unlocked_tx = mock.tx() {
-        valid_range: interval.after(1_700_000_000),
-        signatories: [ben],
+fn vesting_ctx(tx: Tx, action: VestingAction) -> ScriptContext:
+    let datum = VestingDatum {
+        owner: PubKeyHash(#aa),
+        beneficiary: PubKeyHash(#bb),
+        lock_until: 1_700_000_000,
     }
-    assert holds(vesting(mock.spend_ctx(unlocked_tx, d_data, claim_r)))
+    mock.spend_ctx(tx, data.to_data(datum), data.to_data(action))
 
-    -- Locked before lock_until
-    let early_tx = unlocked_tx { valid_range: interval.after(1_699_999_999) }
-    assert not holds(vesting(mock.spend_ctx(early_tx, d_data, claim_r)))
+@budget(cpu: 250_000_000, mem: 800_000)
+test "beneficiary claims once unlocked":
+    let tx = mock.tx() {
+        valid_range: interval.after(1_700_000_000),
+        signatories: [PubKeyHash(#bb)],
+    }
+    vesting(vesting_ctx(tx, VestingAction::Claim))
 
-    -- Unbounded lower bound (NegInf) rejected
-    let unbounded_tx = mock.tx() { signatories: [ben] }
-    assert not holds(vesting(mock.spend_ctx(unbounded_tx, d_data, claim_r)))
+@budget(cpu: 250_000_000, mem: 800_000)
+test "owner reclaims at any time":
+    vesting(vesting_ctx(mock.tx() { signatories: [PubKeyHash(#aa)] }, VestingAction::Reclaim))
 
-    -- Owner can reclaim regardless of time
-    let reclaim_tx = mock.tx() { signatories: [owner] }
-    assert holds(vesting(mock.spend_ctx(reclaim_tx, d_data, reclaim_r)))
+test "claim before the lock ends is rejected" fail:
+    let tx = mock.tx() {
+        valid_range: interval.after(1_699_999_999),
+        signatories: [PubKeyHash(#bb)],
+    }
+    vesting(vesting_ctx(tx, VestingAction::Claim))
+
+test "claim without a lower time bound is rejected" fail:
+    vesting(vesting_ctx(mock.tx() { signatories: [PubKeyHash(#bb)] }, VestingAction::Claim))
 
 fuzz "vesting claim succeeds whenever now >= lock_until"(lock_until: Int, delta: Int, ben_bs: Bytes):
     assume delta >= 0
@@ -65,4 +68,4 @@ fuzz "vesting claim succeeds whenever now >= lock_until"(lock_until: Int, delta:
         valid_range: interval.after(lock_until + delta),
         signatories: [ben],
     }
-    assert holds(vesting(mock.spend_ctx(tx, data.to_data(d), data.to_data(VestingAction::Claim))))
+    vesting(mock.spend_ctx(tx, data.to_data(d), data.to_data(VestingAction::Claim)))

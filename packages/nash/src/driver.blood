@@ -3,6 +3,7 @@ namespace nash
 /// Execution outcome of running a compiled Nash script or test on `packages/uplc`.
 pub struct RunOutcome {
     pub passed: bool,
+    pub aborted: bool = false,
     pub error_msg: str,
     pub cpu: i64,
     pub mem: i64,
@@ -94,6 +95,32 @@ pub fn default_eval_budget() -> uplc.ExBudget {
 
 /// Evaluate a compiled Nash script Flat binary applied to CBOR `Data` arguments on our embedded
 /// `packages/uplc` V4 VM (verifying full Flat roundtrip!).
+/// Running out of budget or hitting broken code does not show that a script rejects its input.
+pub fn is_script_abort(err: uplc.EvalError) -> bool {
+    match err {
+        .OutOfBudget
+        | .UnboundVariable(_)
+        | .NonFunctionalApplication
+        | .ForceOnNonDelay
+        | .CaseInvalidBranchCount
+        | .BuiltinTypeMismatch(_)
+        | .BuiltinArityError(_)
+        | .UnsupportedBuiltin(_) => false
+        _ => true
+    }
+}
+
+priv fn RunOutcome.expecting_failure(move o: RunOutcome) -> RunOutcome {
+    if o.passed {
+        o.passed = false
+        o.error_msg = "expected this test to fail, but it succeeded"
+    } else if o.aborted {
+        o.passed = true
+        o.error_msg = ""
+    }
+    o
+}
+
 pub fn eval_flat_script(
     flat_bytes: [u8],
     mut arena: uplc.VmArena,
@@ -119,12 +146,14 @@ pub fn eval_flat_script(
     let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
     let init_budget = default_eval_budget()
     provide { uplc.PureCrypto } {
-        let res = uplc.run_ir_with_model(ir, mut arena, init_budget, cm) catch {
+        let left = init_budget
+        let res = uplc.run_ir_tracked(ir, mut arena, init_budget, cm, mut left) catch {
             err => return RunOutcome {
                 passed: false,
+                aborted: is_script_abort(err),
                 error_msg: "uplc eval failed: ${std.text.show(err)}",
-                cpu: 0i64,
-                mem: 0i64,
+                cpu: init_budget.cpu - left.cpu,
+                mem: init_budget.mem - left.mem,
                 steps: 0u64,
                 flat_bytes: flat_bytes.len(),
             }
@@ -488,7 +517,8 @@ priv fn execute_compiled_tests(compiled: [CompiledTest], profile_constraints: bo
         let tname = compiled[i].artifact.name.clone()
         let budget = compiled[i].budget
         let flat_len = compiled[i].artifact.flat_bytes.len()
-        let (outcome, prof_entries) = eval_compiled_test_one(compiled[i], profile_constraints)
+        let (raw_outcome, prof_entries) = eval_compiled_test_one(compiled[i], profile_constraints)
+        let outcome = if compiled[i].expect_fail { raw_outcome.expecting_failure() } else { raw_outcome }
 
         let (budget_ok, reason) = if !outcome.passed {
             (true, outcome.error_msg.clone())
@@ -522,7 +552,11 @@ priv fn execute_compiled_tests_cached(
 
     for i in 0..compiled.len() {
         let tname = compiled[i].artifact.name.clone()
-        let sem_hash = compiled[i].artifact.semantic_hash.clone()
+        let sem_hash = if compiled[i].expect_fail {
+            "${compiled[i].artifact.semantic_hash}:fail"
+        } else {
+            compiled[i].artifact.semantic_hash.clone()
+        }
         let budget = compiled[i].budget
         let flat_len = compiled[i].artifact.flat_bytes.len()
 
@@ -551,7 +585,8 @@ priv fn execute_compiled_tests_cached(
         }
 
         let eval_arena = uplc.VmArena.new()
-        let outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+        let raw_outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+        let outcome = if compiled[i].expect_fail { raw_outcome.expecting_failure() } else { raw_outcome }
         let (budget_ok, reason) = if !outcome.passed {
             (true, outcome.error_msg.clone())
         } else {

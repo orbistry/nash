@@ -1,6 +1,6 @@
 ---
 title: Failure & Effects
-description: Nash's 1-bit failure effect, two-continuation CPS compilation, and dev vs release traces.
+description: Nash's 1-bit failure effect, why failures cannot be caught, and dev vs release traces.
 ---
 
 Smart-contract validators are deterministic constraint systems: a transaction either satisfies every invariant and yields `()`, or aborts with UPLC `(error)`. Nash tracks failure statically with a **1-bit effect** (`total` vs `fail`) inspired by *The Verse Calculus*, stripped of backtracking.
@@ -9,7 +9,7 @@ Smart-contract validators are deterministic constraint systems: a transaction ei
 
 Every function declaration makes failure visibility explicit in its signature:
 
-- **`fn name(...) -> T`** — **total**. Guaranteed never to invoke `assert`, `let?`, `let!`, `let*`, `fail()`, or failable builtins without recovering locally.
+- **`fn name(...) -> T`** — **total**. Never uses `assert`, `let?`, `let!`, `let*`, `fail()`, or anything else that can abort.
 - **`fn? name(...) -> T`** — **failable**. May yield a value of type `T` or abort execution.
 - **`script name(...)`** — top-level failable validator entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
 
@@ -41,29 +41,22 @@ match cert:
     _ -> fail()
 ```
 
-## Bridging `fail` to `total`
+## Failures cannot be caught
 
-Three built-in combinators recover from failable expressions inside total or failable code, strictly left-to-right with zero backtracking:
+The Plutus VM has no way to catch an error: once a builtin or `(error)` fails, the whole script fails. Nash has no `try` or fallback syntax either, so a `fn` that calls something failable must itself be `fn?`.
 
-| Form | Result Type | Behavior |
-| :--- | :--- | :--- |
-| `holds(expr)` | `Bool` | `true` if `expr` succeeds, `false` if it aborts |
-| `opt(expr)` | `Option<T>` | `Option::Some(v)` on success, `Option::None` on abort |
-| `expr1 else expr2` | `T` | Returns `expr1` if it succeeds; otherwise evaluates `expr2` |
-
-`holds(...)` is especially expressive in `test` and `fuzz` blocks because you can call a `script` directly and assert both positive and negative cases:
+When a missing value is a normal case, ask for it instead of failing:
 
 ```nash
-assert holds(escrow(valid_ctx))
-assert not holds(escrow(unsigned_ctx))
+fn first_or(xs: List<Int>, default: Int) -> Int:
+    match xs:
+        [x, .._] -> x
+        [] -> default
 ```
 
-## Two-continuation CPS compilation
+`map.has(k, m)` and `data.is_valid(d)` answer the same question for maps and untrusted `Data`.
 
-Nash lowers failable code using two-continuation CPS (`k_ok` and `k_fail`):
-
-- At the top level of a `script`, `k_fail` is statically `(error)` — straight-line `assert` and `let?` chains compile directly with **zero** CPS closure or `Option`/`Bool` wrapper overhead.
-- Inside `holds`, `opt`, or `else`, a local `k_fail` continuation catches aborts cleanly without allocating intermediate `Option` values.
+To check that a script rejects something, write a [`fail` test](/tooling/testing-and-fuzzing/#tests-that-must-fail).
 
 ## Dev vs `--release` traces
 

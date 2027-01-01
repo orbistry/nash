@@ -72,7 +72,7 @@ let next = d { reserve_a: 1100, reserve_b: 910 }
 
 | Category | Operators | Notes |
 | :--- | :--- | :--- |
-| Arithmetic | `+`, `-`, `*`, `/`, `%` | `/` and `%` truncate toward zero (`quotientInteger` / `remainderInteger`); use `int.div` / `int.mod` for floored division |
+| Arithmetic | `+`, `-`, `*`, `/`, `%` | `/` and `%` truncate toward zero (`quotientInteger` / `remainderInteger`); use `int.div` / `int.mod` for floored division. `/` and `%` can fail, so a total `fn` may only use them with a nonzero literal divisor (`x / 10_000`) |
 | Boolean | `and`, `or`, `not` | Short-circuiting |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | Structural on records/enums |
 | Membership | `x in xs` | Works on lists (including raw `Data` lists) |
@@ -109,7 +109,7 @@ fn has_at_least_one<A>(xs: List<A>) -> Bool:
         [_, .._] -> true
 ```
 
-Inside a total `fn`, a `match` must cover every value, and the compiler names one it misses. Arms with an `if` guard do not count as coverage. In a failable context (`fn?`, `script`, `test`), a value that no arm matches is a failure like any other.
+A `match` must cover every value, and the compiler names one it misses. Arms with an `if` guard do not count as coverage. Where failing is allowed (`fn?`, `script`, `test`), end with `_ -> fail()` to abort on everything else.
 
 Both direct and mutual recursion are supported on `fn` and `fn?`. Direct self-recursion compiles to bare UPLC self-application `(λf. f f) (λf x. ...)` with zero `delay`/`force` Z-combinator overhead.
 

@@ -128,7 +128,7 @@ pub enum CallTarget {
     ModuleConst(u32, u32),
     Script(u32, u32),
     StdlibFn(u32),
-    /// Prelude builtin: 0=holds, 1=opt, 2=fail, 4=script_bytes
+    /// Prelude builtin: 2=fail, 4=script_bytes
     Prelude(u8),
     /// Constructor: `(type_def_id, variant_tag)` (for Record, tag = 0)
     Ctor(u32, u64),
@@ -773,7 +773,7 @@ priv fn TypeArena.unify_at(mut a: TypeArena, t1: u32, t2: u32, outermost: bool, 
                         Diag.new(span, "type mismatch: expected total `${a.format_ty(r1)}`, found failable `${a.format_ty(r2)}`")
                             .with_code("nash::type::mismatch")
                             .with_label("this function can fail")
-                            .with_help("recover inside the function with `holds`, `opt`, or `else`, or declare the expected type as `fn?`"),
+                            .with_help("make the function total, or declare the expected type as `fn?`"),
                     )
                 }
                 if p1.len() == p2.len() && (f1 == f2 || outermost) {

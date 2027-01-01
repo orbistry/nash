@@ -401,7 +401,6 @@ priv fn Lowerer.prof_expr_short(l: Lowerer, expr_id: u32, depth: u32) -> str {
             "${l.prof_expr_short(lhs, depth + 1u32)} ${lower_prof_binop(op)} ${l.prof_expr_short(rhs, depth + 1u32)}"
         }
         .Pipe { lhs, rhs, span: _ } => "${l.prof_expr_short(lhs, depth + 1u32)} |> ${l.prof_expr_short(rhs, depth + 1u32)}"
-        .Fallback { lhs, rhs: _, span: _ } => "${l.prof_expr_short(lhs, depth + 1u32)} else .."
         .If { cond: _, then_br: _, else_br: _, span: _ } => "if .."
         .Match { scrut, arms: _, span: _ } => "match ${l.prof_expr_short(scrut, depth + 1u32)}"
         .Lambda { params: _, body: _, span: _ } => "fn(..)"
@@ -1317,22 +1316,6 @@ priv fn Lowerer.lower_call(
             let (off, n) = l.cp.push_kids(a_nodes.view_of())
             return l.cp.push_node(CoreNode { kind: CK_STDLIB, ty: rcty, a: si, b: std_nash_meta, c: raw_ret, off, n, line: span.line })
         }
-        .Prelude(0u8) => {
-            let inner = l.lower_expr(args[0])?
-            return l.cp.push_node(CoreNode { kind: CK_HOLDS, ty: CTY_BOOL, a: inner, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
-        }
-        .Prelude(1u8) => {
-            let inner = l.lower_expr(args[0])?
-            let inner_cty = l.cp.node_ty(inner)
-            let inner_nash = l.prog.modules[m].expr_meta[args[0].to_u64()].ty
-            let use_data_opt = l.is_non_canon_data(inner_cty, inner_nash) && l.can_be_data_repr(res_nash_ty)
-            let opt_cty = if use_data_opt {
-                l.data_slot_cty(res_nash_ty)
-            } else {
-                l.canon_cty(res_nash_ty)
-            }
-            return l.cp.push_node(CoreNode { kind: CK_OPT, ty: opt_cty, a: inner, b: 0u32, c: res_nash_ty, off: 0u32, n: 0u32, line: span.line })
-        }
         .Prelude(2u8) => {
             let out_cty = l.canon_cty(res_nash_ty)
             return l.mk_fail("line ${std.text.show(span.line)}: explicit fail()", out_cty, span.line)
@@ -1990,13 +1973,6 @@ priv fn Lowerer.lower_expr(mut l: Lowerer, expr_id: u32) -> u32 fails { CompileE
             l.lower_stmt_chain(scopy.view_of(), 0u64)?
         }
 
-        .Fallback { lhs, rhs, span } => {
-            let ln = l.lower_expr(lhs)?
-            let rn = l.lower_expr(rhs)?
-            let out_cty = l.cp.core_types.join(l.cp.node_ty(ln), l.cp.node_ty(rn))
-            l.cp.push_node(CoreNode { kind: CK_FALLBACK, ty: out_cty, a: ln, b: rn, c: 0u32, off: 0u32, n: 0u32, line: span.line })
-        }
-
         .Query { kind, var_name, acc_name, init_expr, source, by_index, predicate, body_expr, span } => {
             let src_nash = l.prog.modules[m].expr_meta[source.to_u64()].ty
             let elem_nash = match l.cp.nash_types.ty(l.cp.nash_types.underlying(src_nash)) {
@@ -2059,7 +2035,6 @@ priv fn Lowerer.lower_expr(mut l: Lowerer, expr_id: u32) -> u32 fails { CompileE
                 elem_nash_ty: elem_nash,
                 src_nash_ty: src_nash,
                 hoisted_arr_var: NO_NODE,
-                hoisted_len_var: NO_NODE,
                 line: span.line,
                 prof_label_id: lbl_id,
                 fused: false,

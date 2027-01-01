@@ -218,15 +218,14 @@ const POOL_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
 ### 3.4 Expressions, Operators, Pipe, & Partial Application
 - **Bindings**:
   - `let pat = expr` — total, irrefutable binding (valid everywhere).
-  - `let? pat = expr` — shallow / lazy checked failable binding: refutable pattern match, typed `Data` decode (`let? d: Pool = raw`), witness query (`some`/`only`), indexed lookup (`xs[i]`), or calling a `fn?`. Only valid inside `fn?`, `script`, or a local recovery (`holds`/`opt`/`else`).
-  - `let! pat = expr` — trusted / unchecked failable binding (`let! d: Pool = raw`): skips upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already established. Only valid inside `fn?`, `script`, or a local recovery.
-  - `let* pat = expr` — strict / deep recursive failable binding (`let* d: Pool = raw`): validates every field recursively (including unread fields and cyclic types) in one pass. Only valid inside `fn?`, `script`, or a local recovery.
+  - `let? pat = expr` — shallow / lazy checked failable binding: refutable pattern match, typed `Data` decode (`let? d: Pool = raw`), witness query (`some`/`only`), indexed lookup (`xs[i]`), or calling a `fn?`. Only valid inside `fn?`, `script`, and `test`.
+  - `let! pat = expr` — trusted / unchecked failable binding (`let! d: Pool = raw`): skips upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already established. Only valid inside `fn?`, `script`, and `test`.
+  - `let* pat = expr` — strict / deep recursive failable binding (`let* d: Pool = raw`): validates every field recursively (including unread fields and cyclic types) in one pass. Only valid inside `fn?`, `script`, and `test`.
 - **Assertions**:
   - `assert expr` — aborts to `(error)` if `expr` is `false` (or fails). Optional custom trace label: `assert expr ? "insufficient fee"`.
   - Discarded non-`Unit` expressions are **always** a compile error.
-- **Failure fallback**: `expr1 else expr2` evaluates `expr1`; if it fails, evaluates `expr2` (strictly deterministic, left-to-right, no backtracking).
 - **Boolean operators**: `and`, `or`, `not` (short-circuiting).
-- **Arithmetic**: `+`, `-`, `*`, `/`, `%` on arbitrary-precision `Int`. `/` and `%` truncate toward zero (`quotientInteger` / `remainderInteger`); floored division is `int.div` / `int.mod`.
+- **Arithmetic**: `+`, `-`, `*`, `/`, `%` on arbitrary-precision `Int`. `/` and `%` truncate toward zero (`quotientInteger` / `remainderInteger`); floored division is `int.div` / `int.mod`. `/` and `%` are failable unless the divisor is a nonzero integer literal.
 - **Comparison & Membership**: `==`, `!=`, `<`, `<=`, `>`, `>=`, `x in xs`.
 - **Concatenation & Literals**: `a ++ b` (`Bytes`, `String`, `List<T>`); hex bytes `#dead_beef`, UTF-8 bytes `#"hello"`, empty bytes `#""`.
 - **Native `Value` operators**: `v[policy, token]` (`lookupCoin`, total, returns `0` if absent), `v + w` (`unionValue`), `k * v` (`scaleValue`), `v >= w` (`valueContains`).
@@ -257,20 +256,14 @@ const POOL_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
 
 ### 4.2 1-Bit Failure Effect (`total` vs `fail`)
 Every function and expression has a 1-bit effect:
-- `fn name(...) -> T` — **total** (cannot invoke `assert`, `let?`, `let!`, `let*`, `fail`, or failable builtins without handling failure).
+- `fn name(...) -> T` — **total** (cannot invoke `assert`, `let?`, `let!`, `let*`, `fail`, or anything else that can abort).
 - `fn? name(...) -> T` — **failable** (may yield `T` or abort).
 - `script name(...)` — top-level failable entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
 - **Effect subtyping**: `total <: fail` (a `fn(A) -> B` can always be passed where a `fn?(A) -> B` is expected, never the reverse). Function types nested inside another type must match exactly.
 - **Lambdas** carry the effect of their own body, so a total `fn` may create or return a `fn?`. A stdlib call is failable when a callback passed to it is.
-- **`match`** in a total `fn` must be exhaustive (guarded arms do not count). In a failable context an unmatched value is a failure. A plain `let` pattern must always be irrefutable.
-- **Bridging `fail` → `total`**:
-  - `holds(expr)` → `Bool` (whether `expr` succeeded)
-  - `opt(expr)` → `Option<T>` (`Some(v)` on success, `None` on failure)
-  - `expr else fallback` → `T` (total if `fallback` is total)
-
-**Compilation (Two-Continuation CPS)**:
-- At the top level of a `script`, the failure continuation is statically `k_fail = (error)` — so straight-line `assert` and `let?` incur **zero** CPS or wrapper overhead.
-- Inside `else`, `holds`, or `opt`, a local `k_fail` continuation handles recovery without ever allocating `Option` or `Bool` intermediates.
+- **`match`** must cover every value, in total and failable code alike (guarded arms do not count); abort on the rest explicitly with `_ -> fail()`. A plain `let` pattern must always be irrefutable.
+- **Failures cannot be caught.** The Plutus VM has no catch, so Nash has no `try` or fallback syntax: a `fn` that calls something failable must be `fn?`. Code that expects a value to be absent asks for it (`match`, `map.has`, `data.is_valid`).
+- A failed `match` pattern or guard is not a failure; it moves on to the next arm.
 
 ---
 
@@ -299,8 +292,8 @@ Trust is a property of **provenance at the decode site**, not the type's schema.
 
 - **`let x = e`** — **total**: never fails; allowed everywhere including pure `fn`.
 - **`let! d: PoolDatum = raw`** — **trusted / unchecked** (failable context only): elides upfront tag/layout/arity checks (0 extra instructions, zero-copy `RawData`).
-- **`let? d: PoolDatum = raw`** — **shallow / lazy checked** (failable context only, default): validates the outer constructor tag / layout and exact field arity, skipping unread fields; CPS-safe inside `holds` / `opt` / `else`.
-- **`let* d: PoolDatum = raw`** — **deep / recursive checked** (failable context only): single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints); CPS-safe inside `holds` / `opt` / `else`.
+- **`let? d: PoolDatum = raw`** — **shallow / lazy checked** (failable context only, default): validates the outer constructor tag / layout and exact field arity, skipping unread fields.
+- **`let* d: PoolDatum = raw`** — **deep / recursive checked** (failable context only): single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints).
 - **`data.is_valid(d) -> Bool`** — pure total predicate for composable checks (`assert data.is_valid(d)`, `if data.is_valid(d): ...`, queries, and tests).
 
 Ledger-constructed `script` parameters (e.g. `ctx: ScriptContext`) enter directly as zero-copy `RawData` without going through `let?`, while untrusted payloads inside `ctx` (`ctx.redeemer`, `InlineDatum(raw)`, `tx.datums`) remain typed as `Data` until explicitly decoded.
@@ -325,7 +318,7 @@ Total aggregate queries:
 ### 6.2 Fusion & Cost-Driven Lowering
 1. **Vertical fusion**: Chained `list.filter |> list.map |> sum` and nested queries fuse into a single UPLC 1.2 `case xs [cons, nil]` traversal with zero intermediate lists.
 2. **Horizontal fusion (Multi-Query Tupling)**: Independent scans over the same immutable collection (e.g. `only` + `sum` + `all` over `tx.outputs`) fuse into **one single `case` pass** with tupled unboxed state, decoding shared fields (like `out.address` and `out.value`) at most once per element.
-3. **Indexed access optimization (Cost-Driven `listToArray` Hoisting)**: Single `by idx` / `xs[i]` lookups emit `dropList idx xs |> case`. When multiple (`>= 2`) dynamic indexed lookups target the same immutable list in a block or function, the compiler queries Plutus V4's `CostModel` under the active `OptimizeProfile` (`budget | balanced | size`) and automatically hoists `listToArray(xs)` (plus `lengthOfArray` bounds checks in CPS mode) + `indexArray`, preserving `DataElemList` element representations and reporting `hoisted_arrays` stats.
+3. **Indexed access optimization (Cost-Driven `listToArray` Hoisting)**: Single `by idx` / `xs[i]` lookups emit `dropList idx xs |> case`. When multiple (`>= 2`) dynamic indexed lookups target the same immutable list in a block or function, the compiler queries Plutus V4's `CostModel` under the active `OptimizeProfile` (`budget | balanced | size`) and automatically hoists `listToArray(xs)` + `indexArray`, preserving `DataElemList` element representations and reporting `hoisted_arrays` stats.
 4. **Smart-Contract Query Lints**: Non-fatal `biopsy` compiler warnings (`nash::lint::some_continuing_output` for double-satisfaction risks when using `some` on continuing outputs, suggesting `only`; and `nash::lint::linear_scan_indexable` for `O(N)` `some` scans over transaction collections inside `script`s / script-reachable `fn?`s, suggesting `by idx` or `xs[idx] where P`) run on root-package modules during `nash check`, `nash build`, and `nash test`.
 
 ---
@@ -334,7 +327,7 @@ Total aggregate queries:
 
 All bundled modules use a uniform **data-last** argument order (matching `|>` pipe-to-last) and inline directly to UPLC 1.2 builtins with zero wrapper overhead.
 
-**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Map<K, V>`, `Option<T>`, `holds`, `opt`, `fail`, `script_bytes`.
+**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Map<K, V>`, `Option<T>`, `fail`, `script_bytes`.
 
 | Module | Contents (UPLC 1.2 Builtins & Bundled Nash Sources) |
 | :--- | :--- |
@@ -345,7 +338,7 @@ All bundled modules use a uniform **data-last** argument order (matching `|>` pi
 | `list` | `head`, `tail`, `cons`, `is_empty`, `drop(n, xs)`, `take(n, xs)`, `length`, `map`, `filter`, `foldl`, `foldr`, `reverse`, `concat`, `zip` |
 | `array` | `from_list`, `length`, `index(i, arr)`, `multi_index(idxs, arr)`, `map`, `foldl` |
 | `pair` | `fst`, `snd`, `swap`, `map_fst`, `map_snd` (all 1-step UPLC 1.2 `case`) |
-| `map` | `empty`, `is_empty`, `insert(k, v, m)`, `get(k, m)`, `has(k, m)`, `length`, `keys`, `values`, `to_data`, `from_data` |
+| `map` | `empty`, `is_empty`, `insert(k, v, m)` (replaces the value of an existing key in place, else appends; O(n)), `get(k, m)`, `has(k, m)`, `length`, `keys`, `values`, `to_data`, `from_data` |
 | `value` | `empty`, `coin(p, t, n)`, `lookup(p, t, v)`, `insert(p, t, n, v)`, `union`, `contains`, `scale(k, v)`, `sub`, `to_data`, `from_data`, `policies`, `asset_count`, `keep_policies`, `drop_policies` |
 | `data` | `to_data`, `is_valid`, `serialise`, `equals`, `constr`, `map`, `list`, `int`, `bytes`, `un_constr`, `un_map`, `un_list`, `un_int`, `un_bytes` |
 | `crypto` | Re-exports `crypto/hash.*` and `crypto/sig.*` |
@@ -368,7 +361,7 @@ flowchart TD
     B --> C["Stage 2: Monomorphization to Typed Core IR (lower.blood -> core.blood)"]
     C --> D["Stage 3: Core Optimizer & Sound Representation Lattice (core_opt.blood)"]
     D --> E["Stage 4: Strict Core IR Verifier (verify_core, nash::core::verify)"]
-    E --> F["Stage 5: UPLC 1.2 Emission + 2-Cont CPS (emit_uplc.blood)"]
+    E --> F["Stage 5: UPLC 1.2 Emission (emit_uplc.blood)"]
     F --> G["Stage 6: Slotted E-Graph Optimizer + CostModel Extraction (opt.blood / egraph.blood)"]
     G --> H["Compile-Time script_bytes DAG + Flat Encoder + ContentStore"]
 ```
@@ -399,7 +392,7 @@ flowchart TD
 Before UPLC emission, **`verify_core`** ([`packages/nash/src/core.blood`](packages/nash/src/core.blood)) strictly validates every `script`, `test`, and `fuzz` `CoreProgram`: scoping, arities, branch/arm agreement, `CK_ENCODE`/`CK_DECODE` legality, pattern bindings, non-regular script parameters, and exact `Sop` vs `Data` match on every operand, call argument, and projection — returning `nash::core::verify` on any mismatch.
 
 ### 8.3 UPLC Emission (`emit_uplc.blood`) & Slotted E-Graph Optimizer (`opt.blood`, `egraph.blood`)
-[`packages/nash/src/emit_uplc.blood`](packages/nash/src/emit_uplc.blood) lowers verified `Core` directly to `uplc.ProgramAst` + `uplc.VmArena`: peeled `let?` record fields (`1..=6` direct `case_list` peeling, `> 6` field-list reuse), two-continuation CPS for failable code (including `value` precondition guards), single-switch nested enum dispatch, `unIData`/`unBData` scalar leaf comparisons, dev vs release trace stripping, `--profile` constraint spans (`VmArena.profile_traces`), and compile-time `script_bytes` DAG folding (propagating any dependency `CompileError`).
+[`packages/nash/src/emit_uplc.blood`](packages/nash/src/emit_uplc.blood) lowers verified `Core` directly to `uplc.ProgramAst` + `uplc.VmArena`: peeled `let?` record fields (`1..=6` direct `case_list` peeling, `> 6` field-list reuse), single-switch nested enum dispatch, `unIData`/`unBData` scalar leaf comparisons, dev vs release trace stripping, `--profile` constraint spans (`VmArena.profile_traces`), and compile-time `script_bytes` DAG folding (propagating any dependency `CompileError`).
 
 The emitted UPLC term then feeds into the **Slotted E-Graph Optimizer** ([PLDI 2025]):
 - Native bound-variable slots handle alpha-equivalence and capture-avoiding substitution cleanly for lambda terms.
@@ -435,16 +428,20 @@ Powered directly by [`packages/uplc`](packages/uplc/src/lib.blood) (~300 µs/scr
 @budget(cpu: 80_000_000, mem: 250_000, size: 1200)
 test "swap stays under budget":
     let ctx = mock_swap_ctx(500_000)
-    assert holds(pool(ctx))
+    pool(ctx)
 
-fuzz "escrow rejects unsigned spends" (datum: Escrow, action: Action, tx: Tx):
+test "spend not signed by the beneficiary is rejected" fail:
+    escrow(mk_ctx(datum, action, unsigned_tx))
+
+fuzz "escrow rejects unsigned spends"(datum: Escrow, action: Action, tx: Tx) fail:
     assume not (datum.beneficiary in tx.signatories)
     assume not (datum.seller in tx.signatories)
-    assert not holds(escrow(mk_ctx(datum, action, tx)))
+    escrow(mk_ctx(datum, action, tx))
 ```
 
 - `nash test` enforces `@budget(cpu, mem, size)` assertions in CI.
-- `nash test --profile` instruments `assert`, `let?` / `let!` / `let*`, and queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, fused groups, `xs[i]`) using opt-in zero-hot-path-overhead `BI_TRACE` timestamps on `packages/uplc`, subtracting trace overhead and reporting per-constraint hits, self/total CPU & Mem percentages (including inside `script`s called via `holds(...)`).
+- `fail` before the colon inverts a `test` or `fuzz`: it passes only when the body aborts, for every generated case in a `fuzz`. Running out of budget or a VM error only a compiler bug can cause does not count.
+- `nash test --profile` instruments `assert`, `let?` / `let!` / `let*`, and queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, fused groups, `xs[i]`) using opt-in zero-hot-path-overhead `BI_TRACE` timestamps on `packages/uplc`, subtracting trace overhead and reporting per-constraint hits, self/total CPU & Mem percentages (including inside `script` calls).
 - `fuzz` derives type-driven generators and automatic shrinking directly from Nash types, executing thousands of real UPLC evaluations per second in-process.
 
 ### CLI Surface

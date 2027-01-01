@@ -915,6 +915,7 @@ priv fn eval_fuzz_trial(
     base_mark: uplc.ArenaMark,
     args: [FuzzData],
     cm: uplc.CostModel,
+    expect_fail: bool,
 ) -> (TrialOutcome, i64, str) {
     arena.reset_to(base_mark)
     base_ast.terms.truncate(base_terms_len)
@@ -929,8 +930,13 @@ priv fn eval_fuzz_trial(
     let ir = uplc.compile_ir(base_ast, true)
     let init_budget = default_eval_budget()
     let outcome = provide { uplc.PureCrypto } {
-        let res = uplc.run_ir_with_model(ir, mut arena, init_budget, cm) catch {
-            err => return (.Fail, 0i64, std.text.show(err))
+        let left = init_budget
+        let res = uplc.run_ir_tracked(ir, mut arena, init_budget, cm, mut left) catch {
+            err => {
+                let cpu = init_budget.cpu - left.cpu
+                if expect_fail && is_script_abort(err) { return (.Pass, cpu, "") }
+                return (.Fail, cpu, std.text.show(err))
+            }
         }
         // Check `assume` discard sentinel: `Constr(1, [])`
         if res.value.tag() == uplc.VAL_CONSTR {
@@ -940,7 +946,11 @@ priv fn eval_fuzz_trial(
                 return (.Discard, res.spent.cpu, "")
             }
         }
-        (.Pass, res.spent.cpu, "")
+        if expect_fail {
+            (.Fail, res.spent.cpu, "expected this run to fail, but it succeeded")
+        } else {
+            (.Pass, res.spent.cpu, "")
+        }
     }
     outcome
 }
@@ -1010,6 +1020,7 @@ pub fn run_compiled_fuzz(
             base_mark,
             trial_args,
             cm,
+            cf.expect_fail,
         )
         total_cpu += cpu
         match outcome {
@@ -1042,6 +1053,7 @@ pub fn run_compiled_fuzz(
                                 base_mark,
                                 next_args,
                                 cm,
+                                cf.expect_fail,
                             )
                             total_cpu += s_cpu
                             if s_out == .Fail {

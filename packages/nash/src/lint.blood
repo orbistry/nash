@@ -174,10 +174,6 @@ priv fn scan_fn_refs_in_expr(
             scan_fn_refs_in_expr(prog, m, lhs, mut visited, mut worklist)
             scan_fn_refs_in_expr(prog, m, rhs, mut visited, mut worklist)
         }
-        .Fallback { lhs, rhs, span: _ } => {
-            scan_fn_refs_in_expr(prog, m, lhs, mut visited, mut worklist)
-            scan_fn_refs_in_expr(prog, m, rhs, mut visited, mut worklist)
-        }
         .If { cond, then_br, else_br, span: _ } => {
             scan_fn_refs_in_expr(prog, m, cond, mut visited, mut worklist)
             scan_fn_refs_in_expr(prog, m, then_br, mut visited, mut worklist)
@@ -724,10 +720,6 @@ priv fn lint_expr(
             lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
         }
         .Pipe { lhs, rhs, span: _ } => {
-            lint_expr(prog, m, lhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
-            lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
-        }
-        .Fallback { lhs, rhs, span: _ } => {
             lint_expr(prog, m, lhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
             lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
         }

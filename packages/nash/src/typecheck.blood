@@ -1617,16 +1617,6 @@ priv fn Checker.check_std_args(c: Checker, target: CallTarget, args: [u32], para
     cb_fails
 }
 
-priv fn Checker.check_recovered(mut c: Checker, expr_id: u32) -> u32 fails { CompileError } {
-    let prev_allow = c.allow_fail
-    let prev_needs = c.needs_fail
-    c.allow_fail = true
-    let (ty, _) = c.check_expr(expr_id)?
-    c.allow_fail = prev_allow
-    c.needs_fail = prev_needs
-    ty
-}
-
 priv fn Checker.check_lambda_body(mut c: Checker, body: u32) -> (u32, bool) fails { CompileError } {
     let prev_allow = c.allow_fail
     let prev_needs = c.needs_fail
@@ -1650,10 +1640,10 @@ priv fn Checker.require_fail_ctx(mut c: Checker, span: Span, what: str) fails { 
     c.needs_fail = true
     if !c.allow_fail {
         fail .Error(
-            Diag.new(span, "${what} is only allowed inside `fn?`, `script`, `test`, or a local `holds`/`opt`/`else` recovery")
+            Diag.new(span, "${what} is only allowed inside `fn?`, `script`, or `test`")
                 .with_code("nash::effect::failable_in_total")
                 .with_label("failable operation in a total `fn`")
-                .with_help("mark the enclosing function as `fn?` or handle failure locally with `holds`, `opt`, or `else`"),
+                .with_help("mark the enclosing function as `fn?`"),
         )
     }
 }
@@ -1754,6 +1744,14 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
                 _ => {}
             }
         }
+    }
+}
+
+priv fn Checker.is_nonzero_int_lit(c: Checker, expr_id: u32) -> bool {
+    match c.modules[c.cur_mod].parsed.exprs[expr_id.to_u64()] {
+        .IntLit { value, span: _ } => !value.is_zero()
+        .Unary { op: .Neg, operand, span: _ } => c.is_nonzero_int_lit(operand)
+        _ => false
     }
 }
 
@@ -1958,24 +1956,6 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 .None => {}
             }
             // 2. Prelude builtins
-            if vname == "holds" {
-                let tv = c.types.fresh_var()
-                let ps = Vec.new<u32>()
-                ps.push(tv)
-                let fty = c.types.mk_fn(ps, TY_NASH_BOOL, false)
-                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(0u8)
-                return (fty, false)
-            }
-            if vname == "opt" {
-                let tv = c.types.fresh_var()
-                let ps = Vec.new<u32>()
-                ps.push(tv)
-                let fty = c.types.mk_fn(ps, c.types.mk_option(tv), false)
-                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(1u8)
-                return (fty, false)
-            }
             if vname == "fail" {
                 let tv = c.types.fresh_var()
                 let fty = c.types.mk_fn(Vec.new<u32>(), tv, true)
@@ -2314,27 +2294,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let (cty, cfail) = c.check_expr(callee)?
             let target = c.modules[m].expr_meta[callee.to_u64()].target
 
-            // Special prelude handlers that absorb failure (`holds`, `opt`)
             match target {
-                .Prelude(0u8) => {
-                    if acopy.len() != 1u64 {
-                        fail diag_err(span, "nash::type::arity_mismatch", "`holds` expects 1 argument", "expected 1 argument")
-                    }
-                    let _ = c.check_recovered(acopy[0])?
-                    c.modules[m].expr_meta[expr_id.to_u64()].ty = TY_NASH_BOOL
-                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(0u8)
-                    return (TY_NASH_BOOL, false)
-                }
-                .Prelude(1u8) => {
-                    if acopy.len() != 1u64 {
-                        fail diag_err(span, "nash::type::arity_mismatch", "`opt` expects 1 argument", "expected 1 argument")
-                    }
-                    let inner_ty = c.check_recovered(acopy[0])?
-                    let oty = c.types.mk_option(inner_ty)
-                    c.modules[m].expr_meta[expr_id.to_u64()].ty = oty
-                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(1u8)
-                    return (oty, false)
-                }
                 .Prelude(2u8) => {
                     c.require_fail_ctx(span, "`fail()`")?
                     let tv = c.types.fresh_var()
@@ -2773,7 +2733,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 .Quot | .Rem => {
                     c.types.unify(TY_NASH_INT, lu, span)?
                     c.types.unify(TY_NASH_INT, ru, span)?
-                    (TY_NASH_INT, any_fail)
+                    let can_fail = !c.is_nonzero_int_lit(rhs)
+                    if can_fail {
+                        c.require_fail_ctx(span, "dividing by a value that may be zero")?
+                    }
+                    (TY_NASH_INT, any_fail || can_fail)
                 }
                 .Concat => {
                     c.types.unify(lu, ru, span)?
@@ -2810,14 +2774,6 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     (TY_NASH_BOOL, any_fail)
                 }
             }
-        }
-
-        .Fallback { lhs, rhs, span } => {
-            c.hint = hint
-            let lty = c.check_recovered(lhs)?
-            c.hint = hint
-            let (rty, rf) = c.check_expr(rhs)?
-            (c.types.join(lty, rty, span)?, rf)
         }
 
         .If { cond, then_br, else_br, span } => {
@@ -2864,13 +2820,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 if aguards[i] == NO_NODE { unguarded.push(apats[i]) }
             }
             match find_unmatched(mut c.types, c.modules[m], unguarded, sty) {
-                .Some(w) => {
-                    if !c.allow_fail {
-                        fail diag_err(span, "nash::type::non_exhaustive_match", "`match` does not cover `${w}`, so it can fail inside a total `fn`", "`${w}` is not covered").with_help("add an arm for `${w}` or a catch-all `_ -> ...`, or mark the enclosing function as `fn?`")
-                    }
-                    c.needs_fail = true
-                    any_fail = true
-                }
+                .Some(w) => fail diag_err(span, "nash::type::non_exhaustive_match", "`match` does not cover `${w}`", "`${w}` is not covered").with_help(if c.allow_fail { "add an arm for `${w}`, or `_ -> fail()` to abort on every other value" } else { "add an arm for `${w}` or a catch-all `_ -> ...`" })
                 .None => {}
             }
             (res_ty, any_fail)

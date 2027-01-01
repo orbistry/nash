@@ -109,7 +109,7 @@
       "name": "constant.language.boolean.nash"
     },
     "prelude-fn": {
-      "match": "\\b(holds|opt|fail|script_bytes)\\b",
+      "match": "\\b(fail|script_bytes)\\b",
       "name": "support.function.builtin.nash"
     },
     "number": {

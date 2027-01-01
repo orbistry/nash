@@ -693,6 +693,7 @@ priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { 
     let ntok = p.expect(TK_STRING)?
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
     let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
+    let expect_fail = p.parse_expect_fail()
     let _ = p.expect(TK_COLON)?
     p.skip_newlines()
     let _ = p.expect(TK_INDENT)?
@@ -705,7 +706,7 @@ priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { 
     }
     let _ = p.expect(TK_DEDENT)?
     let body = p.add_expr(.Block { stmts, span: sp })
-    p.module.tests.push(TestDecl { name, budget, body, span: sp })
+    p.module.tests.push(TestDecl { name, budget, expect_fail, body, span: sp })
 }
 
 priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
@@ -715,9 +716,18 @@ priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
     let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
     let params = p.parse_param_list()?
+    let expect_fail = p.parse_expect_fail()
     let _ = p.expect(TK_COLON)?
     let body = p.parse_suite()?
-    p.module.fuzzes.push(FuzzDecl { name, params, body, span: sp })
+    p.module.fuzzes.push(FuzzDecl { name, params, expect_fail, body, span: sp })
+}
+
+priv fn Parser.parse_expect_fail(mut p: Parser) -> bool {
+    if p.peek_kind() == TK_LOWER_IDENT && p.text(p.peek()) == "fail" {
+        let _ = p.advance()
+        return true
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -922,19 +932,11 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
 // ---------------------------------------------------------------------------
 
 priv fn Parser.parse_expr(mut p: Parser) -> u32 fails { CompileError } {
-    p.parse_fallback()?
-}
-
-/// Deterministic failure fallback: `expr1 else expr2`
-priv fn Parser.parse_fallback(mut p: Parser) -> u32 fails { CompileError } {
-    let lhs = p.parse_pipe()?
-    while p.peek_kind() == TK_KW_ELSE {
-        let sp = p.span()
-        let _ = p.advance()
-        let rhs = p.parse_pipe()?
-        lhs = p.add_expr(.Fallback { lhs, rhs, span: sp })
+    let e = p.parse_pipe()?
+    if p.peek_kind() == TK_KW_ELSE && p.peek_at(1u64) != TK_COLON {
+        fail diag_err(p.span(), "nash::parse::no_fallback", "a failure cannot be caught: it ends the whole script", "unexpected `else`").with_help("check the condition first with `if`, then use the value")
     }
-    lhs
+    e
 }
 
 /// Pipe-to-last operator: `x |> f(a, b)` (supports multi-line indented pipelines)

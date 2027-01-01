@@ -47,8 +47,7 @@ test "nash tests: arithmetic, recursion, pipes, _ partial app, stdlib, and @budg
     let src = "import (\n  bytes,\n  crypto/hash,\n  int,\n  value,\n)\n\nfn fact(n: Int) -> Int:\n  if n <= 1:\n    1\n  else:\n    n * fact(n - 1)\n\nfn add(a: Int, b: Int) -> Int:\n  a + b\n\n@budget(cpu: 50_000_000, mem: 200_000, size: 4096)\ntest \"fact, pipes, partial app, and crypto\":\n  assert fact(6) == 720\n  assert -7 / 2 == -3\n  assert int.div(-7, 2) == -4\n  let add10 = add(10, _)\n  assert add10(5) == 15\n  let h = #dead_beef_cafe_babe\n    |> bytes.slice(0, 4)\n    |> hash.blake2b_256\n  assert bytes.length(h) == 32\n  let v = value.empty()\n    |> value.insert(#\"\", #\"\", 2_000_000)\n    |> value.scale(3)\n  assert v[#\"\", #\"\"] == 6_000_000\n"
 
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
     assert(results[0].budget_ok)
     assert(results[0].cpu > 0i64)
     assert(results[0].cpu < 50_000_000i64)
@@ -583,7 +582,13 @@ test "script_bytes compile-time DAG folds cross-script hash on VM and rejects cy
     assert(cyc_rejected)
 }
 
-test "two-continuation CPS: holds, opt, else, and holds(script(bad_ctx))" {
+test "assertions, unmatched queries, and script calls abort" {
+    let aborting = aborts("
+    let xs = [10, 20, 30]
+", [
+        "xs[99]", "require_pos(-5)", "only x in xs where x == 999",
+        "escrow(Order { owner: #aa01, price: 500 }, #bb02)", "escrow(Order { owner: #aa01, price: 0 }, #aa01)",
+    ])
     let src = "
 type Order:
     owner: Bytes
@@ -593,51 +598,24 @@ fn? require_pos(n: Int) -> Int:
     assert n > 0
     n
 
-fn safe_pick(xs: List<Int>, idx: Int) -> Int:
-    xs[idx] else -1
-
 script escrow(order: Order, signer: Bytes):
     assert order.price > 0
     assert order.owner == signer
 
-test \"cps recovery suite\":
+test \"valid calls pass\":
     let xs = [10, 20, 30]
-    -- 1. `lhs else rhs` deterministic recovery inside pure `fn` and chained `else`
-    assert safe_pick(xs, 1) == 20
-    assert safe_pick(xs, 99) == -1
-    assert (xs[99] else xs[50] else 77) == 77
-    assert (require_pos(-5) else 42) == 42
-    assert (require_pos(7) else 42) == 7
+    assert xs[1] == 20
+    assert require_pos(7) == 7
+    assert (only x in xs where x == 20) == 20
+    assert all x in xs: x >= 10
+    escrow(Order { owner: #aa01, price: 500 }, #aa01)
 
-    -- 2. `opt(expr)` returns Option::Some / Option::None without aborting
-    let ok_opt = opt(only x in xs where x == 20)
-    match ok_opt:
-        Option::Some(v) ->
-            assert v == 20
-        Option::None ->
-            fail()
-    let none_opt = opt(only x in xs where x == 999)
-    match none_opt:
-        Option::Some(_) ->
-            fail()
-        Option::None ->
-            assert true
-
-    -- 3. `holds(expr)` catches assertions, queries, fn?, AND full `script` calls!
-    assert holds(require_pos(10))
-    assert not holds(require_pos(-1))
-    assert holds(all x in xs: x >= 10)
-    assert not holds(all x in xs: x > 15)
-
-    let good = Order { owner: #aa01, price: 500 }
-    let bad_price = Order { owner: #aa01, price: 0 }
-    assert holds(escrow(good, #aa01))
-    assert not holds(escrow(good, #bb02))
-    assert not holds(escrow(bad_price, #aa01))
-"
+test \"all with a counterexample\" fail:
+    let xs = [10, 20, 30]
+    assert all x in xs: x > 15
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "type-driven fuzz runner passes valid properties with assume and shrinks counterexamples" {
@@ -709,13 +687,14 @@ test \"polymorphic instantiation\":
     assert id(true)
     assert first_of((7, #aa)) == 7
     assert first_of((#bb, 99)) == #bb
-    assert (head_or_fail([10, 20]) else 0) == 10
-    assert (head_or_fail([#01, #02]) else #ff) == #01
-    assert not holds(head_or_fail([]))
+    assert head_or_fail([10, 20]) == 10
+    assert head_or_fail([#01, #02]) == #01
+
+test \"polymorphic instantiation rejects head_or_fail([])\" fail:
+    let _ = head_or_fail([])
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "record update syntax on both Native SOP and RawData script parameters" {
@@ -742,15 +721,17 @@ test \"record updates\":
     assert c.nonce == 7
     assert c.balance == 250
     -- Also test record update on a RawData script parameter!
-    assert holds(check_deposit(a, 50, 150))
-    assert not holds(check_deposit(a, 50, 999))
+    check_deposit(a, 50, 150)
+
+test \"record updates rejects check_deposit(a, 50, 999)\" fail:
+    let a = Account { owner: #aa01, balance: 100, nonce: 1 }
+    check_deposit(a, 50, 999)
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
-test "list patterns ([], [a, b], [h, ..t]) and nested patterns in match, let?, and CPS" {
+test "list patterns ([], [a, b], [h, ..t]) and nested patterns in match and let?" {
     let src = "
 type Inner:
     Val(n: Int)
@@ -788,15 +769,18 @@ test \"list and nested patterns\":
     assert unwrap_nested(Option::Some(Inner::Empty)) == -1
     assert unwrap_nested(Option::None) == -2
 
-    -- Nested `let?` pattern inside CPS `holds`!
-    assert holds(unwrap_nested(Option::Some(Inner::Val(5))) == 5)
-    assert holds(require_two([1, 2]))
-    assert not holds(require_two([1]))
-    assert not holds(require_two([]))
+    -- Nested `let?` pattern
+    assert unwrap_nested(Option::Some(Inner::Val(5))) == 5
+    let _ = require_two([1, 2])
+
+test \"list and nested patterns rejects require_two([1])\" fail:
+    let _ = require_two([1])
+
+test \"list and nested patterns rejects require_two([])\" fail:
+    let _ = require_two([])
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "multi-module pub import re-export traversal and privacy enforcement" {
@@ -835,8 +819,7 @@ test \"pub import traversal\":
     units.push(SourceUnit { module_path: "~", src: root_mod })
 
     let results = run_sources_tests(units, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 
     // Private item `secret` MUST NOT be importable from `~/leaf`
     let bad_root = "import ~/leaf.{ secret }\ntest \"x\":\n  assert secret(1) == 2\n"
@@ -887,23 +870,69 @@ test \"cardano ScriptContext end-to-end\":
     )
     let good_tx = mock.tx() { outputs: [pay_out], signatories: [owner] }
     let good_ctx = mock.spend_ctx(good_tx, data.to_data(datum), data.int(0))
-    assert holds(spend_check(good_ctx))
+    spend_check(good_ctx)
 
     -- Unsigned fails
     let bad_tx = good_tx { signatories: [other] }
     let bad_ctx = mock.spend_ctx(bad_tx, data.to_data(datum), data.int(0))
-    assert not holds(spend_check(bad_ctx))
 
     -- Minting ScriptInfo fails Spending match
     let mint_ctx = mock.mint_ctx(good_tx, cardano::PolicyId(#cc03), data.int(0))
-    assert not holds(spend_check(mint_ctx))
+
+test \"cardano ScriptContext end-to-end rejects spend_check(bad_ctx)\" fail:
+    let owner = PubKeyHash(#aa01)
+    let other = PubKeyHash(#bb02)
+    let datum = SpendDatum { owner: owner, min_lovelace: 2_000_000 }
+    let pay_out = mock.output(
+        cardano.address.from_pub_key(owner),
+        assets.lovelace(2_500_000),
+    )
+    let good_tx = mock.tx() { outputs: [pay_out], signatories: [owner] }
+    let bad_tx = good_tx { signatories: [other] }
+    let bad_ctx = mock.spend_ctx(bad_tx, data.to_data(datum), data.int(0))
+    spend_check(bad_ctx)
+
+test \"cardano ScriptContext end-to-end rejects spend_check(mint_ctx)\" fail:
+    let owner = PubKeyHash(#aa01)
+    let pay_out = mock.output(
+        cardano.address.from_pub_key(owner),
+        assets.lovelace(2_500_000),
+    )
+    let good_tx = mock.tx() { outputs: [pay_out], signatories: [owner] }
+    let mint_ctx = mock.mint_ctx(good_tx, cardano::PolicyId(#cc03), data.int(0))
+    spend_check(mint_ctx)
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "typed Map<K, V> and Conway cardano/certificate + cardano/governance ScriptContext" {
+    let aborting = aborts("
+    let admin = PubKeyHash(#aa01)
+    let drep_cred = DRepCredential(Credential::Script(ScriptHash(#cc03)))
+    let voter = Voter::DRep(drep_cred)
+    let action_id = GovernanceActionId { tx_id: TxId(#deadbeef), action_index: 0 }
+    let inner_yes = map.insert(action_id, Vote::Yes, map.empty())
+    let inner_no = map.insert(action_id, Vote::No, map.empty())
+    let votes_yes = map.insert(voter, inner_yes, map.empty())
+    let votes_no = map.insert(voter, inner_no, map.empty())
+    let vote_tx = mock.tx() { votes: votes_yes, signatories: [admin] }
+    let no_tx = vote_tx { votes: votes_no }
+    let missing_tx = vote_tx { votes: map.empty() }
+    let cred = Credential::PubKey(admin)
+    let deleg_cert = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::Registered(drep_cred)))
+    let cert_tx = mock.tx() { certificates: [deleg_cert], signatories: [admin] }
+    let bad_cert = Certificate::UpdateDRep(drep_cred)
+    let other = PubKeyHash(#bb02)
+    let wdrls = map.insert(cred, 5_000_000, map.empty())
+    let rew_tx = mock.tx() { withdrawals: wdrls, signatories: [admin] }
+    let bad_sig_rew = rew_tx { signatories: [other] }
+", [
+        "gov_guard(admin, action_id, mock.vote_ctx(no_tx, voter, data.int(0)))",
+        "gov_guard(admin, action_id, mock.vote_ctx(missing_tx, voter, data.int(0)))",
+        "gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, bad_cert, data.int(0)))",
+        "gov_guard(admin, action_id, mock.reward_ctx(bad_sig_rew, cred, data.int(0)))",
+    ])
     let src = "
 import (
     cardano/address.{Credential, PubKeyHash, ScriptHash},
@@ -959,26 +988,22 @@ test \"Conway voting, certifying, rewarding, and proposing scripts\":
     let votes_yes = map.insert(voter, inner_yes, map.empty())
     let votes_no = map.insert(voter, inner_no, map.empty())
     let vote_tx = mock.tx() { votes: votes_yes, signatories: [admin] }
-    assert holds(gov_guard(admin, action_id, mock.vote_ctx(vote_tx, voter, data.int(0))))
+    gov_guard(admin, action_id, mock.vote_ctx(vote_tx, voter, data.int(0)))
     let no_tx = vote_tx { votes: votes_no }
-    assert not holds(gov_guard(admin, action_id, mock.vote_ctx(no_tx, voter, data.int(0))))
     let missing_tx = vote_tx { votes: map.empty() }
-    assert not holds(gov_guard(admin, action_id, mock.vote_ctx(missing_tx, voter, data.int(0))))
 
     -- 2. Certifying with typed Certificate & Delegatee & DRep
     let cred = Credential::PubKey(admin)
     let deleg_cert = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::Registered(drep_cred)))
     let cert_tx = mock.tx() { certificates: [deleg_cert], signatories: [admin] }
-    assert holds(gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, deleg_cert, data.int(0))))
+    gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, deleg_cert, data.int(0)))
     let bad_cert = Certificate::UpdateDRep(drep_cred)
-    assert not holds(gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, bad_cert, data.int(0))))
 
     -- 3. Rewarding with typed Map<Credential, Int>
     let wdrls = map.insert(cred, 5_000_000, map.empty())
     let rew_tx = mock.tx() { withdrawals: wdrls, signatories: [admin] }
-    assert holds(gov_guard(admin, action_id, mock.reward_ctx(rew_tx, cred, data.int(0))))
+    gov_guard(admin, action_id, mock.reward_ctx(rew_tx, cred, data.int(0)))
     let bad_sig_rew = rew_tx { signatories: [other] }
-    assert not holds(gov_guard(admin, action_id, mock.reward_ctx(bad_sig_rew, cred, data.int(0))))
 
     -- 4. Proposing with typed ProposalProcedure & GovernanceAction::TreasuryWithdrawals
     let prop = ProposalProcedure {
@@ -987,11 +1012,10 @@ test \"Conway voting, certifying, rewarding, and proposing scripts\":
         governance_action: GovernanceAction::TreasuryWithdrawals(wdrls, Option::None),
     }
     let prop_tx = mock.tx() { proposal_procedures: [prop], signatories: [admin] }
-    assert holds(gov_guard(admin, action_id, mock.propose_ctx(prop_tx, 0, prop, data.int(0))))
-"
+    gov_guard(admin, action_id, mock.propose_ctx(prop_tx, 0, prop, data.int(0)))
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 priv fn diag_contains(haystack: str, needle: str) -> bool {
@@ -1162,7 +1186,7 @@ test "biopsy_enriched_lexer_and_parser_diagnostics" {
     assert(diag_contains(arity_out, "expected 2 argument(s)"))
 }
 
-test "untrusted record let? validates tag, exact arity, layout, and Data kind in direct and CPS modes" {
+test "untrusted record let? validates tag, exact arity, layout, and Data kind" {
     let clean_src = "type PairRec:
     a: Int
     b: Int
@@ -1189,7 +1213,7 @@ script check_wrap(raw: Data):
     assert w.v == 7
 "
 
-    // Direct-mode evaluation on the compiled UPLC scripts (outside CPS!)
+    // Direct-mode evaluation on the compiled UPLC scripts
     let arts = compile_source_scripts(clean_src, CodegenOpts.release_balanced())?
     assert(arts.len() == 3u64)
 
@@ -1273,8 +1297,21 @@ script check_wrap(raw: Data):
     awb_args.push(uplc.Val.from_data(aw_bad.mk_data_bytes(awb)))
     assert(!eval_flat_script(arts[2].flat_bytes, mut aw_bad, awb_args).passed)
 
-    // CPS tests via run_source_tests (using block syntax in Nash)
-    let cps_src = "import data
+    // Tests via run_source_tests (using block syntax in Nash)
+    let aborting = aborts("
+    let bad_tag = data.constr(1, [data.int(1), data.int(2)])
+    let missing_f = data.constr(0, [data.int(1)])
+    let extra_f = data.constr(0, [data.int(1), data.int(2), data.int(3)])
+    let good = data.constr(0, [data.int(1), data.int(2)])
+", [
+        "decode_pair(bad_tag)", "decode_pair(missing_f)", "decode_pair(extra_f)", "decode_pair(data.int(42))",
+        "decode_pair(data.bytes(#00))", "decode_list_rec(data.list([data.int(1)]))",
+        "decode_list_rec(data.list([data.int(1), data.int(2), data.int(3)]))", "decode_list_rec(good)",
+        "decode_wrap(data.bytes(#00))", "decode_int(data.bytes(#00))", "decode_bytes(data.int(42))",
+        "decode_str(data.bytes(#ff))", "decode_val(data.int(1))", "decode_bool(data.constr(2, []))",
+        "decode_bool(data.constr(0, [data.int(1)]))",
+    ])
+    let run_src = "import data
 
 type PairRec:
     a: Int
@@ -1321,58 +1358,33 @@ fn? decode_bool(raw: Data) -> Bool:
     let? b: Bool = raw
     b
 
-test \"cps let? rejects wrong kind, wrong tag, missing, and extra fields\":
+test \"untrusted record\":
     let good = data.constr(0, [data.int(1), data.int(2)])
     let bad_tag = data.constr(1, [data.int(1), data.int(2)])
     let missing_f = data.constr(0, [data.int(1)])
     let extra_f = data.constr(0, [data.int(1), data.int(2), data.int(3)])
 
-    assert holds(decode_pair(good))
-    assert not holds(decode_pair(bad_tag))
-    assert not holds(decode_pair(missing_f))
-    assert not holds(decode_pair(extra_f))
-    assert not holds(decode_pair(data.int(42)))
-    assert not holds(decode_pair(data.bytes(#00)))
-    match opt(decode_pair(extra_f)):
-        Option::Some(_) ->
-            assert false
-        Option::None ->
-            assert true
-    match opt(decode_pair(good)):
-        Option::Some(v) ->
-            assert v == 1
-        Option::None ->
-            assert false
+    let _ = decode_pair(good)
+    assert decode_pair(good) == 1
 
-    assert holds(decode_list_rec(data.list([data.int(1), data.int(2)])))
-    assert not holds(decode_list_rec(data.list([data.int(1)])))
-    assert not holds(decode_list_rec(data.list([data.int(1), data.int(2), data.int(3)])))
-    assert not holds(decode_list_rec(good))
+    let _ = decode_list_rec(data.list([data.int(1), data.int(2)]))
 
-    assert holds(decode_wrap(data.int(7)))
-    assert not holds(decode_wrap(data.bytes(#00)))
+    let _ = decode_wrap(data.int(7))
 
-    assert not holds(decode_int(data.bytes(#00)))
-    match opt(decode_int(data.bytes(#00))):
-        Option::Some(_) ->
-            assert false
-        Option::None ->
-            assert true
-    assert holds(decode_int(data.int(9)))
-    assert not holds(decode_bytes(data.int(42)))
-    assert not holds(decode_str(data.bytes(#ff)))
-    assert holds(decode_str(data.bytes(#6869)))
-    assert not holds(decode_val(data.int(1)))
-    assert not holds(decode_bool(data.constr(2, [])))
-    assert not holds(decode_bool(data.constr(0, [data.int(1)])))
-    assert holds(decode_bool(data.constr(1, [])))
-"
-    let results = run_source_tests(cps_src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    let _ = decode_int(data.int(9))
+    let _ = decode_str(data.bytes(#6869))
+    let _ = decode_bool(data.constr(1, []))
+${aborting}"
+    let results = run_source_tests(run_src, CodegenOpts.release_balanced())?
+    assert_all_passed(results)
 }
 
-test "untrusted enum let? validates tag range and exact variant arity in direct and CPS modes" {
+test "untrusted enum let? validates tag range and exact variant arity" {
+    let aborting = aborts("", [
+        "decode_action(data.constr(3, []))", "decode_action(data.constr(0, []))",
+        "decode_action(data.constr(0, [data.int(1), data.int(2)]))", "decode_action(data.constr(1, [data.int(1)]))",
+        "decode_action(data.constr(2, [data.int(1)]))", "decode_action(data.int(0))",
+    ])
     let src = "import data
 
 type Action:
@@ -1394,25 +1406,13 @@ fn? decode_action(raw: Data) -> Action:
     let? act: Action = raw
     act
 
-test \"enum cps validation\":
-    assert holds(decode_action(data.constr(0, [data.int(10)])))
-    assert holds(decode_action(data.constr(1, [])))
-    assert holds(decode_action(data.constr(2, [data.int(1), data.bytes(#aa)])))
-    assert not holds(decode_action(data.constr(3, [])))
-    assert not holds(decode_action(data.constr(0, [])))
-    assert not holds(decode_action(data.constr(0, [data.int(1), data.int(2)])))
-    assert not holds(decode_action(data.constr(1, [data.int(1)])))
-    assert not holds(decode_action(data.constr(2, [data.int(1)])))
-    assert not holds(decode_action(data.int(0)))
-    match opt(decode_action(data.constr(3, []))):
-        Option::Some(_) ->
-            assert false
-        Option::None ->
-            assert true
-"
+test \"untrusted enum\":
+    let _ = decode_action(data.constr(0, [data.int(10)]))
+    let _ = decode_action(data.constr(1, []))
+    let _ = decode_action(data.constr(2, [data.int(1), data.bytes(#aa)]))
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 
     let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
     assert(arts.len() == 1u64)
@@ -1598,6 +1598,57 @@ test "let* and data.is_valid(d) recursively validate unread fields, nested struc
     }
 
     // 2. End-to-end `let*` (single-pass deep validation) + pure `data.is_valid(d) -> Bool`
+    let aborting = aborts("
+    let bad_unread = data.constr(0, [
+        data.int(1),
+        data.bytes(#beef),
+        data.list([data.constr(0, [data.int(3), data.bytes(#aa)])]),
+        data.map([]),
+        data.constr(0, [data.int(7)]),
+        data.constr(0, [data.bytes(#6869)]),
+        data.constr(1, []),
+    ])
+    let bad_list_elem = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([data.constr(0, [data.bytes(#00), data.bytes(#aa)])]),
+        data.map([]),
+        data.constr(0, [data.int(7)]),
+        data.constr(1, []),
+        data.constr(0, []),
+    ])
+    let bad_enum_field = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(0, [data.bytes(#00)]),
+        data.constr(1, []),
+        data.constr(0, []),
+    ])
+    let bad_utf8_note = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(1, []),
+        data.constr(0, [data.bytes(#ff)]),
+        data.constr(0, []),
+    ])
+    let bad_bool = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(1, []),
+        data.constr(1, []),
+        data.constr(2, []),
+    ])
+", [
+        "decode_strict_outer(bad_unread)", "decode_strict_outer(bad_list_elem)", "decode_strict_outer(bad_enum_field)",
+        "decode_strict_outer(bad_utf8_note)", "decode_strict_outer(bad_bool)", "decode_strict_val(data.int(1))",
+        "decode_strict_opt_outer(Option::Some(bad_unread))",
+    ])
     let src = "import data
 
 type Inner:
@@ -1648,7 +1699,7 @@ fn? decode_strict_val(raw: Data) -> Value:
     let* v: Value = raw
     v
 
-test \"let* CPS and pure data.is_valid\":
+test \"let* and data.is_valid\":
     let valid_outer = data.constr(0, [
         data.int(1),
         data.int(99),
@@ -1703,17 +1754,10 @@ test \"let* CPS and pure data.is_valid\":
         data.constr(1, []),
         data.constr(2, []),
     ])
-    assert holds(decode_strict_outer(valid_outer))
-    assert not holds(decode_strict_outer(bad_unread))
-    assert not holds(decode_strict_outer(bad_list_elem))
-    assert not holds(decode_strict_outer(bad_enum_field))
-    assert not holds(decode_strict_outer(bad_utf8_note))
-    assert not holds(decode_strict_outer(bad_bool))
-    assert not holds(decode_strict_val(data.int(1)))
+    let _ = decode_strict_outer(valid_outer)
 
     -- Nested `let* Option::Some(d: Outer)`
-    assert holds(decode_strict_opt_outer(Option::Some(valid_outer)))
-    assert not holds(decode_strict_opt_outer(Option::Some(bad_unread)))
+    let _ = decode_strict_opt_outer(Option::Some(valid_outer))
 
     -- Pure total `data.is_valid(d) -> Bool` (composable in `fn`, `assert`, `not`, `if`)
     let! ok_o: Outer = valid_outer
@@ -1722,10 +1766,9 @@ test \"let* CPS and pure data.is_valid\":
     assert is_outer_valid(ok_o)
     assert not is_outer_valid(bad_o)
     assert not data.is_valid(bad_u8)
-"
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 
     let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
     assert(arts.len() == 3u64)
@@ -1872,7 +1915,7 @@ test \"ensure_data, equality, and RecordUpdate across @list, @map, @transparent,
 
     let mr = MapRec { a: 7, b: #cafe }
     let mr_d = data.to_data(mr)
-    let expected_map = map.empty() |> map.insert(#62, data.bytes(#cafe)) |> map.insert(#61, data.int(7))
+    let expected_map = map.empty() |> map.insert(#61, data.int(7)) |> map.insert(#62, data.bytes(#cafe))
     assert mr_d == data.to_data(expected_map)
 
     let wr = WrapInt { v: 42 }
@@ -1895,7 +1938,7 @@ test \"ensure_data, equality, and RecordUpdate across @list, @map, @transparent,
     assert wr_raw == wr
 
     -- 3. Out-of-order @map keys decode, project, and canonicalize on RecordUpdate
-    let rev_map = map.empty() |> map.insert(#61, data.int(7)) |> map.insert(#62, data.bytes(#cafe))
+    let rev_map = map.empty() |> map.insert(#62, data.bytes(#cafe)) |> map.insert(#61, data.int(7))
     let? mr_rev: MapRec = data.to_data(rev_map)
     assert mr_rev.a == 7
     assert mr_rev.b == #cafe
@@ -1924,8 +1967,7 @@ test \"ensure_data, equality, and RecordUpdate across @list, @map, @transparent,
     assert data.to_data(box_upd) == data.constr(0, [lr_d, data.int(2)])
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "@map let?, let!, let*, and data.is_valid validation" {
@@ -2046,8 +2088,16 @@ script is_valid_meta(raw: Data):
     args5p.push(uplc.Val.from_data(a5_pred.mk_data_map(kv5p)))
     assert(!eval_flat_script(arts[3].flat_bytes, mut a5_pred, args5p).passed)
 
-    // 6. CPS holds/opt on @map let?, let!, let*, and pure data.is_valid
-    let cps_src = "import (
+    // 6. @map let?, let!, let*, and pure data.is_valid
+    let aborting = aborts("
+    let missing = data.to_data(map.empty() |> map.insert(#61, data.int(3)))
+    let extra = data.to_data(map.empty() |> map.insert(#63, data.int(0)) |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
+    let bad_unread = data.to_data(map.empty() |> map.insert(#62, data.int(999)) |> map.insert(#61, data.int(3)))
+", [
+        "decode_meta(missing)", "decode_meta(extra)", "decode_meta(data.int(1))",
+        "decode_meta(data.list([data.int(3), data.bytes(#aa)]))", "decode_meta_strict(bad_unread)",
+    ])
+    let run_src = "import (
     data,
     map,
 )
@@ -2069,32 +2119,21 @@ fn? decode_meta_trusted_check(raw: Data) -> Bool:
     let! m: Meta = raw
     data.is_valid(m)
 
-test \"@map cps holds and opt\":
+test \"@map decoding\":
     let good = data.to_data(map.empty() |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
     let missing = data.to_data(map.empty() |> map.insert(#61, data.int(3)))
     let extra = data.to_data(map.empty() |> map.insert(#63, data.int(0)) |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
     let bad_unread = data.to_data(map.empty() |> map.insert(#62, data.int(999)) |> map.insert(#61, data.int(3)))
 
-    assert holds(decode_meta(good))
-    assert not holds(decode_meta(missing))
-    assert not holds(decode_meta(extra))
-    assert not holds(decode_meta(data.int(1)))
-    assert not holds(decode_meta(data.list([data.int(3), data.bytes(#aa)])))
-    assert holds(decode_meta(bad_unread))
-    assert holds(decode_meta_strict(good))
-    assert not holds(decode_meta_strict(bad_unread))
+    let _ = decode_meta(good)
+    let _ = decode_meta(bad_unread)
+    let _ = decode_meta_strict(good)
     assert decode_meta_trusted_check(good)
     assert not decode_meta_trusted_check(bad_unread)
     assert not decode_meta_trusted_check(extra)
-    match opt(decode_meta(missing)):
-        Option::Some(_) ->
-            assert false
-        Option::None ->
-            assert true
-"
-    let results = run_source_tests(cps_src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+${aborting}"
+    let results = run_source_tests(run_src, CodegenOpts.release_balanced())?
+    assert_all_passed(results)
 }
 
 test "layout attributes validate in typecheck and work end-to-end with fuzzing and shrinking" {
@@ -2234,11 +2273,48 @@ test \"first-class and partial-app stdlib\":
     assert list.filter(option.is_some, opts) == [Option::Some(-4), Option::Some(7)]
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
-test "failable stdlib calls, pipes, binary ops, and nested args are CPS-safe" {
+test "failable stdlib calls, pipes, binary ops, and nested args abort on bad input" {
+    let aborting = aborts("
+    let empty_ints: List<Int> = []
+    let raw_empty_d = data.list([])
+    let? raw_empty: List<Item> = raw_empty_d
+    let arr = array.from_list([10, 20, 30])
+    let d_bs = data.bytes(#aa)
+    let d_int = data.int(7)
+    let m = map.empty() |> map.insert(#aa, 11)
+    let bad_pol = #000000000000000000000000000000000000000000000000000000000000000000
+    let v_pos = value.coin(#\"\", #\"\", 10)
+    let v_neg = value.coin(#\"\", #\"\", -5)
+    let two62 = 4611686018427387904
+    let two126 = two62 * two62 * 4
+    let v_big = value.coin(#\"\", #\"\", two126)
+    let v_min128 = value.coin(#\"\", #\"\", -2 * two126)
+    let none_i: Option<Int> = Option::None
+    let raw_none_d = data.constr(1, [])
+    let? raw_none: Option<Int> = raw_none_d
+", [
+        "list.head(empty_ints)", "list.tail(empty_ints)", "empty_ints |> list.head", "list.head(list.tail([1]))",
+        "check_raw_list_head(raw_empty)", "list.tail(raw_empty)", "array.index(-1, arr)", "array.index(3, arr)",
+        "arr |> array.index(5)", "array.multi_index([0, 3], arr)", "array.multi_index([-1], arr)", "int.div(10, 0)",
+        "int.mod(10, 0)", "int.quot(10, 0)", "int.rem(10, 0)", "10 / 0", "10 % 0", "10 / 0 == 0", "10 % 0 == 0",
+        "10 |> int.div(_, 0)", "div_zero_in_let()", "int.exp_mod(2, 5, 0)", "int.exp_mod(2, 5, -3)",
+        "int.exp_mod(0, -1, 5)", "int.exp_mod(2, -1, 4)", "int.to_bytes_be(1, 256)", "int.to_bytes_be(0, -1)",
+        "int.to_bytes_be(-1, 1)", "int.to_bytes_be(8193, 1)", "bytes.cons(-1, #42)", "bytes.cons(256, #42)",
+        "bytes.index(-1, #aabb)", "bytes.index(2, #aabb)", "bits.read_bit(8, #01)", "bits.read_bit(-1, #01)",
+        "bits.write_bits([8], true, #00)", "bits.replicate(-1, 0)", "bits.replicate(8193, 0)",
+        "bits.replicate(1, 256)", "bytes.to_utf8(#ff)", "string.from_bytes(#ff)", "d_bs |> data.un_int",
+        "d_int |> data.un_bytes", "d_int |> data.un_list", "d_int |> data.un_map", "d_int |> data.un_constr",
+        "d_int |> map.from_data", "m |> map.get(#bb)", "int.div(10, data.un_int(data.int(0)))",
+        "int.div(10, data.un_int(data.bytes(#00)))", "value.coin(bad_pol, #\"\", 1)",
+        "value.insert(bad_pol, #\"\", 5, value.empty())", "value.from_data(data.int(99))",
+        "value.contains(v_pos, v_neg)", "v_pos >= v_neg", "value.scale(2, v_big)", "value.union(v_big, v_big)",
+        "value.sub(v_min128, v_big)", "value.sub(value.empty(), v_min128)", "crypto.verify_ed25519(#00, #01, #02)",
+        "crypto.verify_ecdsa_secp256k1(#00, #01, #02)", "crypto.verify_schnorr_secp256k1(#00, #01, #02)",
+        "g1.uncompress(#00)", "g2.uncompress(#00)", "option.unwrap(none_i)", "option.unwrap(raw_none)",
+    ])
     let src = "import (
     array,
     bytes,
@@ -2267,83 +2343,42 @@ fn? div_zero_in_let() -> Int:
     let q = 10 / 0
     q
 
-test \"cps guards across failable stdlib\":
+test \"failable stdlib\":
     -- list.head / list.tail (native + RawData)
     let empty_ints: List<Int> = []
-    assert not holds(list.head(empty_ints))
-    assert not holds(list.tail(empty_ints))
-    assert holds([1, 2] |> list.head)
-    assert not holds(empty_ints |> list.head)
-    assert opt(list.head(list.tail([1]))) == Option::None
-    assert opt(list.head(list.tail([1, 2]))) == Option::Some(2)
+    let _ = [1, 2] |> list.head
+    assert list.head(list.tail([1, 2])) == 2
     let raw_items_d = data.list([data.constr(0, [data.int(9)])])
     let? raw_items: List<Item> = raw_items_d
-    assert holds(check_raw_list_head(raw_items))
+    let _ = check_raw_list_head(raw_items)
     let raw_empty_d = data.list([])
     let? raw_empty: List<Item> = raw_empty_d
-    assert not holds(check_raw_list_head(raw_empty))
-    assert opt(list.tail(raw_items)) == Option::Some([])
-    assert opt(list.tail(raw_empty)) == Option::None
+    assert list.tail(raw_items) == []
 
     -- array.index / array.multi_index
     let arr = array.from_list([10, 20, 30])
-    assert opt(array.index(1, arr)) == Option::Some(20)
-    assert opt(array.index(-1, arr)) == Option::None
-    assert opt(array.index(3, arr)) == Option::None
-    assert not holds(arr |> array.index(5))
-    assert opt(array.multi_index([2, 0], arr)) == Option::Some([30, 10])
-    assert opt(array.multi_index([0, 3], arr)) == Option::None
-    assert opt(array.multi_index([-1], arr)) == Option::None
+    assert array.index(1, arr) == 20
+    assert array.multi_index([2, 0], arr) == [30, 10]
 
     -- int div / mod / quot / rem + / and % + exp_mod
-    assert opt(int.div(10, 3)) == Option::Some(3)
-    assert opt(int.div(10, 0)) == Option::None
-    assert opt(int.mod(10, 0)) == Option::None
-    assert opt(int.quot(10, 0)) == Option::None
-    assert opt(int.rem(10, 0)) == Option::None
-    assert not holds(10 / 0)
-    assert not holds(10 % 0)
-    assert not holds(10 / 0 == 0)
-    assert not holds(10 % 0 == 0)
-    assert opt(10 |> int.div(_, 0)) == Option::None
-    assert opt(10 |> int.div(_, 2)) == Option::Some(5)
+    assert int.div(10, 3) == 3
+    assert (10 |> int.div(_, 2)) == 5
     let z = 0
-    assert holds(z == 0 or 10 / z > 1)
-    assert opt(z != 0 and 10 / z > 1) == Option::Some(false)
-    assert opt(div_zero_in_let()) == Option::None
-    assert opt(int.exp_mod(2, 5, 13)) == Option::Some(6)
-    assert opt(int.exp_mod(2, 5, 0)) == Option::None
-    assert opt(int.exp_mod(2, 5, -3)) == Option::None
-    assert opt(int.exp_mod(999, 999, 1)) == Option::Some(0)
-    assert opt(int.exp_mod(0, -1, 5)) == Option::None
-    assert opt(int.exp_mod(2, -1, 4)) == Option::None
-    assert opt(int.exp_mod(3, -1, 10)) == Option::Some(7)
+    assert z == 0 or 10 / z > 1
+    assert (z != 0 and 10 / z > 1) == false
+    assert int.exp_mod(2, 5, 13) == 6
+    assert int.exp_mod(999, 999, 1) == 0
+    assert int.exp_mod(3, -1, 10) == 7
 
     -- int.to_bytes_be / bytes / bits / utf8
-    assert opt(int.to_bytes_be(2, 258)) == Option::Some(#0102)
-    assert opt(int.to_bytes_be(1, 256)) == Option::None
-    assert opt(int.to_bytes_be(0, -1)) == Option::None
-    assert opt(int.to_bytes_be(-1, 1)) == Option::None
-    assert opt(int.to_bytes_be(8193, 1)) == Option::None
-    assert opt(int.to_bytes_le(2, 258)) == Option::Some(#0201)
-    assert opt(bytes.cons(65, #42)) == Option::Some(#4142)
-    assert opt(bytes.cons(-1, #42)) == Option::None
-    assert opt(bytes.cons(256, #42)) == Option::None
-    assert opt(bytes.index(1, #aabb)) == Option::Some(187)
-    assert opt(bytes.index(-1, #aabb)) == Option::None
-    assert opt(bytes.index(2, #aabb)) == Option::None
-    assert opt(bits.read_bit(0, #01)) == Option::Some(true)
-    assert opt(bits.read_bit(8, #01)) == Option::None
-    assert opt(bits.read_bit(-1, #01)) == Option::None
-    assert opt(bits.write_bits([0, 7], true, #00)) == Option::Some(#81)
-    assert opt(bits.write_bits([8], true, #00)) == Option::None
-    assert opt(bits.replicate(3, 170)) == Option::Some(#aaaaaa)
-    assert opt(bits.replicate(-1, 0)) == Option::None
-    assert opt(bits.replicate(8193, 0)) == Option::None
-    assert opt(bits.replicate(1, 256)) == Option::None
-    assert opt(bytes.to_utf8(#6869)) == Option::Some(\"hi\")
-    assert opt(bytes.to_utf8(#ff)) == Option::None
-    assert opt(string.from_bytes(#ff)) == Option::None
+    assert int.to_bytes_be(2, 258) == #0102
+    assert int.to_bytes_le(2, 258) == #0201
+    assert bytes.cons(65, #42) == #4142
+    assert bytes.index(1, #aabb) == 187
+    assert bits.read_bit(0, #01) == true
+    assert bits.write_bits([0, 7], true, #00) == #81
+    assert bits.replicate(3, 170) == #aaaaaa
+    assert bytes.to_utf8(#6869) == \"hi\"
 
     -- data.* / map.*
     let d_int = data.int(7)
@@ -2351,74 +2386,46 @@ test \"cps guards across failable stdlib\":
     let d_ls = data.list([data.int(1)])
     let d_mp = data.map([])
     let d_cn = data.constr(0, [data.int(5)])
-    assert opt(d_int |> data.un_int) == Option::Some(7)
-    assert opt(d_bs |> data.un_int) == Option::None
-    assert opt(d_bs |> data.un_bytes) == Option::Some(#aa)
-    assert opt(d_int |> data.un_bytes) == Option::None
-    assert opt(d_ls |> data.un_list) == Option::Some([data.int(1)])
-    assert opt(d_int |> data.un_list) == Option::None
-    assert holds(d_mp |> data.un_map)
-    assert not holds(d_int |> data.un_map)
-    assert holds(d_cn |> data.un_constr)
-    assert not holds(d_int |> data.un_constr)
-    assert holds(d_mp |> map.from_data)
-    assert not holds(d_int |> map.from_data)
+    assert (d_int |> data.un_int) == 7
+    assert (d_bs |> data.un_bytes) == #aa
+    assert (d_ls |> data.un_list) == [data.int(1)]
+    let _ = d_mp |> data.un_map
+    let _ = d_cn |> data.un_constr
+    let _ = d_mp |> map.from_data
     let m = map.empty() |> map.insert(#aa, 11)
-    assert opt(m |> map.get(#aa)) == Option::Some(11)
-    assert opt(m |> map.get(#bb)) == Option::None
+    assert (m |> map.get(#aa)) == 11
 
-    -- Nested failable arguments
-    assert not holds(int.div(10, data.un_int(data.int(0))))
-    assert opt(int.div(10, data.un_int(data.int(2)))) == Option::Some(5)
-    assert opt(int.div(10, data.un_int(data.bytes(#00)))) == Option::None
+    assert int.div(10, data.un_int(data.int(2))) == 5
 
     -- value.*
     let bad_pol = #000000000000000000000000000000000000000000000000000000000000000000
-    assert opt(value.coin(bad_pol, #\"\", 1)) == Option::None
-    assert opt(value.coin(bad_pol, #\"\", 0)) == Option::Some(value.empty())
-    assert opt(value.insert(bad_pol, #\"\", 5, value.empty())) == Option::None
-    assert holds(value.from_data(data.to_data(value.coin(#\"\", #\"\", 10))))
-    assert not holds(value.from_data(data.int(99)))
+    assert value.coin(bad_pol, #\"\", 0) == value.empty()
+    let _ = value.from_data(data.to_data(value.coin(#\"\", #\"\", 10)))
     let v_pos = value.coin(#\"\", #\"\", 10)
     let v_neg = value.coin(#\"\", #\"\", -5)
-    assert opt(value.contains(v_pos, value.coin(#\"\", #\"\", 5))) == Option::Some(true)
-    assert opt(value.contains(v_pos, v_neg)) == Option::None
-    assert not holds(v_pos >= v_neg)
+    assert value.contains(v_pos, value.coin(#\"\", #\"\", 5)) == true
     let two62 = 4611686018427387904
     let two126 = two62 * two62 * 4
     let v_big = value.coin(#\"\", #\"\", two126)
     let v_min128 = value.coin(#\"\", #\"\", -2 * two126)
-    assert opt(value.scale(2, v_big)) == Option::None
-    assert opt(value.scale(1, v_big)) == Option::Some(v_big)
-    assert opt(value.union(v_big, v_big)) == Option::None
-    assert opt(value.sub(v_min128, v_big)) == Option::None
-    assert opt(value.sub(value.empty(), v_min128)) == Option::None
-    assert opt(value.sub(v_pos, value.coin(#\"\", #\"\", 3))) == Option::Some(value.coin(#\"\", #\"\", 7))
-    assert holds(value.keep_policies([#\"\"], v_pos))
-    assert holds(value.drop_policies([#\"\"], v_pos))
+    assert value.scale(1, v_big) == v_big
+    assert value.sub(v_pos, value.coin(#\"\", #\"\", 3)) == value.coin(#\"\", #\"\", 7)
+    let _ = value.keep_policies([#\"\"], v_pos)
+    let _ = value.drop_policies([#\"\"], v_pos)
 
-    -- crypto & BLS length preconditions
-    assert not holds(crypto.verify_ed25519(#00, #01, #02))
-    assert not holds(crypto.verify_ecdsa_secp256k1(#00, #01, #02))
-    assert not holds(crypto.verify_schnorr_secp256k1(#00, #01, #02))
-    assert not holds(g1.uncompress(#00))
-    assert not holds(g2.uncompress(#00))
 
-    -- option.unwrap in CPS (Native + RawData)
+    -- option.unwrap (Native + RawData)
     let none_i: Option<Int> = Option::None
-    assert not holds(option.unwrap(none_i))
-    assert opt(option.unwrap(Option::Some(7))) == Option::Some(7)
+    assert option.unwrap(Option::Some(7)) == 7
     let raw_some_d = data.constr(0, [data.int(19)])
     let raw_none_d = data.constr(1, [])
     let? raw_some: Option<Int> = raw_some_d
     let? raw_none: Option<Int> = raw_none_d
-    assert opt(option.unwrap(raw_some)) == Option::Some(19)
-    assert opt(option.unwrap(raw_none)) == Option::None
+    assert option.unwrap(raw_some) == 19
     let _ = mock.tx()
-"
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "bundled option stdlib works on both Native SOP and RawData Option values" {
@@ -2499,8 +2506,7 @@ test \"option module native and raw\":
     assert (rn |> option.unwrap_or(0, _)) == 0
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 }
 
 test "generic user types: records, enums, layouts, Data codecs, let*, data.is_valid, and fuzzing" {
@@ -2531,6 +2537,12 @@ test "generic user types: records, enums, layouts, Data codecs, let*, data.is_va
     assert(mm_code == "nash::type::mismatch")
 
     // 2. End-to-end generic records, enums, layouts, recursive generics, distinct generics, let*, and data.is_valid
+    let aborting = aborts("
+    let bad_tree = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.bytes(#ff)])])
+", [
+        "strict_result(data.constr(0, [data.bytes(#00)]))", "strict_result(data.constr(1, [data.int(5)]))",
+        "strict_box_int(data.constr(0, [data.bytes(#00)]))", "strict_tree(bad_tree)",
+    ])
     let src = "import data
 
 type Box<A>:
@@ -2605,12 +2617,8 @@ test \"generic user types runtime, codecs, and validation\":
     let r_err_d = data.to_data(r_err)
     assert r_ok_d == data.constr(0, [data.int(7)])
     assert r_err_d == data.constr(1, [data.bytes(#dead)])
-    assert holds(strict_result(r_ok_d))
-    assert holds(strict_result(r_err_d))
-    -- Corrupted payload types inside generic Result<Int, Bytes> rejected by let*
-    assert not holds(strict_result(data.constr(0, [data.bytes(#00)])))
-    assert not holds(strict_result(data.constr(1, [data.int(5)])))
-    assert not holds(strict_box_int(data.constr(0, [data.bytes(#00)])))
+    let _ = strict_result(r_ok_d)
+    let _ = strict_result(r_err_d)
 
     -- Generic @list, @map, @transparent layouts
     let pb: PairBox<Int, Bytes> = PairBox { fst: 3, snd: #aa }
@@ -2638,12 +2646,10 @@ test \"generic user types runtime, codecs, and validation\":
     -- Recursive generic Tree<Int> deep validation catches corruption 2 levels deep!
     let good_tree = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.int(2)])])
     let bad_tree = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.bytes(#ff)])])
-    assert holds(strict_tree(good_tree))
-    assert not holds(strict_tree(bad_tree))
-"
+    let _ = strict_tree(good_tree)
+${aborting}"
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(results.len() == 1u64)
-    assert(results[0].passed)
+    assert_all_passed(results)
 
     // 3. Fuzzing + shrinking on generic user types
     let fuzz_src = "import data
@@ -2709,7 +2715,7 @@ test "external @author/package loading from nash.json on disk with transitive de
     std.sys.Fs.write(std.path.join(math_dir, "src/mod.nash"), std.bytes.of_str(math_mod))?
 
     std.sys.Fs.write(std.path.join(app_dir, "nash.json"), std.bytes.of_str("{\n  \"name\": \"@local/app\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\",\n  \"dependencies\": {\n    \"@acme/math\": { \"path\": \"../acme-math\" },\n    \"@acme/core\": \"../acme-core\"\n  }\n}\n"))?
-    let app_src = "import (\n    data,\n\n    @acme/core.{SCALE},\n    @acme/math.{Vec2, add_scaled},\n)\n\nscript check_vec(raw: Data):\n    let* v: Vec2<Int> = raw\n    assert add_scaled(v) == 50\n\ntest \"external transitive packages work end-to-end\":\n    let v: Vec2<Int> = Vec2 { x: 2, y: 3 }\n    assert SCALE == 10\n    assert add_scaled(v) == 50\n    assert holds(check_vec(data.to_data(v)))\n    assert not holds(check_vec(data.to_data(Vec2 { x: 1, y: 1 })))\n"
+    let app_src = "import (\n    data,\n\n    @acme/core.{SCALE},\n    @acme/math.{Vec2, add_scaled},\n)\n\nscript check_vec(raw: Data):\n    let* v: Vec2<Int> = raw\n    assert add_scaled(v) == 50\n\ntest \"external transitive packages work end-to-end\":\n    let v: Vec2<Int> = Vec2 { x: 2, y: 3 }\n    assert SCALE == 10\n    assert add_scaled(v) == 50\n    check_vec(data.to_data(v))\n\ntest \"vector with the wrong sum is rejected\" fail:\n    check_vec(data.to_data(Vec2 { x: 1, y: 1 }))\n"
     std.sys.Fs.write(std.path.join(app_dir, "src/main.nash"), std.bytes.of_str(app_src))?
 
     // 1. Load, compile, and run tests without lockfile
@@ -2721,8 +2727,7 @@ test "external @author/package loading from nash.json on disk with transitive de
     assert(arts[0].name == "check_vec")
     let t_res = run_sources_tests(units, CodegenOpts.release_balanced())?
     // Only root package's test runs — @acme/core's failing internal test is skipped!
-    assert(t_res.len() == 1u64)
-    assert(t_res[0].passed)
+    assert_all_passed(t_res)
 
     // 2. Compute exact package hash and verify valid `nash.lock` passes, tampered `nash.lock` fails
     let core_units = Vec.new<SourceUnit>()
@@ -2732,8 +2737,7 @@ test "external @author/package loading from nash.json on disk with transitive de
     std.sys.Fs.write(std.path.join(app_dir, "nash.lock"), std.bytes.of_str(good_lock))?
     let (_, locked_units) = load_project_dir(app_dir)?
     let locked_res = run_sources_tests(locked_units, CodegenOpts.release_balanced())?
-    assert(locked_res.len() == 1u64)
-    assert(locked_res[0].passed)
+    assert_all_passed(locked_res)
 
     let bad_lock = "{\n  \"packages\": {\n    \"@acme/core\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n  }\n}\n"
     std.sys.Fs.write(std.path.join(app_dir, "nash.lock"), std.bytes.of_str(bad_lock))?
@@ -2802,7 +2806,7 @@ type Item:
     id: Int
     tag: Bytes
 
-fn? list_concat_cps(a: List<Int>, b: List<Int>) -> List<Int>:
+fn? list_concat(a: List<Int>, b: List<Int>) -> List<Int>:
     let? h = list.head(a)
     [h] ++ b
 
@@ -2831,7 +2835,7 @@ test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap\":
     assert list.foldr(99, (x, acc) -> x + acc, []) == 99
     assert list.foldr(0, (it, acc) -> it.id + acc, items) == 6
 
-    -- list.concat and `++` on List<T> (including mixed Native/DataElemList and CPS)
+    -- list.concat and `++` on List<T> (including mixed Native/DataElemList)
     assert list.concat([1, 2], [3, 4]) == [1, 2, 3, 4]
     assert list.concat([], [3, 4]) == [3, 4]
     assert list.concat([1, 2], []) == [1, 2]
@@ -2842,8 +2846,7 @@ test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap\":
     let? raw_ints: List<Int> = data.list([data.int(10), data.int(20)])
     assert (raw_ints ++ [30]) == [10, 20, 30]
     assert ([5] ++ raw_ints) == [5, 10, 20]
-    assert holds(list_concat_cps([7, 8], [9]))
-    assert not holds(list_concat_cps([], [9]))
+    let _ = list_concat([7, 8], [9])
 
     -- list.zip: equal, unequal, empty, heterogeneous, and Pair<Data, Data>
     let zipped = list.zip([1, 2, 3], [#aa, #bb])
@@ -2900,19 +2903,20 @@ test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap\":
     assert data.un_int(pair.snd(dp_swapped)) == 1
     let dp_m = dp |> pair.map_fst(d -> data.int(data.un_int(d) + 5))
     assert data.un_int(pair.fst(dp_m)) == 6
+
+test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap rejects list_concat([], [9])\" fail:
+    let _ = list_concat([], [9])
 "
     let dev_res = run_source_tests(src, CodegenOpts.dev())?
-    assert(dev_res.len() == 1u64)
-    assert(dev_res[0].passed)
+    assert_all_passed(dev_res)
     let rel_res = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(rel_res.len() == 1u64)
-    assert(rel_res[0].passed)
+    assert_all_passed(rel_res)
 }
 
 
 
 
-test "milestone4: per-constraint ExBudget profiling (--profile) attributes assert, let?/let!/let*, queries, and holds(script)" {
+test "milestone4: per-constraint ExBudget profiling (--profile) attributes assert, let?/let!/let*, queries, and script calls" {
     let src = "import (
     cardano/address,
     cardano/address.{Address, PubKeyHash, ScriptHash},
@@ -2937,7 +2941,7 @@ script check_pool(ctx: ScriptContext):
     assert out.value[#\"\", #\"\"] >= trusted_d.min_fee
     assert fees >= strict_d.min_fee
 
-test \"profile passing and failing holds(script) + direct queries\":
+test \"profile script call and direct queries\":
     let p_addr = address.from_script(ScriptHash(#aa01))
     let f_addr = address.from_pub_key(PubKeyHash(#bb02))
     let d = PoolDatum { pool_addr: p_addr, min_fee: 1_000_000 }
@@ -2950,8 +2954,8 @@ test \"profile passing and failing holds(script) + direct queries\":
     let bad_tx = mock.tx() {
         outputs: [mock.output(p_addr, assets.lovelace(2_000_000))],
     }
-    assert holds(check_pool(mock.spend_ctx(ok_tx, data.to_data(d), data.int(0))))
-    assert not holds(check_pool(mock.spend_ctx(bad_tx, data.to_data(d), data.int(0))))
+    check_pool(mock.spend_ctx(ok_tx, data.to_data(d), data.int(0)))
+    check_pool(mock.spend_ctx(ok_tx, data.to_data(d), data.int(0)))
     let nums = [10, 20, 30, 40]
     let total = sum x for x in nums where x >= 20
     assert total == 90
@@ -2959,6 +2963,14 @@ test \"profile passing and failing holds(script) + direct queries\":
 
 test \"profile failing direct assert still attributes spans\":
     assert 1 + 1 == 3
+
+test \"profile rejected script call\" fail:
+    let p_addr = address.from_script(ScriptHash(#aa01))
+    let d = PoolDatum { pool_addr: p_addr, min_fee: 1_000_000 }
+    let bad_tx = mock.tx() {
+        outputs: [mock.output(p_addr, assets.lovelace(2_000_000))],
+    }
+    check_pool(mock.spend_ctx(bad_tx, data.to_data(d), data.int(0)))
 "
     let prof_opts = CodegenOpts {
         release: false,
@@ -2967,7 +2979,8 @@ test \"profile failing direct assert still attributes spans\":
         profile_constraints: true,
     }
     let prof_res = run_source_tests(src, prof_opts)?
-    assert(prof_res.len() == 2u64)
+    assert(prof_res.len() == 3u64)
+    assert(prof_res[2].passed)
     // Pass/fail semantics preserved identically under `--profile`
     assert(prof_res[0].passed)
     assert(!prof_res[1].passed)
@@ -3131,27 +3144,25 @@ script uses_ext(seller: Address, ctx: ScriptContext):
     assert(w4.is_empty())
 }
 
-test "milestone4: cost-driven listToArray hoisting lowers multi-lookup scripts, preserves DataElemList & CPS bounds, and saves ExBudget" {
+test "milestone4: cost-driven listToArray hoisting lowers multi-lookup scripts, preserves DataElemList & bounds, and saves ExBudget" {
     // 1. Verify recalibrated Plutus V4 CostModel decisions directly (post-bare-unListData-hoist comparison)
     let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
     // k == 1 never hoists
-    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
-    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: false, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: true }))
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: false }))
     // k == 2: bare unListData + guarded dropList wins under Budget & Balanced; Size hoists listToArray to avoid duplicating `< 0` + dropList
-    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
-    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true }))
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true }))
     // k == 3 direct: listToArray beats guarded dropList under Balanced & Size (saving ~1,300 Mem & fee-weighted ExUnits!)
-    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: false, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: true }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: false }))
     // Higher k (e.g. k == 5): listToArray decisively beats guarded dropList even under Budget!
-    assert(should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 5u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
-    // CPS: bare unListData + guarded dropList beats listToArray + lengthOfArray + 2-sided bounds checks
-    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: true }))
+    assert(should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 5u32, list_len_est: 12i64, is_field_proj: true }))
     // Verify real Plutus V4 cost model predicts strictly lower Mem and fee-weighted score for k == 3 on 16-element list!
     let (h_cpu, h_mem, d_cpu, d_mem) = estimate_hoist_vs_droplist(
         cm,
-        HoistCostQuery { lookup_count: 3u32, list_len_est: 16i64, is_field_proj: true, is_cps: false },
+        HoistCostQuery { lookup_count: 3u32, list_len_est: 16i64, is_field_proj: true },
     )
     assert(h_mem < d_mem)
     assert(h_cpu + h_mem * 800i64 < d_cpu + d_mem * 800i64)
@@ -3171,7 +3182,34 @@ script single_lookup(i: Int, ctx: ScriptContext):
     assert(single_arts[0].hoisted_arrays == 0u32)
     assert(single_arts[0].opt_stats.hoisted_arrays == 0u32)
 
-    // 3. Multi-lookup (`k == 3`) on `tx.outputs` (`DataElemList`) + `List<Int>` + `some ... by idx` + CPS bounds safety!
+    // 3. Multi-lookup (`k == 3`) on `tx.outputs` (`DataElemList`) + `List<Int>` + `some ... by idx` + bounds safety!
+    let aborting = aborts("
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let o0 = mock.output(addr, assets.lovelace(1_000_000))
+    let o1 = mock.output(addr, assets.lovelace(1_100_000))
+    let o2 = mock.output(addr, assets.lovelace(1_200_000))
+    let o3 = mock.output(addr, assets.lovelace(1_300_000))
+    let o4 = mock.output(addr, assets.lovelace(1_400_000))
+    let o5 = mock.output(addr, assets.lovelace(1_500_000))
+    let o6 = mock.output(addr, assets.lovelace(1_600_000))
+    let o7 = mock.output(addr, assets.lovelace(1_700_000))
+    let o8 = mock.output(addr, assets.lovelace(1_800_000))
+    let o9 = mock.output(addr, assets.lovelace(1_900_000))
+    let o10 = mock.output(addr, assets.lovelace(2_000_000))
+    let o11 = mock.output(addr, assets.lovelace(2_100_000))
+    let o12 = mock.output(addr, assets.lovelace(2_200_000))
+    let o13 = mock.output(addr, assets.lovelace(2_300_000))
+    let o14 = mock.output(addr, assets.lovelace(2_400_000))
+    let o15 = mock.output(addr, assets.lovelace(2_500_000))
+    let tx16 = mock.tx() {
+        outputs: [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15],
+    }
+    let ctx = mock.spend_ctx(tx16, data.int(0), data.int(0))
+", [
+        "three_outputs(1, 2, 99, ctx)", "three_outputs(-1, 2, 3, ctx)", "three_some_by(2, 5, 99, ctx)",
+        "three_some_by(-1, 2, 5, ctx)", "list_int_multi([10, 20, 30, 40], 1, 2, 99)",
+        "list_int_multi([10, 20, 30, 40], -1, 2, 3)",
+    ])
     let multi_src = "import (
     cardano/address,
     cardano/address.{PubKeyHash},
@@ -3201,7 +3239,7 @@ script list_int_multi(xs: List<Int>, i: Int, j: Int, k: Int):
     let c = xs[k]
     assert a + b + c == 90
 
-test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\":
+test \"hoisted DataElemList, List<Int>, some..by, and out-of-bounds safety\":
     let addr = address.from_pub_key(PubKeyHash(#aa01))
     let o0 = mock.output(addr, assets.lovelace(1_000_000))
     let o1 = mock.output(addr, assets.lovelace(1_100_000))
@@ -3223,18 +3261,11 @@ test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\"
         outputs: [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15],
     }
     let ctx = mock.spend_ctx(tx16, data.int(0), data.int(0))
-    assert holds(three_outputs(4, 9, 14, ctx))
-    assert holds(three_some_by(5, 10, 13, ctx))
-    -- CPS bounds safety: out-of-bounds positive and negative indices cleanly fail into `holds(...) == false`!
-    assert not holds(three_outputs(1, 2, 99, ctx))
-    assert not holds(three_outputs(-1, 2, 3, ctx))
-    assert not holds(three_some_by(2, 5, 99, ctx))
-    assert not holds(three_some_by(-1, 2, 5, ctx))
+    three_outputs(4, 9, 14, ctx)
+    three_some_by(5, 10, 13, ctx)
     -- Local List<Int> hoisting
-    assert holds(list_int_multi([10, 20, 30, 40], 1, 2, 3))
-    assert not holds(list_int_multi([10, 20, 30, 40], 1, 2, 99))
-    assert not holds(list_int_multi([10, 20, 30, 40], -1, 2, 3))
-"
+    list_int_multi([10, 20, 30, 40], 1, 2, 3)
+${aborting}"
     let arts_opt = compile_source_scripts(multi_src, CodegenOpts.release_balanced())?
     let arts_unopt = compile_source_scripts(multi_src, CodegenOpts.release_unoptimized())?
     assert(arts_opt.len() == 3u64)
@@ -3246,10 +3277,9 @@ test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\"
     // Unoptimized (`--no-opt`) did NOT hoist
     assert(arts_unopt[0].hoisted_arrays == 0u32)
 
-    // Run end-to-end test verifying DataElemList repr + CPS bounds safety!
+    // Run end-to-end test verifying DataElemList repr + bounds safety!
     let t_res = run_source_tests(multi_src, CodegenOpts.release_balanced())?
-    assert(t_res.len() == 1u64)
-    assert(t_res[0].passed)
+    assert_all_passed(t_res)
 
     // 4. Direct A/B ExBudget benchmark on 16-element `tx.outputs` with 3 dynamic lookups (direct script execution!)
     let bench_src = "import (
@@ -3290,8 +3320,8 @@ test \"bench 3 dynamic lookups on 16-output tx\":
 "
     let res_hoisted = run_source_tests(bench_src, CodegenOpts.release_balanced())?
     let res_unhoisted = run_source_tests(bench_src, CodegenOpts.release_unoptimized())?
-    assert(res_hoisted.len() == 1u64 && res_hoisted[0].passed)
-    assert(res_unhoisted.len() == 1u64 && res_unhoisted[0].passed)
+    assert_all_passed(res_hoisted)
+    assert_all_passed(res_unhoisted)
     // Hoisted execution consumes strictly less CPU AND strictly less Mem than unhoisted `--no-opt`!
     assert(res_hoisted[0].cpu < res_unhoisted[0].cpu)
     assert(res_hoisted[0].mem < res_unhoisted[0].mem)
@@ -3323,6 +3353,20 @@ priv fn eval_direct_script_passes(flat: [u8], args: [u32], mut arena: uplc.VmAre
 }
 
 test "p0 regression: 2-constructor 0-arity enum let? decode under balanced/budget/size (Rule 4d soundness)" {
+    let aborting = aborts("
+    let owner = PubKeyHash(#aa01)
+    let ben = PubKeyHash(#bb02)
+    let tx_none = mock.tx() { signatories: [] }
+    let tx_ben = mock.tx() { signatories: [ben] }
+    let tx_own = mock.tx() { signatories: [owner] }
+", [
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(0, [])))",
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(1, [])))",
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(2, [])))",
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, [data.int(1)])))",
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, [data.int(1)])))",
+        "vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.int(0)))",
+    ])
     let src = "import (
     cardano/address.{PubKeyHash},
     cardano/context.{ScriptContext, ScriptInfo},
@@ -3350,16 +3394,9 @@ test \"vesting 2-ctor 0-arity enum positive and negative\":
     let tx_own = mock.tx() { signatories: [owner] }
     let tx_none = mock.tx() { signatories: [] }
     -- Positive cases
-    assert holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, []))))
-    assert holds(vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, []))))
-    -- Negative cases: wrong signer, invalid tag, non-empty fields, non-constr Data
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(0, []))))
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(1, []))))
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(2, []))))
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, [data.int(1)]))))
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, [data.int(1)]))))
-    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.int(0))))
-"
+    vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, [])))
+    vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, [])))
+${aborting}"
     // Must pass under ALL 3 optimization profiles (balanced, budget, size) — previously crashed with CaseOnNonConstr!
     let profiles = [
         CodegenOpts { release: true, profile: .Balanced, enable_egraph: true },
@@ -3368,7 +3405,7 @@ test \"vesting 2-ctor 0-arity enum positive and negative\":
     ]
     for pi in 0..profiles.len() {
         let res = run_source_tests(src, profiles[pi])?
-        assert(res.len() == 1u64 && res[0].passed)
+        assert_all_passed(res)
 
         // Also run the compiled direct-mode script directly on Claim, Reclaim, and invalid tag/arity!
         let arts = compile_source_scripts(src, profiles[pi])?
@@ -3406,7 +3443,17 @@ test \"vesting 2-ctor 0-arity enum positive and negative\":
     }
 }
 
-test "p0 security: negative index never aliases index 0 in direct or CPS mode when outputs[0] satisfies predicate" {
+test "p0 security: negative index never aliases index 0 when outputs[0] satisfies predicate" {
+    let aborting = aborts("
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let good_out = mock.output(addr, assets.lovelace(5_000_000))
+    let bad_out = mock.output(addr, assets.lovelace(1_000_000))
+    let tx = mock.tx() { outputs: [good_out, bad_out] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+", [
+        "claim_by_idx(-1, ctx)", "claim_by_idx(-99, ctx)", "direct_index([100, 200], -1)",
+        "direct_index([100, 200], -5)",
+    ])
     let src = "import (
     cardano/address,
     cardano/address.{PubKeyHash},
@@ -3430,17 +3477,13 @@ test \"negative index rejected even when element 0 satisfies predicate\":
     -- outputs[0] WOULD satisfy the predicate!
     let tx = mock.tx() { outputs: [good_out, bad_out] }
     let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
-    assert holds(claim_by_idx(0, ctx))
-    assert not holds(claim_by_idx(-1, ctx))
-    assert not holds(claim_by_idx(-99, ctx))
-    assert holds(direct_index([100, 200], 0))
-    assert not holds(direct_index([100, 200], -1))
-    assert not holds(direct_index([100, 200], -5))
-"
+    claim_by_idx(0, ctx)
+    direct_index([100, 200], 0)
+${aborting}"
     let t_res = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(t_res.len() == 1u64 && t_res[0].passed)
+    assert_all_passed(t_res)
 
-    // Also invoke the compiled direct-mode scripts directly (non-CPS!) with idx = 0 (pass) and idx = -1 (MUST fail!)
+    // Also invoke the compiled scripts directly with idx = 0 (pass) and idx = -1 (MUST fail!)
     let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
     assert(arts.len() == 2u64)
 
@@ -3547,13 +3590,24 @@ test \"single-switch nested match direct, multi-arm, and fallback\":
     let bad_deleg = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::AlwaysAbstain))
     let ok_reg = Certificate::RegDRep(drep_cred, 500)
     let bad_reg = Certificate::RegDRep(drep_cred, 0)
-    assert holds(cert_switch(mock.cert_ctx(tx, 0, ok_deleg, data.int(0))))
-    assert not holds(cert_switch(mock.cert_ctx(tx, 0, bad_deleg, data.int(0))))
-    assert holds(cert_switch(mock.cert_ctx(tx, 0, ok_reg, data.int(0))))
-    assert not holds(cert_switch(mock.cert_ctx(tx, 0, bad_reg, data.int(0))))
+    cert_switch(mock.cert_ctx(tx, 0, ok_deleg, data.int(0)))
+    cert_switch(mock.cert_ctx(tx, 0, ok_reg, data.int(0)))
+
+test \"single-switch nested match direct, multi-arm, and fallback rejects cert_switch(mock.cert_ctx(tx, 0, bad_deleg, data.int(0)))\" fail:
+    let cred = Credential::PubKey(PubKeyHash(#aa01))
+    let tx = mock.tx()
+    let bad_deleg = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::AlwaysAbstain))
+    cert_switch(mock.cert_ctx(tx, 0, bad_deleg, data.int(0)))
+
+test \"single-switch nested match direct, multi-arm, and fallback rejects cert_switch(mock.cert_ctx(tx, 0, bad_reg, data.int(0)))\" fail:
+    let cred = Credential::PubKey(PubKeyHash(#aa01))
+    let drep_cred = DRepCredential(cred)
+    let tx = mock.tx()
+    let bad_reg = Certificate::RegDRep(drep_cred, 0)
+    cert_switch(mock.cert_ctx(tx, 0, bad_reg, data.int(0)))
 "
     let m_res = run_source_tests(match_src, CodegenOpts.release_balanced())?
-    assert(m_res.len() == 1u64 && m_res[0].passed)
+    assert_all_passed(m_res)
     let m_arts = compile_source_scripts(match_src, CodegenOpts.release_balanced())?
     assert(m_arts.len() == 1u64)
     // Verify `cert_switch` emits ZERO `delay` nodes (no sequential fallback chain!) and only ONE 11-branch `case`!
@@ -3573,6 +3627,13 @@ test \"single-switch nested match direct, multi-arm, and fallback\":
 }
 
 test "recursive fns accept raw script lists and records in every call" {
+    let aborting = aborts("
+    let tx = mock.tx() { signatories: [PubKeyHash(#aa01), PubKeyHash(#bb02)] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+", [
+        "s_enough([#01, #02, #03, #04], [#04], 2)", "s_even([1, 2, 3])", "s_even([1, 2, 0, 4])", "s_arg([], [#02])",
+        "s_signed(ctx, PubKeyHash(#cc03))",
+    ])
     let src = "import (
     cardano/address.{PubKeyHash},
     cardano/context.{ScriptContext},
@@ -3640,7 +3701,7 @@ script s_best(xs: List<Item>, skip: List<Bytes>, amt: Int):
 script s_best_native_skip(xs: List<Item>, amt: Int):
     assert best(xs, [#cc], Item { key: #\"\", amt: 0 }) == amt
 
-script s_cps_arg(xss: List<List<Bytes>>, sigs: List<Bytes>):
+script s_arg(xss: List<List<Bytes>>, sigs: List<Bytes>):
     assert enough(xss[0], sigs, 1)
 
 script s_signed(ctx: ScriptContext, who: PubKeyHash):
@@ -3648,31 +3709,26 @@ script s_signed(ctx: ScriptContext, who: PubKeyHash):
 
 @budget(cpu: 500_000_000, mem: 2_000_000)
 test \"raw recursion\":
-    assert holds(s_enough([#01, #02, #03, #04], [#02, #04], 2))
-    assert not holds(s_enough([#01, #02, #03, #04], [#04], 2))
+    s_enough([#01, #02, #03, #04], [#02, #04], 2)
     assert enough([#01, #02], [#02], 1)
 
-    assert holds(s_even([1, 2, 3, 4]))
-    assert not holds(s_even([1, 2, 3]))
-    assert not holds(s_even([1, 2, 0, 4]))
+    s_even([1, 2, 3, 4])
 
-    assert holds(s_swapped([#cc, #dd, #ee]))
-    assert holds(s_swapped([#cc, #aa]))
+    s_swapped([#cc, #dd, #ee])
+    s_swapped([#cc, #aa])
 
     let items = [Item { key: #aa, amt: 3 }, Item { key: #cc, amt: 9 }, Item { key: #bb, amt: 5 }, Item { key: #dd, amt: 4 }]
-    assert holds(s_best(items, [#cc], 5))
-    assert holds(s_best(items, [], 9))
-    assert holds(s_best_native_skip(items, 5))
+    s_best(items, [#cc], 5)
+    s_best(items, [], 9)
+    s_best_native_skip(items, 5)
     assert best(items, [#cc], items[0]) == 5
 
-    assert holds(s_cps_arg([[#01, #02]], [#02]))
-    assert not holds(s_cps_arg([], [#02]))
+    s_arg([[#01, #02]], [#02])
 
     let tx = mock.tx() { signatories: [PubKeyHash(#aa01), PubKeyHash(#bb02)] }
     let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
-    assert holds(s_signed(ctx, PubKeyHash(#bb02)))
-    assert not holds(s_signed(ctx, PubKeyHash(#cc03)))
-"
+    s_signed(ctx, PubKeyHash(#bb02))
+${aborting}"
     let profiles = [
         CodegenOpts.release_unoptimized(),
         CodegenOpts { release: true, profile: .Balanced, enable_egraph: true },
@@ -3681,7 +3737,7 @@ test \"raw recursion\":
     ]
     for pi in 0..profiles.len() {
         let res = run_source_tests(src, profiles[pi])?
-        assert(res.len() == 1u64 && res[0].passed)
+        assert_all_passed(res)
 
         // Direct mode: run the compiled `s_enough` script itself.
         let arts = compile_source_scripts(src, profiles[pi])?
@@ -3698,6 +3754,24 @@ test \"raw recursion\":
     }
 }
 
+/// A `fail` test per expression. The setup also runs alone, so it cannot be what aborts.
+priv fn aborts(setup: str, exprs: [str]) -> str {
+    let out = "\ntest \"setup\":\n${setup}    assert true\n"
+    for i in 0..exprs.len() {
+        out = "${out}\ntest \"aborts ${std.text.show(i)}\" fail:\n${setup}    let _ = ${exprs[i]}\n"
+    }
+    out
+}
+
+priv fn assert_all_passed(results: [TestRunResult]) {
+    assert(!results.is_empty())
+    let failing = ""
+    for i in 0..results.len() {
+        if !results[i].passed { failing = "${failing}${results[i].name}: ${results[i].reason}\n" }
+    }
+    assert(failing == "")
+}
+
 /// Run the tests in `src` unoptimized, with every optimizer profile, and with the constraint profiler.
 priv fn assert_passes_in_every_mode(src: str) fails { CompileError } {
     let modes = [
@@ -3708,9 +3782,7 @@ priv fn assert_passes_in_every_mode(src: str) fails { CompileError } {
         CodegenOpts { release: false, profile: .Balanced, enable_egraph: true, profile_constraints: true },
     ]
     for mi in 0..modes.len() {
-        let res = run_source_tests(src, modes[mi])?
-        assert(!res.is_empty())
-        for i in 0..res.len() { assert(res[i].passed) }
+        assert_all_passed(run_source_tests(src, modes[mi])?)
     }
 }
 
@@ -3746,13 +3818,14 @@ script s(xs: List<Bytes>, xss: List<List<Bytes>>, ns: List<Int>, items: List<Ite
     assert doubled(ns) == [2, 4]
     assert list.map(amt, items) == [3, 5]
     assert list.map(plus(items[0], _), ns) == [4, 5]
-    let ys = xss[4] else [#cc]
-    assert #cc in ys
 
 test \"lists\":
     let items = [Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }]
-    assert holds(s([#aa], [[#aa]], [1, 2], items))
-    assert not holds(s([#bb], [[#aa]], [1, 2], items))
+    s([#aa], [[#aa]], [1, 2], items)
+
+test \"lists rejects s([bb], [[aa]], [1, 2], items)\" fail:
+    let items = [Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }]
+    s([#bb], [[#aa]], [1, 2], items)
 ")?
 }
 
@@ -3835,14 +3908,9 @@ script s_letq(d: Data):
     let? q: Rec = strict(r)
     assert q.good == 1
 
-script s_else(d: Data):
-    let! r: Rec = d
-    let f = strict(r) else r
-    assert f.good == 1
-
 script s_opt(d: Data):
     let! r: Rec = d
-    let u = option.unwrap_or(r, opt(strict(r)))
+    let u = option.unwrap_or(r, Option::Some(strict(r)))
     assert u.good == 1
 
 script s_query(d: Data):
@@ -3850,7 +3918,7 @@ script s_query(d: Data):
     let? w = some x in [r, r] where x.good == 1
     assert w.good == 1
     assert some x in [r, r] where x.good == 1
-    assert holds(strict(r))
+    let _ = strict(r)
 
 script reads(d: Data, want: Int):
     let! r: Rec = d
@@ -3858,7 +3926,7 @@ script reads(d: Data, want: Int):
 
 test \"unread if\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_if(d,1))
+    s_if(d,1)
 
 test \"direct if\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3866,7 +3934,7 @@ test \"direct if\":
 
 test \"unread match\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_match(d))
+    s_match(d)
 
 test \"direct match\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3874,7 +3942,7 @@ test \"direct match\":
 
 test \"unread rec\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_rec(d))
+    s_rec(d)
 
 test \"direct rec\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3882,7 +3950,7 @@ test \"direct rec\":
 
 test \"unread lit\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_lit(d))
+    s_lit(d)
 
 test \"direct lit\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3890,23 +3958,15 @@ test \"direct lit\":
 
 test \"unread letq\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_letq(d))
+    s_letq(d)
 
 test \"direct letq\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
     s_letq(d)
 
-test \"unread else\":
-    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_else(d))
-
-test \"direct else\":
-    let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    s_else(d)
-
 test \"unread opt\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_opt(d))
+    s_opt(d)
 
 test \"direct opt\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3914,7 +3974,7 @@ test \"direct opt\":
 
 test \"unread query\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_query(d))
+    s_query(d)
 
 test \"direct query\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
@@ -3922,8 +3982,11 @@ test \"direct query\":
 
 test \"reads\":
     let d = data.constr(0, [data.int(1), data.int(3)])
-    assert holds(reads(d, 3))
-    assert not holds(reads(d, 4))
+    reads(d, 3)
+
+test \"reads rejects reads(d, 4)\" fail:
+    let d = data.constr(0, [data.int(1), data.int(3)])
+    reads(d, 4)
 ")?
 }
 
@@ -3960,9 +4023,13 @@ script s(d: Data, n: Int, want: Int):
 test \"tree native vs raw\":
     let leaf = data.constr(0, [])
     let t = data.constr(1, [data.constr(1, [leaf, data.int(2), leaf]), data.int(5), leaf])
-    assert holds(s(t, 1, 7))
-    assert holds(s(t, -3, 7))
-    assert not holds(s(t, 1, 8))
+    s(t, 1, 7)
+    s(t, -3, 7)
+
+test \"tree native vs raw rejects s(t, 1, 8)\" fail:
+    let leaf = data.constr(0, [])
+    let t = data.constr(1, [data.constr(1, [leaf, data.int(2), leaf]), data.int(5), leaf])
+    s(t, 1, 8)
 ")?
     assert_passes_in_every_mode("import (
     array,
@@ -4004,9 +4071,12 @@ script s(d: Dir, n: Int, want: Int):
 
 test \"mutual types\":
     let d = Dir { name: 3, kids: [Entry::File(4), Entry::Sub(Dir { name: 5, kids: [] })] }
-    assert holds(s(d, 1, 12))
-    assert holds(s(d, 0, 15))
-    assert not holds(s(d, 0, 12))
+    s(d, 1, 12)
+    s(d, 0, 15)
+
+test \"mutual types rejects s(d, 0, 12)\" fail:
+    let d = Dir { name: 3, kids: [Entry::File(4), Entry::Sub(Dir { name: 5, kids: [] })] }
+    s(d, 0, 12)
 ")?
     assert_passes_in_every_mode("import (
     data,
@@ -4079,9 +4149,15 @@ test \"layouts\":
     let m = M { a: 2, b: #bb }
     let w = W { v: 3 }
     let c = C { l: l, m: m, w: w }
-    assert holds(s(l, m, w, c, 1, 6))
-    assert holds(s(l, m, w, c, 0, 60))
-    assert not holds(s(l, m, w, c, 0, 6))
+    s(l, m, w, c, 1, 6)
+    s(l, m, w, c, 0, 60)
+
+test \"layouts rejects s(l, m, w, c, 0, 6)\" fail:
+    let l = L { x: 1, y: #aa }
+    let m = M { a: 2, b: #bb }
+    let w = W { v: 3 }
+    let c = C { l: l, m: m, w: w }
+    s(l, m, w, c, 0, 6)
 ")?
     assert_passes_in_every_mode("import (
     data,
@@ -4116,8 +4192,8 @@ script s(p: Pair<Data, Data>, q: Pair<Int, Bytes>, n: Int, d: Data, i: Int):
     assert pair.fst(q) == 3
 
 test \"pair data\":
-    assert holds(s((data.int(1), data.int(2)), (3, #aa), 1, data.int(2), 3))
-    assert holds(s((data.int(1), data.int(2)), (3, #aa), 0, data.int(9), 4))
+    s((data.int(1), data.int(2)), (3, #aa), 1, data.int(2), 3)
+    s((data.int(1), data.int(2)), (3, #aa), 0, data.int(9), 4)
 ")?
 }
 
@@ -4163,14 +4239,12 @@ script s(xs: List<Item>, empty: List<Item>, m: Map<Bytes, Int>, d: Data, it: Ite
     assert list.length(same(xs)) == 2
     let? h: Item = must(xs)
     assert h.amt == 3
-    let u = option.unwrap_or(it, opt(must(xs)))
+    let u = option.unwrap_or(it, Option::Some(must(xs)))
     assert u.amt == 3
-    let e = must(empty) else it
-    assert e.amt == 9
 
 test \"generic\":
     let m = map.insert(#aa, 7, map.empty())
-    assert holds(s([Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }], [], m, data.int(4), Item { key: #cc, amt: 9 }))
+    s([Item { key: #aa, amt: 3 }, Item { key: #bb, amt: 5 }], [], m, data.int(4), Item { key: #cc, amt: 9 })
 ")?
 }
 
@@ -4219,12 +4293,17 @@ test \"recursive callbacks\":
     let leaf = Tree { v: 2, children: [] }
     let t = Tree { v: 1, children: [leaf, Tree { v: 3, children: [leaf] }] }
     let c = Chain { v: 5, next: Option::Some(Chain { v: 3, next: Option::None }) }
-    assert holds(s(t, c, 8))
-    assert not holds(s(t, c, 7))
+    s(t, c, 8)
+
+test \"recursive callbacks rejects s(t, c, 7)\" fail:
+    let leaf = Tree { v: 2, children: [] }
+    let t = Tree { v: 1, children: [leaf, Tree { v: 3, children: [leaf] }] }
+    let c = Chain { v: 5, next: Option::Some(Chain { v: 3, next: Option::None }) }
+    s(t, c, 7)
 ")?
 }
 
-test "generic cycles, non-encodable wrappers, nested generic recursion and cps pairs" {
+test "generic cycles, non-encodable wrappers, nested generic recursion and pairs" {
     // 1. Cyclic type through a generic wrapper (`Box<WrapTree>`): both raw->native and native->raw.
     assert_passes_in_every_mode("import data
 
@@ -4260,9 +4339,14 @@ test \"generic wrapper cycle\":
     let l2 = data.constr(0, [data.int(2)])
     let l5 = data.constr(0, [data.int(5)])
     let t = data.constr(1, [data.constr(0, [l2]), data.constr(0, [l5])])
-    assert holds(s_wrap(t, 1, 7))
-    assert holds(s_wrap(t, 0, 30))
-    assert not holds(s_wrap(t, 1, 8))
+    s_wrap(t, 1, 7)
+    s_wrap(t, 0, 30)
+
+test \"generic wrapper cycle rejects s_wrap(t, 1, 8)\" fail:
+    let l2 = data.constr(0, [data.int(2)])
+    let l5 = data.constr(0, [data.int(5)])
+    let t = data.constr(1, [data.constr(0, [l2]), data.constr(0, [l5])])
+    s_wrap(t, 1, 8)
 ")?
 
     // 2. Non-encodable generic wrapper (`Box<Array<Int>>`) mixed with raw record fields.
@@ -4292,9 +4376,12 @@ script s_arr(r: Rec, n: Int, want: Int):
 
 test \"non-encodable generic wrapper\":
     let r = Rec { good: 7, bad: 3 }
-    assert holds(s_arr(r, 1, 27))
-    assert holds(s_arr(r, 0, 59))
-    assert not holds(s_arr(r, 1, 28))
+    s_arr(r, 1, 27)
+    s_arr(r, 0, 59)
+
+test \"non-encodable generic wrapper rejects s_arr(r, 1, 28)\" fail:
+    let r = Rec { good: 7, bad: 3 }
+    s_arr(r, 1, 28)
 ")?
 
     // 3. Nested distinct instantiations of a cyclic generic type (`GTree<GTree<Int>>`).
@@ -4336,9 +4423,14 @@ test \"nested cyclic generic\":
     let inner1 = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.int(2)])])
     let inner2 = data.constr(0, [data.int(4)])
     let outer = data.constr(1, [data.constr(0, [inner1]), data.constr(0, [inner2])])
-    assert holds(s_nested(outer, 1, 7))
-    assert holds(s_nested(outer, 0, 60))
-    assert not holds(s_nested(outer, 1, 9))
+    s_nested(outer, 1, 7)
+    s_nested(outer, 0, 60)
+
+test \"nested cyclic generic rejects s_nested(outer, 1, 9)\" fail:
+    let inner1 = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.int(2)])])
+    let inner2 = data.constr(0, [data.int(4)])
+    let outer = data.constr(1, [data.constr(0, [inner1]), data.constr(0, [inner2])])
+    s_nested(outer, 1, 9)
 ")?
 
     // 4. All-native recursive call inside a raw specialization + polymorphic recursion at distinct types.
@@ -4364,11 +4456,13 @@ script s_poly_rec(ns: List<Int>, bs: List<Bytes>, xss: List<List<Int>>):
     assert sum_or_reset(ns, 0) == 6
 
 test \"poly rec and native call in raw spec\":
-    assert holds(s_poly_rec([1, 2, 3], [#aa, #bb], [[4, 5], [7, 8]]))
-    assert not holds(s_poly_rec([1, 2], [#aa, #bb], [[4, 5], [7, 8]]))
+    s_poly_rec([1, 2, 3], [#aa, #bb], [[4, 5], [7, 8]])
+
+test \"poly rec and native call in raw spec rejects s_poly_rec([1, 2], [aa, bb], [[4, 5], [7, 8]])\" fail:
+    s_poly_rec([1, 2], [#aa, #bb], [[4, 5], [7, 8]])
 ")?
 
-    // 5. CPS Pair destructuring, option.filter / option.or_else, and fold preserve unread raw fields.
+    // 5. Pair destructuring, option.filter / option.or_else, and fold preserve unread raw fields.
     assert_passes_in_every_mode("import (
     data,
     option,
@@ -4387,21 +4481,21 @@ fn? strict(r: Rec) -> Rec:
     assert r.good == 1
     r
 
-script s_cps_pair(d: Data):
+script s_pair(d: Data):
     let! r: Rec = d
     let? g = pair_good(r)
     assert g == 1
-    let o1 = option.filter((x) -> x.good == 1, opt(strict(r)))
+    let o1 = option.filter((x) -> x.good == 1, Option::Some(strict(r)))
     assert option.unwrap_or(r, o1).good == 1
     let o2 = option.or_else(Option::Some(r), Option::None)
     assert option.unwrap_or(r, o2).good == 1
     let acc = fold r with a, x in [1, 2]: a
     assert acc.good == 1
 
-test \"cps pair and option unread\":
+test \"pair and option unread\":
     let d = data.constr(0, [data.int(1), data.bytes(#ff)])
-    assert holds(s_cps_pair(d))
-    s_cps_pair(d)
+    s_pair(d)
+    s_pair(d)
 ")?
 }
 
@@ -4446,9 +4540,11 @@ test \"nested list of pairs without script data\":
     assert v == 42
 
 test \"nested list of pairs with script data\":
-    assert holds(s_nested_pairs([[(1, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 1, 5, data.int(2)))
-    assert holds(s_nested_pairs([[(1, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 0, 50, data.int(8)))
-    assert not holds(s_nested_pairs([[(9, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 1, 5, data.int(2)))
+    s_nested_pairs([[(1, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 1, 5, data.int(2))
+    s_nested_pairs([[(1, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 0, 50, data.int(8))
+
+test \"nested list of pairs with script data rejects s_nested_pairs([[(9, 2)], [(3, 4)]], [[(data.int(1), data.in\" fail:
+    s_nested_pairs([[(9, 2)], [(3, 4)]], [[(data.int(1), data.int(2))]], 1, 5, data.int(2))
 ")?
 }
 
@@ -4477,7 +4573,7 @@ script s_named_ret(d: Data):
     assert zs[0].good == 1
 
 test \"named callback returning record\":
-    assert holds(s_named_ret(data.constr(0, [data.int(1), data.bytes(#ff)])))
+    s_named_ret(data.constr(0, [data.int(1), data.bytes(#ff)]))
 ")?
 
     // 2. Callback over `List<Pair<Rec, Int>>` (lambda and named callback).
@@ -4500,7 +4596,7 @@ script s_pair_cb(d: Data):
     assert list.map(pair_good, xs) == [1]
 
 test \"callback over list of pair of rec\":
-    assert holds(s_pair_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)]), data.int(5)])])))
+    s_pair_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)]), data.int(5)])]))
 ")?
 
     // 3. Callback over `List<Option<Rec>>` (lambda and named callback).
@@ -4524,7 +4620,7 @@ script s_opt_cb(d: Data):
     assert list.map(opt_good, xs) == [1]
 
 test \"callback over list of option of rec\":
-    assert holds(s_opt_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)])])])))
+    s_opt_cb(data.list([data.constr(0, [data.constr(0, [data.int(1), data.bytes(#ff)])])]))
 ")?
 }
 
@@ -4548,8 +4644,8 @@ script s(a: Nest<Int>, n: Int, want: Int):
     assert top(pick(a, n)) == want
 
 test \"nested_type\":
-    assert holds(s(Nest::More(4, Nest::End), 1, 4))
-    assert holds(s(Nest::More(4, Nest::End), 0, 9))
+    s(Nest::More(4, Nest::End), 1, 4)
+    s(Nest::More(4, Nest::End), 0, 9)
 "
     let rejected = try {
         let _ = run_source_tests(growing_src, CodegenOpts.release_unoptimized())?
@@ -4580,12 +4676,28 @@ script s_swap(s: Swap<Int, Bytes>, n: Int, want: Int):
 
 test \"regular swapped generic\":
     let x = Swap::Step(3, Swap::Step(#bb, Swap::End))
-    assert holds(s_swap(x, 1, 3))
-    assert holds(s_swap(x, 0, 7))
+    s_swap(x, 1, 3)
+    s_swap(x, 0, 7)
 ")?
 }
 
 test "let? record field reuse and short-circuit assert some by idx" {
+    let aborting = aborts("
+    let short_small = data.constr(0, [data.int(1), data.int(2), data.int(3)])
+    let long_small = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5)])
+    let wrong_tag = data.constr(1, [data.int(1), data.int(2), data.int(3), data.int(4)])
+    let bad_big = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5), data.int(6), data.int(7)])
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let other = address.from_pub_key(PubKeyHash(#bb02))
+    let o0 = mock.output(addr, assets.lovelace(5_000_000))
+    let o1 = mock.output(other, assets.lovelace(5_000_000))
+    let tx = mock.tx() { outputs: [o0, o1] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+", [
+        "check_small(short_small)", "check_small(long_small)", "check_small(wrong_tag)", "check_big(bad_big)",
+        "check_short_circuit(addr, 6_000_000, 0, ctx)", "check_short_circuit(addr, 5_000_000, 1, ctx)",
+        "check_short_circuit(addr, 5_000_000, -1, ctx)",
+    ])
     let src = "import (
     cardano/address,
     cardano/address.{Address, PubKeyHash},
@@ -4632,15 +4744,11 @@ test \"peeled let? record fields, large record reuse, and short-circuit assert s
     let short_small = data.constr(0, [data.int(1), data.int(2), data.int(3)])
     let long_small = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5)])
     let wrong_tag = data.constr(1, [data.int(1), data.int(2), data.int(3), data.int(4)])
-    assert holds(check_small(good_small))
-    assert not holds(check_small(short_small))
-    assert not holds(check_small(long_small))
-    assert not holds(check_small(wrong_tag))
+    check_small(good_small)
 
     let good_big = data.to_data(BigRec { f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8 })
     let bad_big = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5), data.int(6), data.int(7)])
-    assert holds(check_big(good_big))
-    assert not holds(check_big(bad_big))
+    check_big(good_big)
 
     let addr = address.from_pub_key(PubKeyHash(#aa01))
     let other = address.from_pub_key(PubKeyHash(#bb02))
@@ -4648,13 +4756,10 @@ test \"peeled let? record fields, large record reuse, and short-circuit assert s
     let o1 = mock.output(other, assets.lovelace(5_000_000))
     let tx = mock.tx() { outputs: [o0, o1] }
     let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
-    assert holds(check_short_circuit(addr, 5_000_000, 0, ctx))
-    assert not holds(check_short_circuit(addr, 6_000_000, 0, ctx))
-    assert not holds(check_short_circuit(addr, 5_000_000, 1, ctx))
-    assert not holds(check_short_circuit(addr, 5_000_000, -1, ctx))
-"
+    check_short_circuit(addr, 5_000_000, 0, ctx)
+${aborting}"
     let t_res = run_source_tests(src, CodegenOpts.release_balanced())?
-    assert(t_res.len() == 1u64 && t_res[0].passed)
+    assert_all_passed(t_res)
 
     let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
     assert(arts.len() == 3u64)
@@ -4945,7 +5050,7 @@ test "vendor-first pkg add/verify/lock/update/prune with local git repos, transi
     // Offline compile & test succeeds!
     let (_, units_v1) = load_project_dir(app_dir)?
     let res_v1 = run_sources_tests(units_v1, CodegenOpts.release_balanced())?
-    assert(res_v1.len() == 1u64 && res_v1[0].passed)
+    assert_all_passed(res_v1)
 
     // 4. `pkg_verify` passes on clean vendored tree
     let ver_ok = pkg_verify(app_dir)?
@@ -5015,7 +5120,7 @@ test "vendor-first pkg add/verify/lock/update/prune with local git repos, transi
     std.sys.Fs.write(std.path.join(app_dir, "src/main.nash"), std.bytes.of_str(app_src_v2))?
     let (_, units_v2) = load_project_dir(app_dir)?
     let res_v2 = run_sources_tests(units_v2, CodegenOpts.release_balanced())?
-    assert(res_v2.len() == 1u64 && res_v2[0].passed)
+    assert_all_passed(res_v2)
 
     // 7. `pkg_prune`: drop `@acme/math` from `nash.json`, check stale detection, then prune cleanly
     std.sys.Fs.write(
@@ -5076,7 +5181,7 @@ test "vendor-first pkg add/verify/lock/update/prune with local git repos, transi
     )?
     let (_, u_snap) = load_project_dir(app_dir)?
     let r_snap = run_sources_tests(u_snap, CodegenOpts.release_balanced())?
-    assert(r_snap.len() == 1u64 && r_snap[0].passed)
+    assert_all_passed(r_snap)
 
     // `pkg_update` refreshes from `../local-util` -> now vendored copy returns 25!
     let path_upd = pkg_update(app_dir, .None, .None)?
@@ -5088,7 +5193,7 @@ test "vendor-first pkg add/verify/lock/update/prune with local git repos, transi
     )?
     let (_, u_upd) = load_project_dir(app_dir)?
     let r_upd = run_sources_tests(u_upd, CodegenOpts.release_balanced())?
-    assert(r_upd.len() == 1u64 && r_upd[0].passed)
+    assert_all_passed(r_upd)
 
     // Missing lockfile check & unlocked dependency check
     std.sys.Fs.remove(lock_file)?
@@ -5177,7 +5282,7 @@ test "vendor-first pkg add supports git monorepo --subdir and exact commit SHA c
 
     let (_, units) = load_project_dir(app_dir)?
     let tres = run_sources_tests(units, CodegenOpts.release_balanced())?
-    assert(tres.len() == 1u64 && tres[0].passed)
+    assert_all_passed(tres)
 
     // Unsafe `..` subdir is rejected
     let bad_sub = ""
@@ -5223,7 +5328,7 @@ test "project scaffolding: nash new and nash init (validator, --lib, .gitignore,
     assert(arts_v.len() == 1u64)
     assert(arts_v[0].name == "vault")
     let tres_v = run_sources_tests(units_v, CodegenOpts.release_balanced())?
-    assert(tres_v.len() == 1u64 && tres_v[0].passed)
+    assert_all_passed(tres_v)
     let fcfg = FuzzConfig { runs: 40u32, seed: 7u64, max_discards: 200u32 }
     let fres_v = run_sources_fuzzes(units_v, CodegenOpts.release_balanced(), fcfg)?
     assert(fres_v.len() == 1u64 && fres_v[0].passed && fres_v[0].runs_completed == 40u32)
@@ -5241,7 +5346,7 @@ test "project scaffolding: nash new and nash init (validator, --lib, .gitignore,
     assert(lint_sources(units_l)?.is_empty())
     assert(compile_sources_scripts(units_l, CodegenOpts.release_balanced())?.is_empty())
     let tres_l = run_sources_tests(units_l, CodegenOpts.release_balanced())?
-    assert(tres_l.len() == 1u64 && tres_l[0].passed)
+    assert_all_passed(tres_l)
 
     // 4. `init_project` in an existing dir preserves existing `.gitignore` entries & `src/*.nash`
     let exist_dir = std.path.join(root, "existing_dir")
@@ -5259,7 +5364,7 @@ test "project scaffolding: nash new and nash init (validator, --lib, .gitignore,
     assert(!std.sys.Fs.exists(std.path.join(exist_dir, "src/mod.nash"))?)
     let (_, units_e) = load_project_dir(exist_dir)?
     let tres_e = run_sources_tests(units_e, CodegenOpts.release_balanced())?
-    assert(tres_e.len() == 1u64 && tres_e[0].passed)
+    assert_all_passed(tres_e)
 
     // 5. `init_project` with existing `.gitignore` that already ignores `.nash/` does not duplicate it
     let gi_done_dir = std.path.join(root, "gi_done")
@@ -5507,9 +5612,11 @@ script s(d: Data):
     let! o: Order = d
     assert apply(x -> x.price < 10, o)
 
-test \"corrupted unread owner passes and price>=10 fails\":
-    assert holds(s(data.constr(0, [data.int(5), data.int(999)])))
-    assert not holds(s(data.constr(0, [data.int(15), data.int(999)])))
+test \"corrupted unread owner passes\":
+    s(data.constr(0, [data.int(5), data.int(999)]))
+
+test \"price over the limit\" fail:
+    s(data.constr(0, [data.int(15), data.int(999)]))
 "
     assert_passes_in_every_mode(src)?
 }
@@ -5530,10 +5637,14 @@ script s(d: Data, flag: Bool):
     assert f(o)
 
 test \"dynamic closure stays lazy on both arms\":
-    assert holds(s(data.constr(0, [data.int(5), data.int(999)]), true))
-    assert not holds(s(data.constr(0, [data.int(15), data.int(999)]), true))
-    assert holds(s(data.constr(0, [data.int(15), data.int(999)]), false))
-    assert not holds(s(data.constr(0, [data.int(0), data.int(999)]), false))
+    s(data.constr(0, [data.int(5), data.int(999)]), true)
+    s(data.constr(0, [data.int(15), data.int(999)]), false)
+
+test \"first arm rejects\" fail:
+    s(data.constr(0, [data.int(15), data.int(999)]), true)
+
+test \"second arm rejects\" fail:
+    s(data.constr(0, [data.int(0), data.int(999)]), false)
 "
     assert_passes_in_every_mode(src)?
 }
@@ -5558,9 +5669,11 @@ script s(d: Data, flag: Bool):
     assert f(o2)
 
 test \"mixed join encodes Sop side and never decodes Data side\":
-    assert holds(s(data.constr(0, [data.int(5), data.int(999)]), true))
-    assert not holds(s(data.constr(0, [data.int(15), data.int(999)]), true))
-    assert holds(s(data.constr(0, [data.int(999), data.int(999)]), false))
+    s(data.constr(0, [data.int(5), data.int(999)]), true)
+    s(data.constr(0, [data.int(999), data.int(999)]), false)
+
+test \"mixed join rejects a high price\" fail:
+    s(data.constr(0, [data.int(15), data.int(999)]), true)
 "
     assert_passes_in_every_mode(src)?
 }
@@ -5579,9 +5692,11 @@ script s(d: Data):
     let* o: Order = d
     assert apply(x -> x.price < 10, o)
 
-test \"strict decode rejects corrupted unread owner\":
-    assert not holds(s(data.constr(0, [data.int(5), data.int(999)])))
-    assert holds(s(data.constr(0, [data.int(5), data.bytes(#aa)])))
+test \"strict decode accepts a valid owner\":
+    s(data.constr(0, [data.int(5), data.bytes(#aa)]))
+
+test \"strict decode rejects corrupted unread owner\" fail:
+    s(data.constr(0, [data.int(5), data.int(999)]))
 "
     assert_passes_in_every_mode(src)?
 }

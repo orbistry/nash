@@ -63,7 +63,7 @@ test "time lock after deadline":
         signatories: [ben],
     }
     let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
-    assert holds(time_lock(ben, 1_700_000_000, ctx))
+    time_lock(ben, 1_700_000_000, ctx)
 ```
 
 ## Custom UPLC chains and rollups

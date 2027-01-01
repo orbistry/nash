@@ -43,6 +43,7 @@ pub struct CompiledArtifact {
 pub struct CompiledTest {
     pub artifact: CompiledArtifact,
     pub budget: BudgetConstraint,
+    pub expect_fail: bool,
 }
 
 /// Compiled `fuzz` property paired with its parameter names & resolved Nash types.
@@ -50,6 +51,7 @@ pub struct CompiledFuzz {
     pub artifact: CompiledArtifact,
     pub param_names: Vec<str>,
     pub param_tys: Vec<u32>,
+    pub expect_fail: bool,
 }
 
 /// Name filter for `nash test` (`-k TEXT` repeatable, `--exact` for exact-name matching).
@@ -192,10 +194,7 @@ priv struct Emitter {
     pub tmp_seq: u32,
     pub fuzz_mode: bool,
     pub pending_prof_end: str,
-    pub pending_prof_end_cps: str,
-    pub pending_prof_restore_kfail: str,
     pub pending_prof_skip_let: bool,
-    pub pending_prof_skip_let_cps: bool,
     pub dep_err: Option<CompileError>,
     pub sess_prog: CheckedProgram,
     pub script_stack: Vec<str>,
@@ -227,10 +226,7 @@ priv fn Emitter.new(
         tmp_seq: 0u32,
         fuzz_mode,
         pending_prof_end: "",
-        pending_prof_end_cps: "",
-        pending_prof_restore_kfail: "",
         pending_prof_skip_let: false,
-        pending_prof_skip_let_cps: false,
         dep_err: .None,
         sess_prog,
         script_stack,
@@ -595,22 +591,6 @@ priv fn Emitter.emit_map_field_lookup(mut e: Emitter, map_data_term: u32, field_
     e.emit_map_pairs_lookup(pairs, field_name, err_msg)
 }
 
-priv fn Emitter.emit_cps_fail(mut e: Emitter, k_fail: str) -> u32 {
-    let kf = e.tmp_term(k_fail)
-    e.ast.add_force(kf)
-}
-
-priv fn Emitter.emit_cps_ok(mut e: Emitter, k_ok: str, val_term: u32) -> u32 {
-    let ko = e.tmp_term(k_ok)
-    e.ast.add_apply(ko, val_term)
-}
-
-priv fn Emitter.emit_cps_guard(mut e: Emitter, ok_cond: u32, ok_term: u32, k_ok: str, k_fail: str) -> u32 {
-    let ok_call = e.emit_cps_ok(k_ok, ok_term)
-    let fail_call = e.emit_cps_fail(k_fail)
-    e.emit_case_bool(ok_cond, fail_call, ok_call)
-}
-
 priv fn Emitter.emit_prof_trace(mut e: Emitter, msg: str, val_term: u32) -> u32 {
     let force_trace = e.ast.add_force(e.ast.add_builtin(uplc.BI_TRACE))
     let s_const = e.emit_str(msg)
@@ -620,25 +600,6 @@ priv fn Emitter.emit_prof_trace(mut e: Emitter, msg: str, val_term: u32) -> u32 
 priv fn Emitter.prof_marker_pair(e: Emitter, kind: str, line: u32, label: str) -> (str, str) {
     let payload = "${kind}|${e.module_path}:${std.text.show(line)}|${label}"
     ("__nash_prof_s:${payload}", "__nash_prof_e:${payload}")
-}
-
-priv fn Emitter.emit_cps_prof_kfail_wrap(mut e: Emitter, k_fail: str, e_msg: str) -> u32 {
-    let tr = e.emit_prof_trace(e_msg, e.emit_unit())
-    e.push_tmp("__pf_u", CTY_UNIT, TY_NASH_UNIT)
-    let call_kf = e.emit_cps_fail(k_fail)
-    e.pop_vars(1u64)
-    e.ast.add_delay(e.ast.add_apply(e.ast.add_lam(call_kf), tr))
-}
-
-priv fn Emitter.emit_cps_prof_kok_wrap(mut e: Emitter, k_ok: str, e_msg: str) -> u32 {
-    e.push_tmp("__po_v", CTY_UNIT, TY_NASH_UNIT)
-    let tr = e.emit_prof_trace(e_msg, e.ast.add_var(1u32))
-    let call_ko = match e.lookup_tmp_db(k_ok) {
-        .Some(db) => e.ast.add_apply(e.ast.add_var(db), tr)
-        .None => tr
-    }
-    e.pop_vars(1u64)
-    e.ast.add_lam(call_ko)
 }
 
 /// Map a `CoreTy` element type to its UPLC `TypePool` `TypeId` (for empty list constants).
@@ -922,403 +883,6 @@ priv fn Emitter.emit_two_pow_127(mut e: Emitter) -> u32 {
     e.emit_app2(uplc.BI_MULTIPLY_INTEGER, p124, e.emit_int(8i64))
 }
 
-priv fn Emitter.emit_int_in_range_bool(mut e: Emitter, x_term: u32, lo: i64, hi_excl: u32) -> u32 {
-    let ge_lo = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_int(lo), x_term)
-    let lt_hi = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, x_term, hi_excl)
-    e.emit_and_bool(ge_lo, lt_hi)
-}
-
-priv fn Emitter.emit_int_in_i128_bool(mut e: Emitter, x_term: u32) -> u32 {
-    let xn = e.fresh_tmp("__i128")
-    e.push_tmp(xn, CTY_INT, TY_NASH_INT)
-    let min_v = e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.emit_int(0i64), e.emit_two_pow_127())
-    let max_v = e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.emit_two_pow_127(), e.emit_int(1i64))
-    let ge = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, min_v, e.tmp_term(xn))
-    let le = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.tmp_term(xn), max_v)
-    let body = e.emit_and_bool(ge, le)
-    e.pop_vars(1u64)
-    e.ast.add_apply(e.ast.add_lam(body), x_term)
-}
-
-priv fn Emitter.emit_pow2_8191(mut e: Emitter) -> u32 {
-    let fn_n = e.fresh_tmp("__p2f")
-    let k_n = e.fresh_tmp("__p2k")
-    let acc_n = e.fresh_tmp("__p2a")
-    e.push_tmp_self(fn_n)
-    e.push_tmp(k_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(acc_n, CTY_INT, TY_NASH_INT)
-    let done = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.tmp_term(k_n), e.emit_int(0i64))
-    let k_dec = e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.tmp_term(k_n), e.emit_int(1i64))
-    let sq = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.tmp_term(acc_n), e.tmp_term(acc_n))
-    let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(fn_n), e.tmp_term(fn_n)), k_dec), sq)
-    let body = e.emit_case_bool(done, rec, e.tmp_term(acc_n))
-    e.pop_vars(3u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let p2_10 = e.emit_int(1024i64)
-    let p2_10b = e.emit_int(1024i64)
-    let p2_12 = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.emit_app2(uplc.BI_MULTIPLY_INTEGER, p2_10, p2_10b), e.emit_int(4i64))
-    let p2_24 = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, p2_12, e.emit_int(1i64))
-    let _ = p2_24
-    // 2^8192 = (2^16)^512 — compute via repeated squaring 13 times on 2 -> 2^(2^13) = 2^8192
-    let base_sq = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), e.emit_int(13i64)), e.emit_int(2i64))
-    e.emit_app2(uplc.BI_SUBTRACT_INTEGER, base_sq, e.emit_int(1i64))
-}
-
-priv fn Emitter.emit_gcd_is_one(mut e: Emitter, a_name: str, m_name: str) -> u32 {
-    let fn_n = e.fresh_tmp("__gcdf")
-    let x_n = e.fresh_tmp("__gcdx")
-    let y_n = e.fresh_tmp("__gcdy")
-    e.push_tmp_self(fn_n)
-    e.push_tmp(x_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(y_n, CTY_INT, TY_NASH_INT)
-    let done = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(y_n), e.emit_int(0i64))
-    let is_one = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(x_n), e.emit_int(1i64))
-    let rem = e.emit_app2(uplc.BI_MOD_INTEGER, e.tmp_term(x_n), e.tmp_term(y_n))
-    let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(fn_n), e.tmp_term(fn_n)), e.tmp_term(y_n)), rem)
-    let body = e.emit_case_bool(done, rec, is_one)
-    e.pop_vars(3u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let a_pos = e.emit_app2(uplc.BI_MOD_INTEGER, e.tmp_term(a_name), e.tmp_term(m_name))
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), e.tmp_term(m_name)), a_pos)
-}
-
-priv fn Emitter.emit_int_lt_pow256(mut e: Emitter, n_term: u32, w_term: u32) -> u32 {
-    let fn_n = e.fresh_tmp("__p256f")
-    let acc_n = e.fresh_tmp("__p256a")
-    let rem_n = e.fresh_tmp("__p256r")
-    let k_n = e.fresh_tmp("__p256k")
-    let base_n = e.fresh_tmp("__p256b")
-    let n_n = e.fresh_tmp("__p256n")
-    let w_n = e.fresh_tmp("__p256w")
-    e.push_tmp(n_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(w_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp_self(fn_n)
-    e.push_tmp(acc_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(base_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(k_n, CTY_INT, TY_NASH_INT)
-    let done = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.tmp_term(k_n), e.emit_int(0i64))
-    let cmp_done = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(n_n), e.tmp_term(acc_n))
-    let over = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(n_n), e.tmp_term(acc_n))
-    let half = e.emit_app2(uplc.BI_QUOTIENT_INTEGER, e.tmp_term(k_n), e.emit_int(2i64))
-    let is_odd = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app2(uplc.BI_REMAINDER_INTEGER, e.tmp_term(k_n), e.emit_int(2i64)), e.emit_int(1i64))
-    let next_acc = e.emit_case_bool(is_odd, e.tmp_term(acc_n), e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.tmp_term(acc_n), e.tmp_term(base_n)))
-    let next_base = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.tmp_term(base_n), e.tmp_term(base_n))
-    let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(fn_n), e.tmp_term(fn_n)), next_acc), next_base), half)
-    let cont = e.emit_case_bool(over, rec, e.emit_bool(true))
-    let body = e.emit_case_bool(done, cont, cmp_done)
-    e.pop_vars(4u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body))))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let run = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), e.emit_int(1i64)), e.emit_int(256i64)), e.tmp_term(w_n))
-    e.pop_vars(2u64)
-    let _ = rem_n
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(run)), n_term), w_term)
-}
-
-priv fn Emitter.emit_exp_mod_ok(mut e: Emitter, b_name: str, e_name: str, m_name: str) -> u32 {
-    let m_pos = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.emit_int(0i64), e.tmp_term(m_name))
-    let neg_e = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(e_name), e.emit_int(0i64))
-    let e_ok = e.emit_case_bool(neg_e, e.emit_bool(true), e.emit_gcd_is_one(b_name, m_name))
-    let m_gt_1 = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.emit_int(1i64), e.tmp_term(m_name))
-    let m_ok = e.emit_and_bool(m_pos, e.emit_case_bool(neg_e, e.emit_bool(true), m_gt_1))
-    e.emit_and_bool(m_ok, e_ok)
-}
-
-priv fn Emitter.emit_all_ints_in_range(mut e: Emitter, list_term: u32, hi_term: u32, max_len: i64) -> u32 {
-    let hi_n = e.fresh_tmp("__air_hi")
-    let la_n = e.fresh_tmp("__air_la")
-    let f_n = e.fresh_tmp("__air_f")
-    let l_n = e.fresh_tmp("__air_l")
-    let c_n = e.fresh_tmp("__air_c")
-    let h_n = e.fresh_tmp("__air_h")
-    let t_n = e.fresh_tmp("__air_t")
-    e.push_tmp(hi_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(la_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp_self(f_n)
-    e.push_tmp(l_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(c_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(h_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(t_n, CTY_UNIT, TY_NASH_UNIT)
-    let in_r = e.emit_int_in_range_bool(e.tmp_term(h_n), 0i64, e.tmp_term(hi_n))
-    let c_next = e.emit_app2(uplc.BI_ADD_INTEGER, e.tmp_term(c_n), e.emit_int(1i64))
-    let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t_n)), c_next)
-    let len_ok = if max_len > 0i64 {
-        e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(c_n), e.emit_int(max_len))
-    } else {
-        e.emit_bool(true)
-    }
-    let step = e.emit_and_bool(len_ok, e.emit_and_bool(in_r, rec))
-    e.pop_vars(2u64)
-    let cons_lam = e.ast.add_lam(e.ast.add_lam(step))
-    let loop_body = e.emit_case_list(e.tmp_term(l_n), cons_lam, e.emit_bool(true))
-    e.pop_vars(3u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(loop_body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let run = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), e.tmp_term(la_n)), e.emit_int(0i64))
-    e.pop_vars(2u64)
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(run)), hi_term), list_term)
-}
-
-priv fn Emitter.emit_list_len_le(mut e: Emitter, list_term: u32, max_len: i64) -> u32 {
-    let f_n = e.fresh_tmp("__llf")
-    let l_n = e.fresh_tmp("__lll")
-    let c_n = e.fresh_tmp("__llc")
-    let h_n = e.fresh_tmp("__llh")
-    let t_n = e.fresh_tmp("__llt")
-    e.push_tmp_self(f_n)
-    e.push_tmp(l_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(c_n, CTY_INT, TY_NASH_INT)
-    let ok = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.tmp_term(c_n), e.emit_int(max_len))
-    e.push_tmp(h_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t_n, CTY_UNIT, TY_NASH_UNIT)
-    let c_next = e.emit_app2(uplc.BI_ADD_INTEGER, e.tmp_term(c_n), e.emit_int(1i64))
-    let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t_n)), c_next)
-    e.pop_vars(2u64)
-    let cons_lam = e.ast.add_lam(e.ast.add_lam(rec))
-    let body = e.emit_case_list(e.tmp_term(l_n), cons_lam, ok)
-    e.pop_vars(3u64)
-    let _ = h_n
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), list_term), e.emit_int(0i64))
-}
-
-priv fn Emitter.emit_value_coin_ok(mut e: Emitter, p_name: str, t_name: str, q_name: str) -> u32 {
-    let p_ok = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(p_name)), e.emit_int(32i64))
-    let t_ok = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(t_name)), e.emit_int(32i64))
-    let q_ok = e.emit_int_in_i128_bool(e.tmp_term(q_name))
-    let non_zero_ok = e.emit_and_bool(p_ok, e.emit_and_bool(t_ok, q_ok))
-    e.emit_case_bool(e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(q_name), e.emit_int(0i64)), non_zero_ok, e.emit_bool(true))
-}
-
-priv fn Emitter.emit_value_all_pos(mut e: Emitter, v_term: u32) -> u32 {
-    let d_n = e.fresh_tmp("__vapd")
-    e.push_tmp(d_n, CTY_DATA, TY_NASH_DATA)
-    let pairs = e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(d_n))
-    let f1 = e.fresh_tmp("__vapf1")
-    let l1 = e.fresh_tmp("__vapl1")
-    let h1 = e.fresh_tmp("__vaph1")
-    let t1 = e.fresh_tmp("__vapt1")
-    let k1 = e.fresh_tmp("__vapk1")
-    let v1 = e.fresh_tmp("__vapv1")
-    let f2 = e.fresh_tmp("__vapf2")
-    let l2 = e.fresh_tmp("__vapl2")
-    let h2 = e.fresh_tmp("__vaph2")
-    let t2 = e.fresh_tmp("__vapt2")
-    let k2 = e.fresh_tmp("__vapk2")
-    let v2 = e.fresh_tmp("__vapv2")
-    e.push_tmp_self(f1)
-    e.push_tmp(l1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k1, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(v1, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp_self(f2)
-    e.push_tmp(l2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k2, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(v2, CTY_DATA, TY_NASH_DATA)
-    let q_val = e.emit_app1(uplc.BI_UN_I_DATA, e.tmp_term(v2))
-    let pos = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.emit_int(0i64), q_val)
-    let rec2 = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f2), e.tmp_term(f2)), e.tmp_term(t2))
-    let p2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_and_bool(pos, rec2)))
-    e.pop_vars(2u64)
-    let c2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h2), p2_lam)))
-    e.pop_vars(2u64)
-    let l2_body = e.emit_case_list(e.tmp_term(l2), c2_lam, e.emit_bool(true))
-    e.pop_vars(2u64)
-    let l2_fn = e.ast.add_lam(e.ast.add_lam(l2_body))
-    let fix2 = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let inner = e.ast.add_apply(e.ast.add_apply(fix2, l2_fn), e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(v1)))
-    let rec1 = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f1), e.tmp_term(f1)), e.tmp_term(t1))
-    let p1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_and_bool(inner, rec1)))
-    e.pop_vars(2u64)
-    let c1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h1), p1_lam)))
-    e.pop_vars(2u64)
-    let l1_body = e.emit_case_list(e.tmp_term(l1), c1_lam, e.emit_bool(true))
-    e.pop_vars(2u64)
-    let l1_fn = e.ast.add_lam(e.ast.add_lam(l1_body))
-    let fix1 = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let run = e.ast.add_apply(e.ast.add_apply(fix1, l1_fn), pairs)
-    e.pop_vars(1u64)
-    let _ = k1
-    let _ = k2
-    e.ast.add_apply(e.ast.add_lam(run), e.emit_app1(uplc.BI_VALUE_DATA, v_term))
-}
-
-priv fn Emitter.emit_value_scale_ok(mut e: Emitter, k_term: u32, v_term: u32) -> u32 {
-    let k_n = e.fresh_tmp("__vsk")
-    let v_n = e.fresh_tmp("__vsv")
-    e.push_tmp(k_n, CTY_INT, TY_NASH_INT)
-    e.push_tmp(v_n, CTY_VALUE, TY_NASH_VALUE)
-    let k_zero = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(k_n), e.emit_int(0i64))
-    let pairs = e.emit_app1(uplc.BI_UN_MAP_DATA, e.emit_app1(uplc.BI_VALUE_DATA, e.tmp_term(v_n)))
-    let f1 = e.fresh_tmp("__vsf1")
-    let l1 = e.fresh_tmp("__vsl1")
-    let h1 = e.fresh_tmp("__vsh1")
-    let t1 = e.fresh_tmp("__vst1")
-    let k1 = e.fresh_tmp("__vsk1")
-    let v1 = e.fresh_tmp("__vsv1")
-    let f2 = e.fresh_tmp("__vsf2")
-    let l2 = e.fresh_tmp("__vsl2")
-    let h2 = e.fresh_tmp("__vsh2")
-    let t2 = e.fresh_tmp("__vst2")
-    let k2 = e.fresh_tmp("__vsk2")
-    let v2 = e.fresh_tmp("__vsv2")
-    e.push_tmp_self(f1)
-    e.push_tmp(l1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k1, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(v1, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp_self(f2)
-    e.push_tmp(l2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k2, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(v2, CTY_DATA, TY_NASH_DATA)
-    let prod = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.tmp_term(k_n), e.emit_app1(uplc.BI_UN_I_DATA, e.tmp_term(v2)))
-    let q_ok = e.emit_int_in_i128_bool(prod)
-    let rec2 = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f2), e.tmp_term(f2)), e.tmp_term(t2))
-    let p2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_and_bool(q_ok, rec2)))
-    e.pop_vars(2u64)
-    let c2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h2), p2_lam)))
-    e.pop_vars(2u64)
-    let l2_body = e.emit_case_list(e.tmp_term(l2), c2_lam, e.emit_bool(true))
-    e.pop_vars(2u64)
-    let l2_fn = e.ast.add_lam(e.ast.add_lam(l2_body))
-    let fix2 = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let inner = e.ast.add_apply(e.ast.add_apply(fix2, l2_fn), e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(v1)))
-    let rec1 = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f1), e.tmp_term(f1)), e.tmp_term(t1))
-    let p1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_and_bool(inner, rec1)))
-    e.pop_vars(2u64)
-    let c1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h1), p1_lam)))
-    e.pop_vars(2u64)
-    let l1_body = e.emit_case_list(e.tmp_term(l1), c1_lam, e.emit_bool(true))
-    e.pop_vars(2u64)
-    let l1_fn = e.ast.add_lam(e.ast.add_lam(l1_body))
-    let fix1 = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let check_all = e.ast.add_apply(e.ast.add_apply(fix1, l1_fn), pairs)
-    let body = e.emit_case_bool(k_zero, check_all, e.emit_bool(true))
-    e.pop_vars(2u64)
-    let _ = k1
-    let _ = k2
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(body)), k_term), v_term)
-}
-
-priv fn Emitter.emit_token_map_add_ok(mut e: Emitter, m1_term: u32, m2_term: u32) -> u32 {
-    let f_n = e.fresh_tmp("__tmaf")
-    let a_n = e.fresh_tmp("__tmaa")
-    let b_n = e.fresh_tmp("__tmab")
-    let h1 = e.fresh_tmp("__tmah1")
-    let t1 = e.fresh_tmp("__tmat1")
-    let h2 = e.fresh_tmp("__tmah2")
-    let t2 = e.fresh_tmp("__tmat2")
-    let k1_n = e.fresh_tmp("__tmak1")
-    let q1_n = e.fresh_tmp("__tmaq1")
-    let k2_n = e.fresh_tmp("__tmak2")
-    let q2_n = e.fresh_tmp("__tmaq2")
-    e.push_tmp_self(f_n)
-    e.push_tmp(a_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(b_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k1_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(q1_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(k2_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(q2_n, CTY_DATA, TY_NASH_DATA)
-    // Merge sorted token lists checking `q1 + q2` in i128 on matching keys
-    let rec_a = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t1)), e.tmp_term(b_n))
-    let rec_b = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(a_n)), e.tmp_term(t2))
-    let rec_both = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t1)), e.tmp_term(t2))
-    let k1 = e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k1_n))
-    let k2 = e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k2_n))
-    let q1 = e.emit_app1(uplc.BI_UN_I_DATA, e.tmp_term(q1_n))
-    let q2 = e.emit_app1(uplc.BI_UN_I_DATA, e.tmp_term(q2_n))
-    let eq = e.emit_app2(uplc.BI_EQUALS_BYTESTRING, k1, k2)
-    let lt = e.emit_app2(uplc.BI_LESS_THAN_BYTESTRING, e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k1_n)), e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k2_n)))
-    let sum_ok = e.emit_int_in_i128_bool(e.emit_app2(uplc.BI_ADD_INTEGER, q1, q2))
-    let eq_br = e.emit_and_bool(sum_ok, rec_both)
-    let cmp_br = e.emit_case_bool(eq, e.emit_case_bool(lt, rec_b, rec_a), eq_br)
-    let p2_lam = e.ast.add_lam(e.ast.add_lam(cmp_br))
-    e.pop_vars(2u64)
-    let p1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h2), p2_lam)))
-    e.pop_vars(2u64)
-    let c2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h1), p1_lam)))
-    e.pop_vars(2u64)
-    let inner_b = e.emit_case_list(e.tmp_term(b_n), c2_lam, e.emit_bool(true))
-    let c1_lam = e.ast.add_lam(e.ast.add_lam(inner_b))
-    e.pop_vars(2u64)
-    let body = e.emit_case_list(e.tmp_term(a_n), c1_lam, e.emit_bool(true))
-    e.pop_vars(3u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), m1_term), m2_term)
-}
-
-priv fn Emitter.emit_value_union_ok(mut e: Emitter, v1_term: u32, v2_term: u32) -> u32 {
-    let f_n = e.fresh_tmp("__vuf")
-    let a_n = e.fresh_tmp("__vua")
-    let b_n = e.fresh_tmp("__vub")
-    let h1 = e.fresh_tmp("__vuh1")
-    let t1 = e.fresh_tmp("__vut1")
-    let h2 = e.fresh_tmp("__vuh2")
-    let t2 = e.fresh_tmp("__vut2")
-    let k1_n = e.fresh_tmp("__vuk1")
-    let q1_n = e.fresh_tmp("__vuq1")
-    let k2_n = e.fresh_tmp("__vuk2")
-    let q2_n = e.fresh_tmp("__vuq2")
-    e.push_tmp_self(f_n)
-    e.push_tmp(a_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(b_n, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t1, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(h2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(t2, CTY_UNIT, TY_NASH_UNIT)
-    e.push_tmp(k1_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(q1_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(k2_n, CTY_DATA, TY_NASH_DATA)
-    e.push_tmp(q2_n, CTY_DATA, TY_NASH_DATA)
-    let rec_a = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t1)), e.tmp_term(b_n))
-    let rec_b = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(a_n)), e.tmp_term(t2))
-    let rec_both = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t1)), e.tmp_term(t2))
-    let k1 = e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k1_n))
-    let k2 = e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k2_n))
-    let eq = e.emit_app2(uplc.BI_EQUALS_BYTESTRING, k1, k2)
-    let lt = e.emit_app2(uplc.BI_LESS_THAN_BYTESTRING, e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k1_n)), e.emit_app1(uplc.BI_UN_B_DATA, e.tmp_term(k2_n)))
-    let tm_ok = e.emit_token_map_add_ok(e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(q1_n)), e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(q2_n)))
-    let eq_br = e.emit_and_bool(tm_ok, rec_both)
-    let cmp_br = e.emit_case_bool(eq, e.emit_case_bool(lt, rec_b, rec_a), eq_br)
-    let p2_lam = e.ast.add_lam(e.ast.add_lam(cmp_br))
-    e.pop_vars(2u64)
-    let p1_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h2), p2_lam)))
-    e.pop_vars(2u64)
-    let c2_lam = e.ast.add_lam(e.ast.add_lam(e.emit_case_pair(e.tmp_term(h1), p1_lam)))
-    e.pop_vars(2u64)
-    let inner_b = e.emit_case_list(e.tmp_term(b_n), c2_lam, e.emit_bool(true))
-    let c1_lam = e.ast.add_lam(e.ast.add_lam(inner_b))
-    e.pop_vars(2u64)
-    let body = e.emit_case_list(e.tmp_term(a_n), c1_lam, e.emit_bool(true))
-    e.pop_vars(3u64)
-    let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body)))
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let m1 = e.emit_app1(uplc.BI_UN_MAP_DATA, e.emit_app1(uplc.BI_VALUE_DATA, v1_term))
-    let m2 = e.emit_app1(uplc.BI_UN_MAP_DATA, e.emit_app1(uplc.BI_VALUE_DATA, v2_term))
-    e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), m1), m2)
-}
-
-priv fn Emitter.emit_value_sub_ok(mut e: Emitter, v1_name: str, v2_name: str) -> u32 {
-    let neg_ok = e.emit_value_scale_ok(e.emit_int(-1i64), e.tmp_term(v2_name))
-    let neg_v2 = e.emit_app2(uplc.BI_SCALE_VALUE, e.emit_int(-1i64), e.tmp_term(v2_name))
-    let union_ok = e.emit_value_union_ok(e.tmp_term(v1_name), neg_v2)
-    e.emit_and_bool(neg_ok, union_ok)
-}
-
 priv fn Emitter.emit_is_valid_value_data(mut e: Emitter, d_name: str) -> u32 {
     let dv = e.tmp_term(d_name)
     let of_name = e.fresh_tmp("__vof")
@@ -1409,11 +973,12 @@ priv fn Emitter.emit_is_valid_value_data(mut e: Emitter, d_name: str) -> u32 {
     e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), outer_map_br, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false))
 }
 
-priv fn Emitter.emit_check_constr_arities_bool(mut e: Emitter, d_name: str, arities: [u64], is_cps: bool) -> u32 {
+/// `total`: answer false for any other `Data` shape instead of aborting.
+priv fn Emitter.emit_check_constr_arities_bool(mut e: Emitter, d_name: str, arities: [u64], total: bool) -> u32 {
     let nv = arities.len()
     if nv == 0u64 { return e.emit_bool(false) }
     let dv = e.tmp_term(d_name)
-    if !is_cps {
+    if !total {
         let brs = Vec.with_capacity<u32>(nv)
         for vi in 0..nv {
             brs.push(e.ast.add_lam(e.emit_check_list_len_bool(e.ast.add_var(1u32), arities[vi])))
@@ -1437,7 +1002,7 @@ priv fn Emitter.emit_check_constr_arities_bool(mut e: Emitter, d_name: str, arit
     e.emit_choose_data(e.tmp_term(d_name), c_br, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false))
 }
 
-priv fn Emitter.emit_check_map_record_bool(mut e: Emitter, d_name: str, field_names: [str], is_cps: bool) -> u32 {
+priv fn Emitter.emit_check_map_record_bool(mut e: Emitter, d_name: str, field_names: [str]) -> u32 {
     let dv = e.tmp_term(d_name)
     let nf = field_names.len()
     let ms_name = e.fresh_tmp("__cm")
@@ -1483,18 +1048,13 @@ priv fn Emitter.emit_check_map_record_bool(mut e: Emitter, d_name: str, field_na
         e.ast.add_apply(e.ast.add_lam(acc), has_key_lam)
     }
     e.pop_vars(1u64)
-    let map_br = e.ast.add_apply(e.ast.add_lam(inner), e.emit_app1(uplc.BI_UN_MAP_DATA, dv))
-    if is_cps {
-        return e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), map_br, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false))
-    }
-    map_br
+    e.ast.add_apply(e.ast.add_lam(inner), e.emit_app1(uplc.BI_UN_MAP_DATA, dv))
 }
 
 priv fn Emitter.emit_check_data_shape_bool(
     mut e: Emitter,
     d_name: str,
     ty: u32,
-    is_cps: bool,
     mut visited: Vec<u32>,
 ) -> Option<u32> {
     let dv = e.tmp_term(d_name)
@@ -1503,22 +1063,17 @@ priv fn Emitter.emit_check_data_shape_bool(
         .Int => .Some(e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(true), e.emit_bool(false)))
         .Bytes => .Some(e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(true)))
         .String => {
-            if is_cps {
-                let ok_utf8 = e.emit_is_valid_utf8(e.emit_app1(uplc.BI_UN_B_DATA, dv))
-                return .Some(e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), ok_utf8))
-            }
             let dec = e.emit_app1(uplc.BI_DECODE_UTF8, e.emit_app1(uplc.BI_UN_B_DATA, dv))
             .Some(e.ast.add_apply(e.ast.add_lam(e.emit_bool(true)), dec))
         }
         .Value => {
-            if is_cps { return .Some(e.emit_is_valid_value_data(d_name)) }
             let uv = e.emit_app1(uplc.BI_UN_VALUE_DATA, dv)
             .Some(e.ast.add_apply(e.ast.add_lam(e.emit_bool(true)), uv))
         }
-        .Bool => .Some(e.emit_check_constr_arities_bool(d_name, [0u64, 0u64], is_cps))
-        .Unit => .Some(e.emit_check_constr_arities_bool(d_name, [0u64], is_cps))
-        .Option(_) => .Some(e.emit_check_constr_arities_bool(d_name, [1u64, 0u64], is_cps))
-        .Pair(_, _) => .Some(e.emit_check_constr_arities_bool(d_name, [2u64], is_cps))
+        .Bool => .Some(e.emit_check_constr_arities_bool(d_name, [0u64, 0u64], false))
+        .Unit => .Some(e.emit_check_constr_arities_bool(d_name, [0u64], false))
+        .Option(_) => .Some(e.emit_check_constr_arities_bool(d_name, [1u64, 0u64], false))
+        .Pair(_, _) => .Some(e.emit_check_constr_arities_bool(d_name, [2u64], false))
         .List(_) => .Some(e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(false), e.emit_bool(true), e.emit_bool(false), e.emit_bool(false)))
         .Map(_, _) => .Some(e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(true), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false)))
         .Named(did, args) => {
@@ -1538,7 +1093,7 @@ priv fn Emitter.emit_check_data_shape_bool(
                 .Some(raw_inner) => {
                     let inner_ty = e.cp.nash_types.subst_def_ty(did, targs.view_of(), raw_inner)
                     visited.push(did)
-                    let res = e.emit_check_data_shape_bool(d_name, inner_ty, is_cps, mut visited)
+                    let res = e.emit_check_data_shape_bool(d_name, inner_ty, mut visited)
                     let _ = visited.pop() catch { NotFound => 0u32 }
                     return res
                 }
@@ -1548,25 +1103,21 @@ priv fn Emitter.emit_check_data_shape_bool(
                 .Record(fields) => {
                     let nf = fields.len()
                     if layout == .ListLayout {
-                        let lchk = e.emit_check_list_len_bool(e.emit_app1(uplc.BI_UN_LIST_DATA, dv), nf)
-                        if is_cps {
-                            return .Some(e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), e.emit_bool(false), lchk, e.emit_bool(false), e.emit_bool(false)))
-                        }
-                        return .Some(lchk)
+                        return .Some(e.emit_check_list_len_bool(e.emit_app1(uplc.BI_UN_LIST_DATA, dv), nf))
                     }
                     if layout == .MapLayout {
                         let fnames = Vec.with_capacity<str>(nf)
                         for i in 0..nf { fnames.push(fields[i].name.clone()) }
-                        return .Some(e.emit_check_map_record_bool(d_name, fnames, is_cps))
+                        return .Some(e.emit_check_map_record_bool(d_name, fnames))
                     }
                     let ar = Vec.with_capacity<u64>(1)
                     ar.push(nf)
-                    .Some(e.emit_check_constr_arities_bool(d_name, ar, is_cps))
+                    .Some(e.emit_check_constr_arities_bool(d_name, ar, false))
                 }
                 .Enum(vars) => {
                     let ar = Vec.with_capacity<u64>(vars.len())
                     for i in 0..vars.len() { ar.push(vars[i].fields.len()) }
-                    .Some(e.emit_check_constr_arities_bool(d_name, ar, is_cps))
+                    .Some(e.emit_check_constr_arities_bool(d_name, ar, false))
                 }
                 .Distinct(_) => .None
             }
@@ -1580,7 +1131,7 @@ priv fn Emitter.emit_validate_list_elems_bool(
     xs_name: str,
     elem_ty: u32,
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let xs_v = e.tmp_term(xs_name)
     match e.cp.nash_types.ty(e.cp.nash_types.underlying(elem_ty)) {
@@ -1595,7 +1146,7 @@ priv fn Emitter.emit_validate_list_elems_bool(
     e.push_tmp(l_name, CTY_UNIT, TY_NASH_DATA)
     e.push_tmp(h_name, CTY_DATA, elem_ty)
     e.push_tmp(t_name, CTY_UNIT, TY_NASH_DATA)
-    let hd_ok = e.emit_validate_data_bool(h_name, elem_ty, mut rec_fns, use_cps)
+    let hd_ok = e.emit_validate_data_bool(h_name, elem_ty, mut rec_fns, total)
     let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_name), e.tmp_term(f_name)), e.tmp_term(t_name))
     let cons_body = e.emit_and_bool(hd_ok, rec)
     e.pop_vars(2u64)
@@ -1612,7 +1163,7 @@ priv fn Emitter.emit_validate_map_pairs_bool(
     key_ty: u32,
     val_ty: u32,
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let xs_v = e.tmp_term(xs_name)
     let k_any = match e.cp.nash_types.ty(e.cp.nash_types.underlying(key_ty)) { .Data => true, _ => false }
@@ -1631,8 +1182,8 @@ priv fn Emitter.emit_validate_map_pairs_bool(
     e.push_tmp(k_name, CTY_DATA, key_ty)
     e.push_tmp(v_name, CTY_DATA, val_ty)
     let step = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_name), e.tmp_term(f_name)), e.tmp_term(t_name))
-    if !v_any { step = e.emit_and_bool(e.emit_validate_data_bool(v_name, val_ty, mut rec_fns, use_cps), step) }
-    if !k_any { step = e.emit_and_bool(e.emit_validate_data_bool(k_name, key_ty, mut rec_fns, use_cps), step) }
+    if !v_any { step = e.emit_and_bool(e.emit_validate_data_bool(v_name, val_ty, mut rec_fns, total), step) }
+    if !k_any { step = e.emit_and_bool(e.emit_validate_data_bool(k_name, key_ty, mut rec_fns, total), step) }
     e.pop_vars(2u64)
     let cons_body = e.emit_case_pair(e.tmp_term(p_name), e.ast.add_lam(e.ast.add_lam(step)))
     e.pop_vars(2u64)
@@ -1649,7 +1200,7 @@ priv fn Emitter.emit_validate_data_fields_bool(
     ftys: [u32],
     idx: u64,
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let xs_v = e.tmp_term(xs_name)
     if idx >= ftys.len() {
@@ -1660,9 +1211,9 @@ priv fn Emitter.emit_validate_data_fields_bool(
     let t_name = e.fresh_tmp("__vft")
     e.push_tmp(h_name, CTY_DATA, fty)
     e.push_tmp(t_name, CTY_UNIT, TY_NASH_DATA)
-    let rest_ok = e.emit_validate_data_fields_bool(t_name, ftys, idx + 1u64, mut rec_fns, use_cps)
+    let rest_ok = e.emit_validate_data_fields_bool(t_name, ftys, idx + 1u64, mut rec_fns, total)
     let is_data = match e.cp.nash_types.ty(e.cp.nash_types.underlying(fty)) { .Data => true, _ => false }
-    let cons_body = if is_data { rest_ok } else { e.emit_and_bool(e.emit_validate_data_bool(h_name, fty, mut rec_fns, use_cps), rest_ok) }
+    let cons_body = if is_data { rest_ok } else { e.emit_and_bool(e.emit_validate_data_bool(h_name, fty, mut rec_fns, total), rest_ok) }
     e.pop_vars(2u64)
     e.emit_case_list(xs_v, e.ast.add_lam(e.ast.add_lam(cons_body)), e.emit_bool(false))
 }
@@ -1673,7 +1224,7 @@ priv fn Emitter.emit_validate_map_record_bool(
     field_names: [str],
     field_tys: [u32],
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let dv = e.tmp_term(d_name)
     let nf = field_names.len()
@@ -1695,7 +1246,7 @@ priv fn Emitter.emit_validate_map_record_bool(
         e.push_tmp(v_name, CTY_DATA, field_tys[fi])
         let eq = e.emit_app2(uplc.BI_EQUALS_DATA, e.tmp_term(k_name), e.emit_data_bytes_const(field_names[fi]))
         let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_name), e.tmp_term(f_name)), e.tmp_term(tl_name))
-        let val_ok = e.emit_validate_data_bool(v_name, field_tys[fi], mut rec_fns, use_cps)
+        let val_ok = e.emit_validate_data_bool(v_name, field_tys[fi], mut rec_fns, total)
         let kv_body = e.emit_case_bool(eq, rec, val_ok)
         e.pop_vars(2u64)
         let cons_body = e.emit_case_pair(e.tmp_term(p_name), e.ast.add_lam(e.ast.add_lam(kv_body)))
@@ -1717,7 +1268,7 @@ priv fn Emitter.emit_validate_named_def_bool(
     did: u32,
     type_args: [u32],
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let dv = e.tmp_term(d_name)
     let layout = e.cp.nash_types.defs[did.to_u64()].layout
@@ -1729,7 +1280,7 @@ priv fn Emitter.emit_validate_named_def_bool(
     if kind_tag == 0u8 {
         let raw_base = match e.cp.nash_types.defs[did.to_u64()].kind { .Distinct(b) => b, _ => TY_NASH_DATA }
         let sub_base = e.cp.nash_types.subst_def_ty(did, type_args, raw_base)
-        return e.emit_validate_data_bool(d_name, sub_base, mut rec_fns, use_cps)
+        return e.emit_validate_data_bool(d_name, sub_base, mut rec_fns, total)
     }
     if kind_tag == 1u8 {
         let (fnames, raw_ftys) = match e.cp.nash_types.defs[did.to_u64()].kind {
@@ -1745,25 +1296,25 @@ priv fn Emitter.emit_validate_named_def_bool(
         for i in 0..raw_ftys.len() { ftys.push(e.cp.nash_types.subst_def_ty(did, type_args, raw_ftys[i])) }
         if layout == .Transparent {
             if ftys.is_empty() { return e.emit_bool(true) }
-            return e.emit_validate_data_bool(d_name, ftys[0], mut rec_fns, use_cps)
+            return e.emit_validate_data_bool(d_name, ftys[0], mut rec_fns, total)
         }
         if layout == .ListLayout {
             let lname = e.fresh_tmp("__vrl")
             e.push_tmp(lname, CTY_UNIT, TY_NASH_DATA)
-            let body = e.emit_validate_data_fields_bool(lname, ftys, 0u64, mut rec_fns, use_cps)
+            let body = e.emit_validate_data_fields_bool(lname, ftys, 0u64, mut rec_fns, total)
             e.pop_vars(1u64)
             let l_br = e.ast.add_apply(e.ast.add_lam(body), e.emit_app1(uplc.BI_UN_LIST_DATA, dv))
             return e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), e.emit_bool(false), l_br, e.emit_bool(false), e.emit_bool(false))
         }
         if layout == .MapLayout {
-            return e.emit_validate_map_record_bool(d_name, fnames, ftys, mut rec_fns, use_cps)
+            return e.emit_validate_map_record_bool(d_name, fnames, ftys, mut rec_fns, total)
         }
         let tname = e.fresh_tmp("__vrt")
         let fname = e.fresh_tmp("__vrf")
         e.push_tmp(tname, CTY_INT, TY_NASH_INT)
         e.push_tmp(fname, CTY_UNIT, TY_NASH_DATA)
         let tag_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.ast.add_var(2u32), e.emit_int(0i64))
-        let fs_ok = e.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, use_cps)
+        let fs_ok = e.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, total)
         let body = e.emit_and_bool(tag_ok, fs_ok)
         e.pop_vars(2u64)
         let c_br = e.emit_case_pair(e.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), e.ast.add_lam(e.ast.add_lam(body)))
@@ -1798,7 +1349,7 @@ priv fn Emitter.emit_validate_named_def_bool(
     while vi > 0u64 {
         vi -= 1u64
         let eq = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(tname), e.emit_int(vi.to_i64()))
-        let fs_ok = e.emit_validate_data_fields_bool(fname, vftys[vi], 0u64, mut rec_fns, use_cps)
+        let fs_ok = e.emit_validate_data_fields_bool(fname, vftys[vi], 0u64, mut rec_fns, total)
         chain = e.emit_case_bool(eq, chain, fs_ok)
     }
     e.pop_vars(2u64)
@@ -1811,7 +1362,7 @@ priv fn Emitter.emit_validate_data_bool(
     d_name: str,
     ty: u32,
     mut rec_fns: Vec<ValidateRec>,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let dv = e.tmp_term(d_name)
     let u = e.cp.nash_types.underlying(ty)
@@ -1820,7 +1371,7 @@ priv fn Emitter.emit_validate_data_bool(
         .Int => e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(true), e.emit_bool(false))
         .Bytes => e.emit_choose_data(dv, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(true))
         .String => {
-            if use_cps {
+            if total {
                 let ok = e.emit_is_valid_utf8(e.emit_app1(uplc.BI_UN_B_DATA, dv))
                 return e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), e.emit_bool(false), ok)
             }
@@ -1828,7 +1379,7 @@ priv fn Emitter.emit_validate_data_bool(
             e.ast.add_apply(e.ast.add_lam(e.emit_bool(true)), dec)
         }
         .Value => {
-            if use_cps { return e.emit_is_valid_value_data(d_name) }
+            if total { return e.emit_is_valid_value_data(d_name) }
             let uv = e.emit_app1(uplc.BI_UN_VALUE_DATA, dv)
             e.ast.add_apply(e.ast.add_lam(e.emit_bool(true)), uv)
         }
@@ -1837,7 +1388,7 @@ priv fn Emitter.emit_validate_data_bool(
         .List(elem_ty) => {
             let lname = e.fresh_tmp("__vdl")
             e.push_tmp(lname, CTY_UNIT, TY_NASH_DATA)
-            let body = e.emit_validate_list_elems_bool(lname, elem_ty, mut rec_fns, use_cps)
+            let body = e.emit_validate_list_elems_bool(lname, elem_ty, mut rec_fns, total)
             e.pop_vars(1u64)
             let l_br = e.ast.add_apply(e.ast.add_lam(body), e.emit_app1(uplc.BI_UN_LIST_DATA, dv))
             e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), e.emit_bool(false), l_br, e.emit_bool(false), e.emit_bool(false))
@@ -1845,7 +1396,7 @@ priv fn Emitter.emit_validate_data_bool(
         .Map(key_ty, val_ty) => {
             let mname = e.fresh_tmp("__vdm")
             e.push_tmp(mname, CTY_UNIT, TY_NASH_DATA)
-            let body = e.emit_validate_map_pairs_bool(mname, key_ty, val_ty, mut rec_fns, use_cps)
+            let body = e.emit_validate_map_pairs_bool(mname, key_ty, val_ty, mut rec_fns, total)
             e.pop_vars(1u64)
             let m_br = e.ast.add_apply(e.ast.add_lam(body), e.emit_app1(uplc.BI_UN_MAP_DATA, dv))
             e.emit_choose_data(e.tmp_term(d_name), e.emit_bool(false), m_br, e.emit_bool(false), e.emit_bool(false), e.emit_bool(false))
@@ -1856,7 +1407,7 @@ priv fn Emitter.emit_validate_data_bool(
             e.push_tmp(tname, CTY_INT, TY_NASH_INT)
             e.push_tmp(fname, CTY_UNIT, TY_NASH_DATA)
             let tag_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.ast.add_var(2u32), e.emit_int(0i64))
-            let fs_ok = e.emit_validate_data_fields_bool(fname, [a_ty, b_ty], 0u64, mut rec_fns, use_cps)
+            let fs_ok = e.emit_validate_data_fields_bool(fname, [a_ty, b_ty], 0u64, mut rec_fns, total)
             let body = e.emit_and_bool(tag_ok, fs_ok)
             e.pop_vars(2u64)
             let c_br = e.emit_case_pair(e.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), e.ast.add_lam(e.ast.add_lam(body)))
@@ -1868,10 +1419,10 @@ priv fn Emitter.emit_validate_data_bool(
             e.push_tmp(tname, CTY_INT, TY_NASH_INT)
             e.push_tmp(fname, CTY_UNIT, TY_NASH_DATA)
             let is_1 = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.ast.add_var(2u32), e.emit_int(1i64))
-            let none_ok = e.emit_validate_data_fields_bool(fname, Vec.new<u32>(), 0u64, mut rec_fns, use_cps)
+            let none_ok = e.emit_validate_data_fields_bool(fname, Vec.new<u32>(), 0u64, mut rec_fns, total)
             let br1 = e.emit_case_bool(is_1, e.emit_bool(false), none_ok)
             let is_0 = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.ast.add_var(2u32), e.emit_int(0i64))
-            let some_ok = e.emit_validate_data_fields_bool(fname, [inner_ty], 0u64, mut rec_fns, use_cps)
+            let some_ok = e.emit_validate_data_fields_bool(fname, [inner_ty], 0u64, mut rec_fns, total)
             let body = e.emit_case_bool(is_0, br1, some_ok)
             e.pop_vars(2u64)
             let c_br = e.emit_case_pair(e.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), e.ast.add_lam(e.ast.add_lam(body)))
@@ -1893,14 +1444,14 @@ priv fn Emitter.emit_validate_data_bool(
                 e.push_tmp_self(f_name)
                 e.push_tmp(a_name, CTY_DATA, ty)
                 rec_fns.push(ValidateRec { did, fn_tmp: f_name })
-                let body = e.emit_validate_named_def_bool(a_name, did, targs.view_of(), mut rec_fns, use_cps)
+                let body = e.emit_validate_named_def_bool(a_name, did, targs.view_of(), mut rec_fns, total)
                 let _ = rec_fns.pop() catch { NotFound => ValidateRec { did: 0u32, fn_tmp: "" } }
                 e.pop_vars(2u64)
                 let loop_fn = e.ast.add_lam(e.ast.add_lam(body))
                 let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
                 return e.ast.add_apply(e.ast.add_apply(fix, loop_fn), dv)
             }
-            e.emit_validate_named_def_bool(d_name, did, targs.view_of(), mut rec_fns, use_cps)
+            e.emit_validate_named_def_bool(d_name, did, targs.view_of(), mut rec_fns, total)
         }
         _ => e.emit_bool(true)
     }
@@ -1911,7 +1462,7 @@ priv fn Emitter.emit_validate_core_val_bool(
     val_term: u32,
     src_cty: u32,
     target_nash_ty: u32,
-    use_cps: bool,
+    total: bool,
 ) -> u32 {
     let rec_fns = Vec.new<ValidateRec>()
     match e.cp.core_types.ty(src_cty) {
@@ -1922,7 +1473,7 @@ priv fn Emitter.emit_validate_core_val_bool(
             }
             let vn = e.fresh_tmp("__vdl")
             e.push_tmp(vn, src_cty, target_nash_ty)
-            let ok = e.emit_validate_list_elems_bool(vn, elem_ty, mut rec_fns, use_cps)
+            let ok = e.emit_validate_list_elems_bool(vn, elem_ty, mut rec_fns, total)
             e.pop_vars(1u64)
             e.ast.add_apply(e.ast.add_lam(ok), val_term)
         }
@@ -1933,14 +1484,14 @@ priv fn Emitter.emit_validate_core_val_bool(
             }
             let vn = e.fresh_tmp("__vdm")
             e.push_tmp(vn, src_cty, target_nash_ty)
-            let ok = e.emit_validate_map_pairs_bool(vn, kt, vt, mut rec_fns, use_cps)
+            let ok = e.emit_validate_map_pairs_bool(vn, kt, vt, mut rec_fns, total)
             e.pop_vars(1u64)
             e.ast.add_apply(e.ast.add_lam(ok), val_term)
         }
         .Data | .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) => {
             let vn = e.fresh_tmp("__vd")
             e.push_tmp(vn, CTY_DATA, target_nash_ty)
-            let ok = e.emit_validate_data_bool(vn, target_nash_ty, mut rec_fns, use_cps)
+            let ok = e.emit_validate_data_bool(vn, target_nash_ty, mut rec_fns, total)
             e.pop_vars(1u64)
             e.ast.add_apply(e.ast.add_lam(ok), val_term)
         }
@@ -2506,32 +2057,12 @@ priv fn Emitter.emit_project_sop_field(mut e: Emitter, target_node: u32, target_
 // Validated Record Peeling & Pattern Matching (`CorePat` / `CoreArm`)
 // ---------------------------------------------------------------------------
 
-priv struct CpsCont {
-    pub ok: str,
-    pub fail: str,
-    pub ty: u32,
-    pub nash_ty: u32,
-    pub discard: bool,
-}
-
-priv fn CpsCont.clone_cont(c: CpsCont) -> CpsCont {
-    CpsCont { ok: c.ok.clone(), fail: c.fail.clone(), ty: c.ty, nash_ty: c.nash_ty, discard: c.discard }
-}
-
 priv struct CorePatWork {
     pub pat: u32,
     pub tmp_name: str,
     pub cty: u32,
     pub nash_ty: u32,
     pub mode: u32,
-}
-
-priv fn Emitter.emit_cps_val(mut e: Emitter, cont: CpsCont, term: u32, cty: u32) -> u32 {
-    if cont.discard {
-        return e.emit_cps_ok(cont.ok, term)
-    }
-    let coerced = e.emit_coerce_core(term, cty, cont.ty)
-    e.emit_cps_ok(cont.ok, coerced)
 }
 
 priv fn Emitter.emit_coerce_core(mut e: Emitter, term: u32, src_cty: u32, dst_cty: u32) -> u32 {
@@ -2552,7 +2083,7 @@ priv fn Emitter.emit_coerce_core(mut e: Emitter, term: u32, src_cty: u32, dst_ct
 }
 
 priv fn Emitter.emit_pat_fail(mut e: Emitter, fail_var: str, err_msg: str) -> u32 {
-    if fail_var != "" { return e.emit_cps_fail(fail_var) }
+    if fail_var != "" { return e.ast.add_force(e.tmp_term(fail_var)) }
     e.emit_fail(err_msg)
 }
 
@@ -2711,10 +2242,7 @@ priv fn Emitter.emit_bind_validate_cont(
     mode: u32,
     err_msg: str,
     body_node: u32,
-    cps_opt: Option<CpsCont>,
 ) -> u32 {
-    let is_cps = cps_opt.is_some()
-    let fail_var = match cps_opt { .Some(c) => c.fail.clone(), .None => "" }
     if mode == 1u32 {
         // `let!` (Trusted): 0 upfront checks!
         let bound_t = e.emit_decode_val(scrut_term, DK_TRUST_TYPED, scrut_cty, out_cty)
@@ -2724,10 +2252,7 @@ priv fn Emitter.emit_bind_validate_cont(
             bound_t
         }
         if var_id != NO_NODE { e.push_core_var(var_id, out_cty, target_nash_ty) }
-        let body = match cps_opt {
-            .Some(c) => e.emit_cps_node(body_node, c)
-            .None => e.emit_node(body_node)
-        }
+        let body = e.emit_node(body_node)
         if var_id != NO_NODE { e.pop_vars(1u64) }
         return e.ast.add_apply(e.ast.add_lam(body), bound_t2)
     }
@@ -2735,14 +2260,11 @@ priv fn Emitter.emit_bind_validate_cont(
         // `let*` (Strict): deep recursive validation
         let vn = e.fresh_tmp("__vstrict")
         e.push_tmp(vn, scrut_cty, target_nash_ty)
-        let cond = e.emit_validate_core_val_bool(e.tmp_term(vn), scrut_cty, target_nash_ty, is_cps)
-        let fail_t = e.emit_pat_fail(fail_var, err_msg)
+        let cond = e.emit_validate_core_val_bool(e.tmp_term(vn), scrut_cty, target_nash_ty, false)
+        let fail_t = e.emit_fail(err_msg)
         let bound_v = e.emit_coerce_core(e.tmp_term(vn), scrut_cty, out_cty)
         if var_id != NO_NODE { e.push_core_var(var_id, out_cty, target_nash_ty) }
-        let body = match cps_opt {
-            .Some(c) => e.emit_cps_node(body_node, c)
-            .None => e.emit_node(body_node)
-        }
+        let body = e.emit_node(body_node)
         if var_id != NO_NODE { e.pop_vars(1u64) }
         let ok_br = e.ast.add_apply(e.ast.add_lam(body), bound_v)
         let checked = e.emit_case_bool(cond, fail_t, ok_br)
@@ -2753,18 +2275,15 @@ priv fn Emitter.emit_bind_validate_cont(
     let vn = e.fresh_tmp("__vchk")
     e.push_tmp(vn, scrut_cty, target_nash_ty)
     let visited = Vec.new<u32>()
-    let chk = e.emit_check_data_shape_bool(vn, target_nash_ty, is_cps, mut visited)
+    let chk = e.emit_check_data_shape_bool(vn, target_nash_ty, mut visited)
     let bound_v = if e.cp.core_types.is_data_like(out_cty) {
         e.tmp_term(vn)
     } else {
         e.emit_decode_val(e.tmp_term(vn), DK_OUTER, scrut_cty, out_cty)
     }
-    let fail_t = e.emit_pat_fail(fail_var, err_msg)
+    let fail_t = e.emit_fail(err_msg)
     if var_id != NO_NODE { e.push_core_var(var_id, out_cty, target_nash_ty) }
-    let body = match cps_opt {
-        .Some(c) => e.emit_cps_node(body_node, c)
-        .None => e.emit_node(body_node)
-    }
+    let body = e.emit_node(body_node)
     if var_id != NO_NODE { e.pop_vars(1u64) }
     let ok_br = e.ast.add_apply(e.ast.add_lam(body), bound_v)
     let checked = match chk {
@@ -2786,12 +2305,11 @@ priv fn Emitter.emit_pat_data_ctor_peel(
     mut work: Vec<CorePatWork>,
     widx: u64,
     body_node: u32,
-    cps_opt: Option<CpsCont>,
     fail_var: str,
     err_msg: str,
 ) -> u32 {
     if idx >= args.len() {
-        return e.emit_pat_work_core(work.view_of(), widx, body_node, cps_opt, fail_var, err_msg)
+        return e.emit_pat_work_core(work.view_of(), widx, body_node, fail_var, err_msg)
     }
     let pv = e.cp.pats.view_of()
     let ak = pv.kind[args[idx].to_u64()]
@@ -2805,21 +2323,21 @@ priv fn Emitter.emit_pat_data_ctor_peel(
         let v_nty = e.cp.vars.view_of().nash_ty[vid.to_u64()]
         e.push_core_var(vid, v_cty, v_nty)
         e.push_tmp(t_tmp, CTY_UNIT, TY_NASH_DATA)
-        let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, cps_opt, fail_var, err_msg)
+        let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, fail_var, err_msg)
         e.pop_vars(2u64)
         return e.emit_case_list(list_term, e.ast.add_lam(e.ast.add_lam(inner)), e.emit_pat_fail(fail_var, err_msg))
     }
     if ak == CP_WILDCARD {
         e.push_tmp(h_tmp, f_cty, f_nty)
         e.push_tmp(t_tmp, CTY_UNIT, TY_NASH_DATA)
-        let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, cps_opt, fail_var, err_msg)
+        let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, fail_var, err_msg)
         e.pop_vars(2u64)
         return e.emit_case_list(list_term, e.ast.add_lam(e.ast.add_lam(inner)), e.emit_pat_fail(fail_var, err_msg))
     }
     e.push_tmp(h_tmp, f_cty, f_nty)
     e.push_tmp(t_tmp, CTY_UNIT, TY_NASH_DATA)
     work.push(CorePatWork { pat: args[idx], tmp_name: h_tmp, cty: f_cty, nash_ty: f_nty, mode })
-    let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, cps_opt, fail_var, err_msg)
+    let inner = e.emit_pat_data_ctor_peel(args, fctys, fntys, idx + 1u64, e.tmp_term(t_tmp), mode, mut work, widx, body_node, fail_var, err_msg)
     let _ = work.pop() catch { NotFound => CorePatWork { pat: 0u32, tmp_name: "", cty: 0u32, nash_ty: 0u32, mode: 0u32 } }
     e.pop_vars(2u64)
     e.emit_case_list(list_term, e.ast.add_lam(e.ast.add_lam(inner)), e.emit_pat_fail(fail_var, err_msg))
@@ -2830,15 +2348,11 @@ priv fn Emitter.emit_pat_work_core(
     work: [CorePatWork],
     widx: u64,
     body_node: u32,
-    cps_opt: Option<CpsCont>,
     fail_var: str,
     err_msg: str,
 ) -> u32 {
     if widx >= work.len() {
-        return match cps_opt {
-            .Some(c) => e.emit_cps_node(body_node, c)
-            .None => e.emit_node(body_node)
-        }
+        return e.emit_node(body_node)
     }
     let pat_id = work[widx].pat
     let tmp = work[widx].tmp_name.clone()
@@ -2857,24 +2371,23 @@ priv fn Emitter.emit_pat_work_core(
     let p_nty = pv.nash_ty[pi]
 
     if pk == CP_WILDCARD {
-        return e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        return e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
     }
     if pk == CP_BIND {
         let v_cty = e.cp.var_ty(pa)
         let v_nty = e.cp.vars.view_of().nash_ty[pa.to_u64()]
         if (pb != 0u32 && e.cp.core_types.is_data_like(scrut_cty)) || (mode == 2u32 && e.cp.core_types.is_validatable_src(scrut_cty)) {
-            let is_cps = cps_opt.is_some()
             let cond_opt: Option<u32> = if mode == 1u32 {
                 .None
             } else if mode == 2u32 {
-                .Some(e.emit_validate_core_val_bool(scrut_v, scrut_cty, p_nty, is_cps))
+                .Some(e.emit_validate_core_val_bool(scrut_v, scrut_cty, p_nty, false))
             } else {
                 let vis = Vec.new<u32>()
-                e.emit_check_data_shape_bool(tmp, p_nty, is_cps, mut vis)
+                e.emit_check_data_shape_bool(tmp, p_nty, mut vis)
             }
             let bound_v = e.emit_coerce_core(e.tmp_term(tmp), scrut_cty, v_cty)
             e.push_core_var(pa, v_cty, v_nty)
-            let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+            let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
             e.pop_vars(1u64)
             let ok_br = e.ast.add_apply(e.ast.add_lam(rest), bound_v)
             return match cond_opt {
@@ -2884,7 +2397,7 @@ priv fn Emitter.emit_pat_work_core(
         }
         let bound_v = e.emit_coerce_core(scrut_v, scrut_cty, v_cty)
         e.push_core_var(pa, v_cty, v_nty)
-        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
         e.pop_vars(1u64)
         return e.ast.add_apply(e.ast.add_lam(rest), bound_v)
     }
@@ -2892,13 +2405,13 @@ priv fn Emitter.emit_pat_work_core(
         let want = e.emit_big_int(e.cp.ints[pa.to_u64()].clone())
         let sn = if scrut_cty == CTY_DATA { e.emit_app1(uplc.BI_UN_I_DATA, scrut_v) } else { scrut_v }
         let eq = e.emit_app2(uplc.BI_EQUALS_INTEGER, sn, want)
-        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
         return e.emit_case_bool(eq, e.emit_pat_fail(fail_var, err_msg), rest)
     }
     if pk == CP_BOOL_LIT {
         let want_b = pa != 0u32
         let sb = if scrut_cty == CTY_DATA { e.emit_decode_val(scrut_v, DK_OUTER, CTY_DATA, CTY_BOOL) } else { scrut_v }
-        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
         let fail_t = e.emit_pat_fail(fail_var, err_msg)
         return if want_b { e.emit_case_bool(sb, fail_t, rest) } else { e.emit_case_bool(sb, rest, fail_t) }
     }
@@ -2906,7 +2419,7 @@ priv fn Emitter.emit_pat_work_core(
         let bs = e.cp.bytes_of(pa)
         let sb = if scrut_cty == CTY_DATA { e.emit_app1(uplc.BI_UN_B_DATA, scrut_v) } else { scrut_v }
         let eq = e.emit_app2(uplc.BI_EQUALS_BYTESTRING, sb, e.emit_bytes(bs.view_of()))
-        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        let rest = e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
         return e.emit_case_bool(eq, e.emit_pat_fail(fail_var, err_msg), rest)
     }
     if pk == CP_PAIR {
@@ -2920,7 +2433,7 @@ priv fn Emitter.emit_pat_work_core(
             e.push_tmp(f_tmp, CTY_UNIT, TY_NASH_DATA)
             let nw = Vec.with_capacity<CorePatWork>(work.len())
             for k in (widx + 1u64)..work.len() { nw.push(CorePatWork { pat: work[k].pat, tmp_name: work[k].tmp_name.clone(), cty: work[k].cty, nash_ty: work[k].nash_ty, mode: work[k].mode }) }
-            let inner = e.emit_pat_data_ctor_peel([pa, pb], [CTY_DATA, CTY_DATA], [na, nb], 0u64, e.tmp_term(f_tmp), mode, mut nw, 0u64, body_node, cps_opt, fail_var, err_msg)
+            let inner = e.emit_pat_data_ctor_peel([pa, pb], [CTY_DATA, CTY_DATA], [na, nb], 0u64, e.tmp_term(f_tmp), mode, mut nw, 0u64, body_node, fail_var, err_msg)
             e.pop_vars(1u64)
             return e.ast.add_case(scrut_v, [e.ast.add_lam(inner)])
         }
@@ -2932,7 +2445,7 @@ priv fn Emitter.emit_pat_work_core(
         nw.push(CorePatWork { pat: pa, tmp_name: a_tmp, cty: ca, nash_ty: na, mode })
         nw.push(CorePatWork { pat: pb, tmp_name: b_tmp, cty: cb, nash_ty: nb, mode })
         for k in (widx + 1u64)..work.len() { nw.push(CorePatWork { pat: work[k].pat, tmp_name: work[k].tmp_name.clone(), cty: work[k].cty, nash_ty: work[k].nash_ty, mode: work[k].mode }) }
-        let inner = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, cps_opt, fail_var, err_msg)
+        let inner = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, fail_var, err_msg)
         e.pop_vars(2u64)
         return e.emit_case_pair(scrut_v, e.ast.add_lam(e.ast.add_lam(inner)))
     }
@@ -2946,7 +2459,7 @@ priv fn Emitter.emit_pat_work_core(
         let elems = e.cp.kids_vec(poff, pn)
         let l_tmp = e.fresh_tmp("__plt")
         e.push_tmp(l_tmp, list_cty, scrut_nty)
-        let body = e.emit_pat_list_peel(elems.view_of(), pa, e.tmp_term(l_tmp), list_cty, el_cty, el_nty, mode, work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+        let body = e.emit_pat_list_peel(elems.view_of(), pa, e.tmp_term(l_tmp), list_cty, el_cty, el_nty, mode, work, widx + 1u64, body_node, fail_var, err_msg)
         e.pop_vars(1u64)
         return e.ast.add_apply(e.ast.add_lam(body), list_t)
     }
@@ -2981,7 +2494,7 @@ priv fn Emitter.emit_pat_work_core(
                     e.push_tmp(f_tmp, CTY_UNIT, TY_NASH_DATA)
                     let nw = Vec.with_capacity<CorePatWork>(work.len())
                     for k in (widx + 1u64)..work.len() { nw.push(CorePatWork { pat: work[k].pat, tmp_name: work[k].tmp_name.clone(), cty: work[k].cty, nash_ty: work[k].nash_ty, mode: work[k].mode }) }
-                    let b = e.emit_pat_data_ctor_peel(args.view_of(), fctys.view_of(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), mode, mut nw, 0u64, body_node, cps_opt, fail_var, err_msg)
+                    let b = e.emit_pat_data_ctor_peel(args.view_of(), fctys.view_of(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), mode, mut nw, 0u64, body_node, fail_var, err_msg)
                     e.pop_vars(1u64)
                     brs.push(e.ast.add_lam(b))
                 } else {
@@ -2997,7 +2510,7 @@ priv fn Emitter.emit_pat_work_core(
                         nw.push(CorePatWork { pat: args[k], tmp_name: sf_tmps[k].clone(), cty: fctys[k], nash_ty: fntys[k], mode })
                     }
                     for k in (widx + 1u64)..work.len() { nw.push(CorePatWork { pat: work[k].pat, tmp_name: work[k].tmp_name.clone(), cty: work[k].cty, nash_ty: work[k].nash_ty, mode: work[k].mode }) }
-                    let b = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, cps_opt, fail_var, err_msg)
+                    let b = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, fail_var, err_msg)
                     e.pop_vars(nf)
                     for _ in 0..nf { b = e.ast.add_lam(b) }
                     brs.push(b)
@@ -3020,7 +2533,7 @@ priv fn Emitter.emit_pat_work_core(
         }
         return e.ast.add_case(scrut_v, brs)
     }
-    e.emit_pat_work_core(work, widx + 1u64, body_node, cps_opt, fail_var, err_msg)
+    e.emit_pat_work_core(work, widx + 1u64, body_node, fail_var, err_msg)
 }
 
 priv fn Emitter.emit_pat_list_peel(
@@ -3035,7 +2548,6 @@ priv fn Emitter.emit_pat_list_peel(
     rest_work: [CorePatWork],
     rest_widx: u64,
     body_node: u32,
-    cps_opt: Option<CpsCont>,
     fail_var: str,
     err_msg: str,
 ) -> u32 {
@@ -3046,7 +2558,7 @@ priv fn Emitter.emit_pat_list_peel(
             let fail_nn = e.emit_pat_fail(fail_var, err_msg)
             e.pop_vars(2u64)
             let not_nil = e.ast.add_lam(e.ast.add_lam(fail_nn))
-            let ok = e.emit_pat_work_core(rest_work, rest_widx, body_node, cps_opt, fail_var, err_msg)
+            let ok = e.emit_pat_work_core(rest_work, rest_widx, body_node, fail_var, err_msg)
             return e.emit_case_list(list_term, not_nil, ok)
         }
         let tl_tmp = e.fresh_tmp("__ptl")
@@ -3054,7 +2566,7 @@ priv fn Emitter.emit_pat_list_peel(
         let nw = Vec.with_capacity<CorePatWork>(rest_work.len() + 1u64)
         nw.push(CorePatWork { pat: tail_pat, tmp_name: tl_tmp, cty: list_cty, nash_ty: TY_NASH_DATA, mode })
         for k in rest_widx..rest_work.len() { nw.push(CorePatWork { pat: rest_work[k].pat, tmp_name: rest_work[k].tmp_name.clone(), cty: rest_work[k].cty, nash_ty: rest_work[k].nash_ty, mode: rest_work[k].mode }) }
-        let ok = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, cps_opt, fail_var, err_msg)
+        let ok = e.emit_pat_work_core(nw.view_of(), 0u64, body_node, fail_var, err_msg)
         e.pop_vars(1u64)
         return e.ast.add_apply(e.ast.add_lam(ok), list_term)
     }
@@ -3067,7 +2579,7 @@ priv fn Emitter.emit_pat_list_peel(
     for k in rest_widx..rest_work.len() { nw.push(CorePatWork { pat: rest_work[k].pat, tmp_name: rest_work[k].tmp_name.clone(), cty: rest_work[k].cty, nash_ty: rest_work[k].nash_ty, mode: rest_work[k].mode }) }
     let rest_elems = Vec.with_capacity<u32>(elems.len() - 1u64)
     for k in 1..elems.len() { rest_elems.push(elems[k]) }
-    let inner = e.emit_pat_list_peel(rest_elems.view_of(), tail_pat, e.tmp_term(t_tmp), list_cty, el_cty, el_nty, mode, nw.view_of(), 0u64, body_node, cps_opt, fail_var, err_msg)
+    let inner = e.emit_pat_list_peel(rest_elems.view_of(), tail_pat, e.tmp_term(t_tmp), list_cty, el_cty, el_nty, mode, nw.view_of(), 0u64, body_node, fail_var, err_msg)
     e.pop_vars(2u64)
     e.emit_case_list(list_term, e.ast.add_lam(e.ast.add_lam(inner)), e.emit_pat_fail(fail_var, err_msg))
 }
@@ -3081,7 +2593,6 @@ priv fn Emitter.emit_match_enum_switch_core(
     arm_off: u32,
     arm_n: u32,
     res_cty: u32,
-    cps_opt: Option<CpsCont>,
     err_msg: str,
 ) -> Option<u32> {
     let pv = e.cp.pats.view_of()
@@ -3131,16 +2642,13 @@ priv fn Emitter.emit_match_enum_switch_core(
     let use_shared_fb_thunk = !fb_is_trivial_fail && (any_nested_needs_fb || fb_refs >= 2u64)
     let fb_thunk_term: u32 = 0u32
     let fb_fail_var: str = if fb_is_trivial_fail {
-        match cps_opt { .Some(c) => c.fail.clone(), .None => "" }
+        ""
     } else { "" }
     if bound_scrut {
         e.push_core_var(fb_bind_vid, scrut_cty, scrut_nty)
     }
     if use_shared_fb_thunk {
-        let fb_body = match cps_opt {
-            .Some(c) => e.emit_cps_node(fb_body_node, c.clone_cont())
-            .None => e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
-        }
+        let fb_body = e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
         fb_thunk_term = e.ast.add_delay(fb_body)
         let fbn = e.fresh_tmp("__mfb")
         e.push_tmp(fbn, CTY_UNIT, TY_NASH_UNIT)
@@ -3167,12 +2675,9 @@ priv fn Emitter.emit_match_enum_switch_core(
                 let bt = if fb_fail_var != "" {
                     e.emit_pat_fail(fb_fail_var, err_msg)
                 } else if fb_is_trivial_fail {
-                    match cps_opt { .Some(c) => e.emit_cps_fail(c.fail), .None => e.emit_fail(err_msg) }
+                    e.emit_fail(err_msg)
                 } else {
-                    match cps_opt {
-                        .Some(c) => e.emit_cps_node(fb_body_node, c.clone_cont())
-                        .None => e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
-                    }
+                    e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
                 }
                 e.pop_vars(1u64)
                 brs.push(e.ast.add_lam(bt))
@@ -3181,12 +2686,9 @@ priv fn Emitter.emit_match_enum_switch_core(
                 let bt = if fb_fail_var != "" {
                     e.emit_pat_fail(fb_fail_var, err_msg)
                 } else if fb_is_trivial_fail {
-                    match cps_opt { .Some(c) => e.emit_cps_fail(c.fail), .None => e.emit_fail(err_msg) }
+                    e.emit_fail(err_msg)
                 } else {
-                    match cps_opt {
-                        .Some(c) => e.emit_cps_node(fb_body_node, c.clone_cont())
-                        .None => e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
-                    }
+                    e.emit_coerce_core(e.emit_node(fb_body_node), e.cp.node_ty(fb_body_node), res_cty)
                 }
                 e.pop_vars(arity)
                 for _ in 0..arity { bt = e.ast.add_lam(bt) }
@@ -3201,7 +2703,7 @@ priv fn Emitter.emit_match_enum_switch_core(
                 let f_tmp = e.fresh_tmp("__mfields")
                 e.push_tmp(f_tmp, CTY_UNIT, TY_NASH_DATA)
                 let nw = Vec.new<CorePatWork>()
-                let bt = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), Vec.new<u32>(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, cps_opt, fb_fail_var, err_msg)
+                let bt = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), Vec.new<u32>(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, fb_fail_var, err_msg)
                 e.pop_vars(1u64)
                 brs.push(e.ast.add_lam(bt))
             } else {
@@ -3215,10 +2717,7 @@ priv fn Emitter.emit_match_enum_switch_core(
                         e.push_tmp("_", CTY_DATA, TY_NASH_DATA)
                     }
                 }
-                let bn = match cps_opt {
-                    .Some(c) => e.emit_cps_node(bnode, c.clone_cont())
-                    .None => e.emit_coerce_core(e.emit_node(bnode), e.cp.node_ty(bnode), res_cty)
-                }
+                let bn = e.emit_coerce_core(e.emit_node(bnode), e.cp.node_ty(bnode), res_cty)
                 e.pop_vars(nf)
                 for _ in 0..nf { bn = e.ast.add_lam(bn) }
                 brs.push(bn)
@@ -3240,12 +2739,12 @@ priv fn Emitter.emit_match_enum_switch_core(
                     for k in 0..args.len() { fntys.push(pv.nash_ty[args[k].to_u64()]) }
                     let nw = Vec.new<CorePatWork>()
                     if is_last_arm {
-                        cur = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, cps_opt, fb_fail_var, err_msg)
+                        cur = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, fb_fail_var, err_msg)
                     } else {
                         let next_thunk = e.ast.add_delay(cur)
                         let lfv = e.fresh_tmp("__mf")
                         e.push_tmp(lfv, CTY_UNIT, TY_NASH_UNIT)
-                        let arm_t = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, cps_opt, lfv, err_msg)
+                        let arm_t = e.emit_pat_data_ctor_peel(args.view_of(), Vec.new<u32>(), fntys.view_of(), 0u64, e.tmp_term(f_tmp), 0u32, mut nw, 0u64, bnode, lfv, err_msg)
                         e.pop_vars(1u64)
                         cur = e.ast.add_apply(e.ast.add_lam(arm_t), next_thunk)
                     }
@@ -3290,12 +2789,12 @@ priv fn Emitter.emit_match_enum_switch_core(
                         }
                     }
                     if is_last_arm {
-                        cur = e.emit_pat_work_core(work.view_of(), 0u64, bnode, cps_opt, fb_fail_var, err_msg)
+                        cur = e.emit_pat_work_core(work.view_of(), 0u64, bnode, fb_fail_var, err_msg)
                     } else {
                         let next_thunk = e.ast.add_delay(cur)
                         let lfv = e.fresh_tmp("__mf")
                         e.push_tmp(lfv, CTY_UNIT, TY_NASH_UNIT)
-                        let arm_t = e.emit_pat_work_core(work.view_of(), 0u64, bnode, cps_opt, lfv, err_msg)
+                        let arm_t = e.emit_pat_work_core(work.view_of(), 0u64, bnode, lfv, err_msg)
                         e.pop_vars(1u64)
                         cur = e.ast.add_apply(e.ast.add_lam(arm_t), next_thunk)
                     }
@@ -3330,7 +2829,6 @@ priv fn Emitter.emit_match_core(
     res_cty: u32,
     scrut_nty: u32,
     err_msg: str,
-    cps_opt: Option<CpsCont>,
 ) -> u32 {
     let scrut_cty = e.cp.node_ty(scrut_node)
     let scrut_t = e.emit_node(scrut_node)
@@ -3344,7 +2842,7 @@ priv fn Emitter.emit_match_core(
     }
     match nv_opt {
         .Some(nv) if nv > 0u64 => {
-            match e.emit_match_enum_switch_core(scrut_t, scrut_cty, scrut_nty, nv, arm_off, arm_n, res_cty, cps_opt, err_msg) {
+            match e.emit_match_enum_switch_core(scrut_t, scrut_cty, scrut_nty, nv, arm_off, arm_n, res_cty, err_msg) {
                 .Some(t) => return t
                 .None => {}
             }
@@ -3353,7 +2851,7 @@ priv fn Emitter.emit_match_core(
     }
     let s_tmp = e.fresh_tmp("__ms")
     e.push_tmp(s_tmp, scrut_cty, scrut_nty)
-    let cur = e.emit_pat_fail(match cps_opt { .Some(c) => c.fail.clone(), .None => "" }, err_msg)
+    let cur = e.emit_fail(err_msg)
     let ai = arm_n.to_u64()
     while ai > 0u64 {
         ai -= 1u64
@@ -3362,12 +2860,12 @@ priv fn Emitter.emit_match_core(
         let is_last = ai + 1u64 == arm_n.to_u64()
         let work = [CorePatWork { pat: p, tmp_name: s_tmp.clone(), cty: scrut_cty, nash_ty: scrut_nty, mode: 0u32 }]
         if is_last {
-            cur = e.emit_pat_work_core(work, 0u64, bnode, cps_opt, match cps_opt { .Some(c) => c.fail.clone(), .None => "" }, err_msg)
+            cur = e.emit_pat_work_core(work, 0u64, bnode, "", err_msg)
         } else {
             let next_thunk = e.ast.add_delay(cur)
             let lfv = e.fresh_tmp("__mf")
             e.push_tmp(lfv, CTY_UNIT, TY_NASH_UNIT)
-            let arm_t = e.emit_pat_work_core(work, 0u64, bnode, cps_opt, lfv, err_msg)
+            let arm_t = e.emit_pat_work_core(work, 0u64, bnode, lfv, err_msg)
             e.pop_vars(1u64)
             cur = e.ast.add_apply(e.ast.add_lam(arm_t), next_thunk)
         }
@@ -3670,7 +3168,7 @@ priv fn Emitter.emit_assert_some_by_idx_core(mut e: Emitter, qi: u64, err_msg: s
     e.ast.add_apply(e.ast.add_lam(guarded), idx_nat)
 }
 
-priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<CpsCont>) -> u32 {
+priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64) -> u32 {
     let q_src = e.cp.queries[qi].source
     let q1_var = e.cp.queries[qi].elem_var
     let q1_pred = e.cp.queries[qi].predicate
@@ -3681,7 +3179,6 @@ priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<C
     let ca = e.cp.queries[qi].cont_var_a
     let cb = e.cp.queries[qi].cont_var_b
     let cbody = e.cp.queries[qi].cont_body
-    let fail_var = match cps_opt { .Some(c) => c.fail.clone(), .None => "" }
     let fail_none_msg = e.cp.str_of(e.cp.queries[qi].fail_none_id)
     let fail_dup_msg = e.cp.str_of(e.cp.queries[qi].fail_dup_id)
     let q1_cty = e.cp.var_ty(q1_var)
@@ -3706,10 +3203,7 @@ priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<C
     let src_list = e.emit_node(q_src)
     e.push_core_var(ca, e.cp.var_ty(ca), e.cp.vars.view_of().nash_ty[ca.to_u64()])
     e.push_core_var(cb, CTY_INT, TY_NASH_INT)
-    let cont_body_t = match cps_opt {
-        .Some(c) => e.emit_cps_node(cbody, c)
-        .None => e.emit_node(cbody)
-    }
+    let cont_body_t = e.emit_node(cbody)
     e.pop_vars(2u64)
     let cont_lam = e.ast.add_lam(e.ast.add_lam(cont_body_t))
 
@@ -3721,7 +3215,7 @@ priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<C
     e.push_tmp("__facc", CTY_INT, TY_NASH_INT)
 
     let call_cont = e.ast.add_apply(e.ast.add_apply(e.ast.add_var(6u32), e.ast.add_var(2u32)), e.ast.add_var(1u32))
-    let fail_none = e.emit_pat_fail(fail_var, fail_none_msg)
+    let fail_none = e.emit_fail(fail_none_msg)
     let nil_br = e.emit_case_bool(e.ast.add_var(3u32), fail_none, call_cont)
 
     let q1_slot = e.env.len()
@@ -3784,7 +3278,7 @@ priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<C
     let r_no = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(f_no, e.ast.add_var(2u32 + s)), e.ast.add_var(6u32 + s)), e.ast.add_var(5u32 + s)), e.ast.add_var(1u32))
     let f_yes = e.ast.add_apply(e.ast.add_var(8u32 + s), e.ast.add_var(8u32 + s))
     let r_yes = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(f_yes, e.ast.add_var(2u32 + s)), e.emit_bool(true)), e.ast.add_var(3u32 + s)), e.ast.add_var(1u32))
-    let fail_dup = e.emit_pat_fail(fail_var, fail_dup_msg)
+    let fail_dup = e.emit_fail(fail_dup_msg)
     let yes_br = e.emit_case_bool(e.ast.add_var(6u32 + s), r_yes, fail_dup)
     let step_body = e.emit_case_bool(p1_b, r_no, yes_br)
     e.pop_vars(1u64)
@@ -3805,7 +3299,7 @@ priv fn Emitter.emit_fused_query_core(mut e: Emitter, qi: u64, cps_opt: Option<C
 
 priv fn Emitter.emit_query_core(mut e: Emitter, qi: u64, res_cty: u32) -> u32 {
     if e.cp.queries[qi].fused {
-        return e.emit_fused_query_core(qi, .None)
+        return e.emit_fused_query_core(qi)
     }
     let kind = e.cp.queries[qi].kind
     let q_el = e.cp.queries[qi].elem_var
@@ -3991,127 +3485,8 @@ priv fn Emitter.emit_query_core(mut e: Emitter, qi: u64, res_cty: u32) -> u32 {
     e.pop_and_wrap_cse(loop_res, licm_inits.view_of(), licm_ne, licm_nh)
 }
 
-priv fn Emitter.emit_query_cps_core(mut e: Emitter, qi: u64, cont: CpsCont) -> u32 {
-    if e.cp.queries[qi].fused {
-        return e.emit_fused_query_core(qi, .Some(cont.clone_cont()))
-    }
-    let kind = e.cp.queries[qi].kind
-    let q_el = e.cp.queries[qi].elem_var
-    let q_src = e.cp.queries[qi].source
-    let q_by = e.cp.queries[qi].by_index
-    let q_pred = e.cp.queries[qi].predicate
-    let q_harr = e.cp.queries[qi].hoisted_arr_var
-    let q_hlen = e.cp.queries[qi].hoisted_len_var
-    let q_el_cty = if q_el != NO_NODE { e.cp.var_ty(q_el) } else { CTY_DATA }
-    let src_cty = e.cp.node_ty(q_src)
-    let k_ok = cont.ok.clone()
-    let k_fail = cont.fail.clone()
-
-    if kind == .Some && q_by != NO_NODE {
-        if q_harr != NO_NODE {
-            let idx_nat = e.emit_node(q_by)
-            let itmp = e.fresh_tmp("__hidx")
-            e.push_tmp(itmp, CTY_INT, TY_NASH_INT)
-            let picked = e.emit_app2(uplc.BI_INDEX_ARRAY, e.core_var_term(q_harr), e.ast.add_var(1u32))
-            e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-            let pb = e.emit_node(q_pred)
-            let ok_t = e.emit_cps_val(cont, e.ast.add_var(1u32), q_el_cty)
-            let body = e.emit_case_bool(pb, e.emit_cps_fail(k_fail), ok_t)
-            e.pop_vars(1u64)
-            let do_pick = e.ast.add_apply(e.ast.add_lam(body), picked)
-            let len_t = if q_hlen != NO_NODE { e.core_var_term(q_hlen) } else { e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.core_var_term(q_harr)) }
-            let hi_chk = e.emit_case_bool(e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.ast.add_var(1u32), len_t), e.emit_cps_fail(k_fail), do_pick)
-            let bounds_chk = e.emit_case_bool(e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.ast.add_var(1u32), e.emit_int(0i64)), hi_chk, e.emit_cps_fail(k_fail))
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(bounds_chk), idx_nat)
-        }
-        let idx_nat = e.emit_node(q_by)
-        if e.is_nonneg_int_const(idx_nat) {
-            let dropped = e.emit_app2(uplc.BI_DROP_LIST, idx_nat, e.emit_node(q_src))
-            e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-            e.push_tmp("__tl", src_cty, TY_NASH_DATA)
-            let pb = e.emit_node(q_pred)
-            let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), q_el_cty)
-            let body = e.emit_case_bool(pb, e.emit_cps_fail(k_fail), ok_t)
-            e.pop_vars(2u64)
-            return e.emit_case_list(dropped, e.ast.add_lam(e.ast.add_lam(body)), e.emit_cps_fail(k_fail))
-        }
-        let itmp = e.fresh_tmp("__cbidx")
-        e.push_tmp(itmp, CTY_INT, TY_NASH_INT)
-        let dropped = e.emit_app2(uplc.BI_DROP_LIST, e.tmp_term(itmp), e.emit_node(q_src))
-        e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-        e.push_tmp("__tl", src_cty, TY_NASH_DATA)
-        let pb = e.emit_node(q_pred)
-        let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), q_el_cty)
-        let body = e.emit_case_bool(pb, e.emit_cps_fail(k_fail), ok_t)
-        e.pop_vars(2u64)
-        let lookup = e.emit_case_list(dropped, e.ast.add_lam(e.ast.add_lam(body)), e.emit_cps_fail(k_fail))
-        let guarded = e.emit_case_bool(e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(itmp), e.emit_int(0i64)), lookup, e.emit_cps_fail(k_fail))
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(guarded), idx_nat)
-    }
-
-    let src_list = e.emit_node(q_src)
-    if kind == .Some {
-        e.push_tmp_self("__qf")
-        e.push_tmp("__ql", src_cty, TY_NASH_DATA)
-        let fail_none = e.emit_cps_fail(k_fail)
-        e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-        e.push_tmp("__qtl", src_cty, TY_NASH_DATA)
-        let pb = e.emit_node(q_pred)
-        let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_var(4u32), e.ast.add_var(4u32)), e.ast.add_var(1u32))
-        let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), q_el_cty)
-        let cons_body = e.emit_case_bool(pb, rec, ok_t)
-        e.pop_vars(2u64)
-        let loop_body = e.emit_case_list(e.ast.add_var(1u32), e.ast.add_lam(e.ast.add_lam(cons_body)), fail_none)
-        e.pop_vars(2u64)
-        let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-        return e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), src_list)
-    }
-    if kind == .Only {
-        e.push_tmp_self("__qf")
-        e.push_tmp("__ql", src_cty, TY_NASH_DATA)
-        e.push_tmp("__qfound", CTY_BOOL, TY_NASH_BOOL)
-        e.push_tmp("__qwin", q_el_cty, TY_NASH_DATA)
-        let fail_none = e.emit_cps_fail(k_fail)
-        let ok_win = e.emit_cps_val(cont, e.ast.add_var(1u32), q_el_cty)
-        let nil_br = e.emit_case_bool(e.ast.add_var(2u32), fail_none, ok_win)
-        e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-        e.push_tmp("__qtl", src_cty, TY_NASH_DATA)
-        let pb = e.emit_node(q_pred)
-        let r_no = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_var(6u32), e.ast.add_var(6u32)), e.ast.add_var(1u32)), e.ast.add_var(4u32)), e.ast.add_var(3u32))
-        let r_yes = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_var(6u32), e.ast.add_var(6u32)), e.ast.add_var(1u32)), e.emit_bool(true)), e.ast.add_var(2u32))
-        let yes_br = e.emit_case_bool(e.ast.add_var(4u32), r_yes, e.emit_cps_fail(k_fail))
-        let cons_body = e.emit_case_bool(pb, r_no, yes_br)
-        e.pop_vars(2u64)
-        let loop_body = e.emit_case_list(e.ast.add_var(3u32), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_br)
-        e.pop_vars(4u64)
-        let loop_fn = e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(loop_body))))
-        let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-        return e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(fix, loop_fn), src_list), e.emit_bool(false)), e.emit_unit())
-    }
-    if kind == .All || kind == .None {
-        e.push_tmp_self("__qf")
-        e.push_tmp("__ql", src_cty, TY_NASH_DATA)
-        let ok_done = e.emit_cps_ok(k_ok, e.emit_unit())
-        e.push_core_var(q_el, q_el_cty, e.cp.queries[qi].elem_nash_ty)
-        e.push_tmp("__qtl", src_cty, TY_NASH_DATA)
-        let pb = e.emit_node(q_pred)
-        let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_var(4u32), e.ast.add_var(4u32)), e.ast.add_var(1u32))
-        let fail_q = e.emit_cps_fail(k_fail)
-        let cons_body = if kind == .All { e.emit_case_bool(pb, fail_q, rec) } else { e.emit_case_bool(pb, rec, fail_q) }
-        e.pop_vars(2u64)
-        let loop_body = e.emit_case_list(e.ast.add_var(1u32), e.ast.add_lam(e.ast.add_lam(cons_body)), ok_done)
-        e.pop_vars(2u64)
-        let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-        return e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), src_list)
-    }
-    let qt = e.emit_query_core(qi, cont.ty)
-    e.emit_cps_val(cont, qt, cont.ty)
-}
-
 // ---------------------------------------------------------------------------
-// Stdlib Emission (Direct & 2-Continuation CPS, Driven Exclusively by `CoreTy`)
+// Stdlib Emission (Driven Exclusively by `CoreTy`)
 // ---------------------------------------------------------------------------
 
 priv fn Emitter.cb_arg_coerce(mut e: Emitter, elem_term: u32, elem_cty: u32, want_cty: u32) -> u32 {
@@ -4809,7 +4184,23 @@ priv fn Emitter.emit_stdlib_special_core(
         let kd = e.emit_encode_val(terms[0], ctys[0], CTY_DATA)
         let vd = e.emit_encode_val(terms[1], ctys[1], CTY_DATA)
         let m_t = if ctys[2] == CTY_DATA { e.emit_app1(uplc.BI_UN_MAP_DATA, terms[2]) } else { terms[2] }
-        return e.emit_app2(uplc.BI_MK_CONS, e.emit_app2(uplc.BI_MK_PAIR_DATA, kd, vd), m_t)
+        // k(9), v(8), p(7), f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
+        let eq = e.emit_app2(uplc.BI_EQUALS_DATA, e.ast.add_var(2u32), e.ast.add_var(9u32))
+        let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_var(6u32), e.ast.add_var(6u32)), e.ast.add_var(3u32))
+        let keep = e.emit_app2(uplc.BI_MK_CONS, e.ast.add_var(4u32), rec)
+        let replace = e.emit_app2(uplc.BI_MK_CONS, e.ast.add_var(7u32), e.ast.add_var(3u32))
+        let pair_body = e.emit_case_bool(eq, keep, replace)
+        let cons_body = e.emit_case_pair(e.ast.add_var(2u32), e.ast.add_lam(e.ast.add_lam(pair_body)))
+        let pty = e.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+        let nil = e.ast.add_const(e.arena.mk_nil_list(pty))
+        let append = e.emit_app2(uplc.BI_MK_CONS, e.ast.add_var(3u32), nil)
+        let loop_body = e.emit_case_list(e.ast.add_var(1u32), e.ast.add_lam(e.ast.add_lam(cons_body)), append)
+        let loop_fn = e.ast.add_lam(e.ast.add_lam(loop_body))
+        let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
+        let pair = e.emit_app2(uplc.BI_MK_PAIR_DATA, e.ast.add_var(2u32), e.ast.add_var(1u32))
+        let with_pair = e.ast.add_apply(e.ast.add_lam(e.ast.add_apply(fix, loop_fn)), pair)
+        let with_kv = e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(with_pair)), kd), vd)
+        return e.ast.add_apply(with_kv, m_t)
     }
     if sid == SP_MAP_HAS || sid == SP_MAP_GET {
         let k_kind = e.core_scalar_key_kind(ctys[0], nash_ret_ty)
@@ -4949,272 +4340,8 @@ priv fn Emitter.emit_stdlib_fn_val_core(mut e: Emitter, std_idx: u32, fn_cty: u3
     body
 }
 
-priv fn Emitter.emit_map_get_terms_cps_core(
-    mut e: Emitter,
-    kt: u32,
-    k_cty: u32,
-    mt: u32,
-    m_cty: u32,
-    k_nash_ty: u32,
-    cont: CpsCont,
-) -> u32 {
-    let k_kind = e.core_scalar_key_kind(k_cty, k_nash_ty)
-    let k_val = if k_kind == 1u8 {
-        if e.cp.core_types.is_data_like(k_cty) { e.emit_app1(uplc.BI_UN_I_DATA, kt) } else { kt }
-    } else if k_kind == 2u8 {
-        if e.cp.core_types.is_data_like(k_cty) { e.emit_app1(uplc.BI_UN_B_DATA, kt) } else { kt }
-    } else {
-        e.emit_encode_val(kt, k_cty, CTY_DATA)
-    }
-    let m_val = if m_cty == CTY_DATA { e.emit_app1(uplc.BI_UN_MAP_DATA, mt) } else { mt }
-    let kn = e.fresh_tmp("__mgk")
-    let fn_n = e.fresh_tmp("__mgf")
-    let xs_n = e.fresh_tmp("__mgxs")
-    e.push_tmp(kn, if k_kind == 1u8 { CTY_INT } else if k_kind == 2u8 { CTY_BYTES } else { CTY_DATA }, TY_NASH_DATA)
-    e.push_tmp_self(fn_n)
-    e.push_tmp(xs_n, CTY_UNIT, TY_NASH_DATA)
-    let fail_nil = e.emit_cps_fail(cont.fail)
-    e.push_tmp("__mgp", CTY_UNIT, TY_NASH_DATA)
-    e.push_tmp("__mgt", CTY_UNIT, TY_NASH_DATA)
-    e.push_tmp("__mgpk", CTY_DATA, TY_NASH_DATA)
-    e.push_tmp("__mgpv", CTY_DATA, TY_NASH_DATA)
-    let eq = if k_kind == 1u8 {
-        e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_UN_I_DATA, e.ast.add_var(2u32)), e.tmp_term(kn))
-    } else if k_kind == 2u8 {
-        e.emit_app2(uplc.BI_EQUALS_BYTESTRING, e.emit_app1(uplc.BI_UN_B_DATA, e.ast.add_var(2u32)), e.tmp_term(kn))
-    } else {
-        e.emit_app2(uplc.BI_EQUALS_DATA, e.ast.add_var(2u32), e.tmp_term(kn))
-    }
-    let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(fn_n), e.tmp_term(fn_n)), e.ast.add_var(3u32))
-    let hit = e.emit_cps_val(cont, e.ast.add_var(1u32), CTY_DATA)
-    let pair_body = e.emit_case_bool(eq, rec, hit)
-    e.pop_vars(2u64)
-    let cons_body = e.emit_case_pair(e.ast.add_var(2u32), e.ast.add_lam(e.ast.add_lam(pair_body)))
-    e.pop_vars(2u64)
-    let loop_body = e.emit_case_list(e.tmp_term(xs_n), e.ast.add_lam(e.ast.add_lam(cons_body)), fail_nil)
-    e.pop_vars(3u64)
-    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-    let with_k = e.ast.add_apply(e.ast.add_lam(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body)))), k_val)
-    e.ast.add_apply(with_k, m_val)
-}
-
-priv fn Emitter.emit_stdlib_cps_from_env_core(
-    mut e: Emitter,
-    std_idx: u32,
-    arg_tmps: [str],
-    arg_ctys: [u32],
-    nash_ret_ty: u32,
-    cont: CpsCont,
-) -> u32 {
-    let lower = e.cp.stdlib[std_idx.to_u64()].lower
-    let is_failable = e.cp.stdlib[std_idx.to_u64()].failable
-    let na = arg_tmps.len()
-    let k_ok = cont.ok.clone()
-    let k_fail = cont.fail.clone()
-    if !is_failable {
-        let a_ts = Vec.with_capacity<u32>(na)
-        for i in 0..na { a_ts.push(e.tmp_term(arg_tmps[i])) }
-        let t = e.emit_stdlib_lowered_core(std_idx, a_ts.view_of(), arg_ctys, nash_ret_ty, cont.ty)
-        return e.emit_cps_val(cont, t, cont.ty)
-    }
-    match lower {
-        .Special(sid) => {
-            if sid == SP_MAP_GET && na == 2u64 {
-                return e.emit_map_get_terms_cps_core(e.tmp_term(arg_tmps[0]), arg_ctys[0], e.tmp_term(arg_tmps[1]), arg_ctys[1], nash_ret_ty, cont)
-            }
-            if sid == SP_MAP_FROM_DATA && na == 1u64 {
-                let dn = e.fresh_tmp("__mfd")
-                e.push_tmp(dn, CTY_DATA, TY_NASH_DATA)
-                let ok_t = e.emit_cps_val(cont, e.emit_app1(uplc.BI_UN_MAP_DATA, e.tmp_term(dn)), cont.ty)
-                let body = e.emit_choose_data(e.tmp_term(dn), e.emit_cps_fail(k_fail), ok_t, e.emit_cps_fail(k_fail), e.emit_cps_fail(k_fail), e.emit_cps_fail(k_fail))
-                e.pop_vars(1u64)
-                return e.ast.add_apply(e.ast.add_lam(body), e.tmp_term(arg_tmps[0]))
-            }
-            if sid == SP_LIST_HEAD && na == 1u64 {
-                let el_c = e.cp.core_types.list_elem_ty(arg_ctys[0])
-                e.push_tmp("__lch", el_c, TY_NASH_DATA)
-                e.push_tmp("__lct", arg_ctys[0], TY_NASH_DATA)
-                let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), el_c)
-                e.pop_vars(2u64)
-                return e.emit_case_list(e.tmp_term(arg_tmps[0]), e.ast.add_lam(e.ast.add_lam(ok_t)), e.emit_cps_fail(k_fail))
-            }
-            if sid == SP_LIST_TAIL && na == 1u64 {
-                e.push_tmp("__lth", CTY_DATA, TY_NASH_DATA)
-                e.push_tmp("__ltt", arg_ctys[0], TY_NASH_DATA)
-                let ok_t = e.emit_cps_val(cont, e.ast.add_var(1u32), arg_ctys[0])
-                e.pop_vars(2u64)
-                return e.emit_case_list(e.tmp_term(arg_tmps[0]), e.ast.add_lam(e.ast.add_lam(ok_t)), e.emit_cps_fail(k_fail))
-            }
-            if sid == SP_OPTION_UNWRAP && na == 1u64 {
-                let opt_t = e.tmp_term(arg_tmps[0])
-                let el_c = e.cp.core_types.option_payload_ty(arg_ctys[0])
-                if e.cp.core_types.is_data_like(arg_ctys[0]) {
-                    let dn = e.fresh_tmp("__ocpd")
-                    let tn = e.fresh_tmp("__ocpt")
-                    let fn_n = e.fresh_tmp("__ocpfs")
-                    e.push_tmp(dn, CTY_DATA, TY_NASH_DATA)
-                    e.push_tmp(tn, CTY_INT, TY_NASH_INT)
-                    e.push_tmp(fn_n, CTY_UNIT, TY_NASH_DATA)
-                    e.push_tmp("__ocph", el_c, TY_NASH_DATA)
-                    e.push_tmp("__ocptl", CTY_UNIT, TY_NASH_DATA)
-                    let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), el_c)
-                    e.pop_vars(2u64)
-                    let some_fs = e.emit_case_list(e.tmp_term(fn_n), e.ast.add_lam(e.ast.add_lam(ok_t)), e.emit_cps_fail(k_fail))
-                    let constr_body = e.emit_case_bool(e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(tn), e.emit_int(0i64)), e.emit_cps_fail(k_fail), some_fs)
-                    e.pop_vars(2u64)
-                    let c_br = e.emit_case_pair(e.emit_app1(uplc.BI_UN_CONSTR_DATA, e.tmp_term(dn)), e.ast.add_lam(e.ast.add_lam(constr_body)))
-                    let body = e.emit_choose_data(e.tmp_term(dn), c_br, e.emit_cps_fail(k_fail), e.emit_cps_fail(k_fail), e.emit_cps_fail(k_fail), e.emit_cps_fail(k_fail))
-                    e.pop_vars(1u64)
-                    return e.ast.add_apply(e.ast.add_lam(body), opt_t)
-                }
-                e.push_tmp("__ocpv", el_c, TY_NASH_DATA)
-                let ok_t = e.emit_cps_val(cont, e.ast.add_var(1u32), el_c)
-                e.pop_vars(1u64)
-                return e.ast.add_case(opt_t, [e.ast.add_lam(ok_t), e.emit_cps_fail(k_fail)])
-            }
-            if (sid == SP_INT_TO_BYTES_BE || sid == SP_INT_TO_BYTES_LE) && na == 2u64 {
-                let wt = e.tmp_term(arg_tmps[0])
-                let nt = e.tmp_term(arg_tmps[1])
-                let wn = e.fresh_tmp("__itbw")
-                let nn = e.fresh_tmp("__itbn")
-                e.push_tmp(wn, CTY_INT, TY_NASH_INT)
-                e.push_tmp(nn, CTY_INT, TY_NASH_INT)
-                let fits = e.emit_case_bool(e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(wn), e.emit_int(0i64)), e.emit_int_lt_pow256(e.tmp_term(nn), e.tmp_term(wn)), e.emit_int_lt_pow256(e.tmp_term(nn), e.emit_int(8192i64)))
-                let ok_b = e.emit_and_bool(e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_int(0i64), e.tmp_term(wn)), e.emit_and_bool(e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.tmp_term(wn), e.emit_int(8192i64)), e.emit_and_bool(e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_int(0i64), e.tmp_term(nn)), fits)))
-                let ok_term = e.emit_app3(uplc.BI_INTEGER_TO_BYTESTRING, e.emit_bool(sid == SP_INT_TO_BYTES_BE), e.tmp_term(wn), e.tmp_term(nn))
-                let body = e.emit_cps_guard(ok_b, ok_term, k_ok, k_fail)
-                e.pop_vars(2u64)
-                return e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(body)), wt), nt)
-            }
-            if sid == SP_VALUE_COIN && na == 3u64 {
-                let ok_b = e.emit_value_coin_ok(arg_tmps[0], arg_tmps[1], arg_tmps[2])
-                let ok_term = e.emit_app4(uplc.BI_INSERT_COIN, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[2]), e.ast.add_const(uplc.mk_empty_value(mut e.arena)))
-                return e.emit_cps_guard(ok_b, ok_term, k_ok, k_fail)
-            }
-            if sid == SP_VALUE_SUB && na == 2u64 {
-                let ok_b = e.emit_value_sub_ok(arg_tmps[0], arg_tmps[1])
-                let ok_term = e.emit_app2(uplc.BI_UNION_VALUE, e.tmp_term(arg_tmps[0]), e.emit_app2(uplc.BI_SCALE_VALUE, e.emit_int(-1i64), e.tmp_term(arg_tmps[1])))
-                return e.emit_cps_guard(ok_b, ok_term, k_ok, k_fail)
-            }
-        }
-        .Direct(btag) => {
-            if (btag == uplc.BI_DIVIDE_INTEGER || btag == uplc.BI_MOD_INTEGER || btag == uplc.BI_QUOTIENT_INTEGER || btag == uplc.BI_REMAINDER_INTEGER) && na == 2u64 {
-                let is_zero = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(arg_tmps[1]), e.emit_int(0i64))
-                let ok_t = e.emit_cps_ok(k_ok, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])))
-                return e.emit_case_bool(is_zero, ok_t, e.emit_cps_fail(k_fail))
-            }
-            if btag == uplc.BI_EXP_MOD_INTEGER && na == 3u64 {
-                let ok_b = e.emit_exp_mod_ok(arg_tmps[0], arg_tmps[1], arg_tmps[2])
-                return e.emit_cps_guard(ok_b, e.emit_app3(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[2])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_CONS_BYTESTRING && na == 2u64 {
-                let ok_b = e.emit_int_in_range_bool(e.tmp_term(arg_tmps[0]), 0i64, e.emit_int(256i64))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_DECODE_UTF8 && na == 1u64 {
-                let ok_b = e.emit_is_valid_utf8(e.tmp_term(arg_tmps[0]))
-                return e.emit_cps_guard(ok_b, e.emit_app1(btag, e.tmp_term(arg_tmps[0])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_REPLICATE_BYTE && na == 2u64 {
-                let ok_b = e.emit_and_bool(e.emit_int_in_range_bool(e.tmp_term(arg_tmps[0]), 0i64, e.emit_int(8193i64)), e.emit_int_in_range_bool(e.tmp_term(arg_tmps[1]), 0i64, e.emit_int(256i64)))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if (btag == uplc.BI_UN_CONSTR_DATA || btag == uplc.BI_UN_MAP_DATA || btag == uplc.BI_UN_LIST_DATA || btag == uplc.BI_UN_I_DATA || btag == uplc.BI_UN_B_DATA) && na == 1u64 {
-                let ok_t = e.emit_cps_val(cont, e.emit_app1(btag, e.tmp_term(arg_tmps[0])), cont.ty)
-                let c_br = if btag == uplc.BI_UN_CONSTR_DATA { ok_t } else { e.emit_cps_fail(k_fail) }
-                let m_br = if btag == uplc.BI_UN_MAP_DATA { ok_t } else { e.emit_cps_fail(k_fail) }
-                let l_br = if btag == uplc.BI_UN_LIST_DATA { ok_t } else { e.emit_cps_fail(k_fail) }
-                let i_br = if btag == uplc.BI_UN_I_DATA { ok_t } else { e.emit_cps_fail(k_fail) }
-                let b_br = if btag == uplc.BI_UN_B_DATA { ok_t } else { e.emit_cps_fail(k_fail) }
-                return e.emit_choose_data(e.tmp_term(arg_tmps[0]), c_br, m_br, l_br, i_br, b_br)
-            }
-            if btag == uplc.BI_UN_VALUE_DATA && na == 1u64 {
-                let dn = e.fresh_tmp("__uvd")
-                e.push_tmp(dn, CTY_DATA, TY_NASH_DATA)
-                let ok_b = e.emit_is_valid_value_data(dn)
-                let body = e.emit_cps_guard(ok_b, e.emit_app1(btag, e.tmp_term(dn)), k_ok, k_fail)
-                e.pop_vars(1u64)
-                return e.ast.add_apply(e.ast.add_lam(body), e.emit_encode_val(e.tmp_term(arg_tmps[0]), arg_ctys[0], CTY_DATA))
-            }
-            if btag == uplc.BI_INSERT_COIN && na == 4u64 {
-                let ok_b = e.emit_value_coin_ok(arg_tmps[0], arg_tmps[1], arg_tmps[2])
-                return e.emit_cps_guard(ok_b, e.emit_app4(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[2]), e.tmp_term(arg_tmps[3])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_UNION_VALUE && na == 2u64 {
-                let ok_b = e.emit_value_union_ok(e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_VALUE_CONTAINS && na == 2u64 {
-                let ok_b = e.emit_and_bool(e.emit_value_all_pos(e.tmp_term(arg_tmps[0])), e.emit_value_all_pos(e.tmp_term(arg_tmps[1])))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_SCALE_VALUE && na == 2u64 {
-                let ok_b = e.emit_value_scale_ok(e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if (btag == uplc.BI_KEEP_POLICIES || btag == uplc.BI_DROP_POLICIES) && na == 2u64 {
-                let ok_b = e.emit_list_len_le(e.tmp_term(arg_tmps[0]), 256i64)
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-            if (btag == uplc.BI_VERIFY_ED25519_SIGNATURE || btag == uplc.BI_VERIFY_SCHNORR_SECP256K1_SIGNATURE) && na == 3u64 {
-                let pk_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[0])), e.emit_int(32i64))
-                let sg_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[2])), e.emit_int(64i64))
-                return e.emit_cps_guard(e.emit_and_bool(pk_ok, sg_ok), e.emit_app3(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[2])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_VERIFY_ECDSA_SECP256K1_SIGNATURE && na == 3u64 {
-                let pk_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[0])), e.emit_int(33i64))
-                let ms_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[1])), e.emit_int(32i64))
-                let sg_ok = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[2])), e.emit_int(64i64))
-                return e.emit_cps_guard(e.emit_and_bool(pk_ok, e.emit_and_bool(ms_ok, sg_ok)), e.emit_app3(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[2])), k_ok, k_fail)
-            }
-            if (btag == uplc.BI_BLS12_381_G1_UNCOMPRESS || btag == uplc.BI_BLS12_381_G2_UNCOMPRESS) && na == 1u64 {
-                let wl = if btag == uplc.BI_BLS12_381_G1_UNCOMPRESS { 48i64 } else { 96i64 }
-                let ok_b = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[0])), e.emit_int(wl))
-                return e.emit_cps_guard(ok_b, e.emit_app1(btag, e.tmp_term(arg_tmps[0])), k_ok, k_fail)
-            }
-            if (btag == uplc.BI_BLS12_381_G1_HASH_TO_GROUP || btag == uplc.BI_BLS12_381_G2_HASH_TO_GROUP) && na == 2u64 {
-                let ok_b = e.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[1])), e.emit_int(255i64))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-        }
-        .Swap2(btag) => {
-            if btag == uplc.BI_INDEX_BYTESTRING && na == 2u64 {
-                let ok_b = e.emit_int_in_range_bool(e.tmp_term(arg_tmps[0]), 0i64, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[1])))
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[0])), k_ok, k_fail)
-            }
-            if btag == uplc.BI_INDEX_ARRAY && na == 2u64 {
-                let ok_b = e.emit_int_in_range_bool(e.tmp_term(arg_tmps[0]), 0i64, e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.tmp_term(arg_tmps[1])))
-                let el_c = e.cp.core_types.array_elem_ty(arg_ctys[1])
-                let ok_t = e.emit_cps_val(cont, e.emit_app2(btag, e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[0])), el_c)
-                return e.emit_case_bool(ok_b, e.emit_cps_fail(k_fail), ok_t)
-            }
-            if btag == uplc.BI_MULTI_INDEX_ARRAY && na == 2u64 {
-                let ok_b = e.emit_all_ints_in_range(e.tmp_term(arg_tmps[0]), e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.tmp_term(arg_tmps[1])), 1024i64)
-                let ok_t = e.emit_cps_val(cont, e.emit_app2(btag, e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[0])), cont.ty)
-                return e.emit_case_bool(ok_b, e.emit_cps_fail(k_fail), ok_t)
-            }
-            if btag == uplc.BI_READ_BIT && na == 2u64 {
-                let tb = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[1])), e.emit_int(8i64))
-                let ok_b = e.emit_int_in_range_bool(e.tmp_term(arg_tmps[0]), 0i64, tb)
-                return e.emit_cps_guard(ok_b, e.emit_app2(btag, e.tmp_term(arg_tmps[1]), e.tmp_term(arg_tmps[0])), k_ok, k_fail)
-            }
-        }
-        .Rot3LastFirst(btag) => {
-            if btag == uplc.BI_WRITE_BITS && na == 3u64 {
-                let tb = e.emit_app2(uplc.BI_MULTIPLY_INTEGER, e.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, e.tmp_term(arg_tmps[2])), e.emit_int(8i64))
-                let ok_b = e.emit_all_ints_in_range(e.tmp_term(arg_tmps[0]), tb, 0i64)
-                return e.emit_cps_guard(ok_b, e.emit_app3(btag, e.tmp_term(arg_tmps[2]), e.tmp_term(arg_tmps[0]), e.tmp_term(arg_tmps[1])), k_ok, k_fail)
-            }
-        }
-    }
-    let a_ts = Vec.with_capacity<u32>(na)
-    for i in 0..na { a_ts.push(e.tmp_term(arg_tmps[i])) }
-    let t = e.emit_stdlib_lowered_core(std_idx, a_ts.view_of(), arg_ctys, nash_ret_ty, cont.ty)
-    e.emit_cps_val(cont, t, cont.ty)
-}
-
 // ---------------------------------------------------------------------------
-// Core Function, Direct Expression, & 2-Continuation CPS Emitters
+// Core Function & Expression Emitters
 // ---------------------------------------------------------------------------
 
 priv fn Emitter.emit_fn_value(mut e: Emitter, fid: u32) -> u32 {
@@ -5522,7 +4649,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
     if kind == CK_VALIDATE {
         let src_c = e.cp.node_ty(a)
         let st = e.emit_node(a)
-        return e.emit_bind_validate_cont(NO_NODE, ty, c, st, src_c, b, e.cp.str_of(off), NO_NODE, .None)
+        return e.emit_bind_validate_cont(NO_NODE, ty, c, st, src_c, b, e.cp.str_of(off), NO_NODE)
     }
     if kind == CK_PROJECT_SOP {
         return e.emit_project_sop_field(a, e.cp.node_ty(a), b.to_u64())
@@ -5545,7 +4672,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
             if off == 1u32 && v_mode == 0u32 && e.cp.core_types.is_data_like(e.cp.var_ty(a)) {
                 return e.emit_direct_record_let_peel(a, e.cp.var_ty(a), v_nty, scrut_t, c, v_err)
             }
-            return e.emit_bind_validate_cont(a, e.cp.var_ty(a), v_nty, scrut_t, v_scrut_c, v_mode, v_err, c, .None)
+            return e.emit_bind_validate_cont(a, e.cp.var_ty(a), v_nty, scrut_t, v_scrut_c, v_mode, v_err, c)
         }
         let vt = e.emit_node(b)
         e.push_core_var(a, e.cp.var_ty(a), e.cp.vars.view_of().nash_ty[a.to_u64()])
@@ -5562,7 +4689,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
         let s_tmp = e.fresh_tmp("__lp")
         e.push_tmp(s_tmp, val_c, e.cp.pats.view_of().nash_ty[off.to_u64()])
         e.pending_prof_end = saved_pe
-        let body = e.emit_pat_work_core([CorePatWork { pat: off, tmp_name: s_tmp, cty: val_c, nash_ty: e.cp.pats.view_of().nash_ty[off.to_u64()], mode: n }], 0u64, c, .None, "", e.cp.str_of(b))
+        let body = e.emit_pat_work_core([CorePatWork { pat: off, tmp_name: s_tmp, cty: val_c, nash_ty: e.cp.pats.view_of().nash_ty[off.to_u64()], mode: n }], 0u64, c, "", e.cp.str_of(b))
         e.pop_vars(1u64)
         return e.ast.add_apply(e.ast.add_lam(body), val_t)
     }
@@ -5641,7 +4768,7 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
         return e.emit_case_bool(ct, ft, tt)
     }
     if kind == CK_MATCH {
-        return e.emit_match_core(a, off, n, ty, c, e.cp.str_of(b), .None)
+        return e.emit_match_core(a, off, n, ty, c, e.cp.str_of(b))
     }
     if kind == CK_ASSERT {
         if e.cp.node_ty(a) != CTY_BOOL {
@@ -5721,46 +4848,6 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
         }
         return lookup
     }
-    if kind == CK_HOLDS {
-        let ok_n = e.fresh_tmp("__hok")
-        let fail_n = e.fresh_tmp("__hfl")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        e.push_tmp(fail_n, CTY_UNIT, TY_NASH_UNIT)
-        let cps = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: fail_n, ty: e.cp.node_ty(a), nash_ty: TY_NASH_DATA, discard: true })
-        e.pop_vars(2u64)
-        return e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(cps)), e.ast.add_lam(e.emit_bool(true))), e.ast.add_delay(e.emit_bool(false)))
-    }
-    if kind == CK_OPT {
-        let ok_n = e.fresh_tmp("__ook")
-        let fail_n = e.fresh_tmp("__ofl")
-        let is_data = e.cp.core_types.is_data_like(ty)
-        let inner_c = e.cp.core_types.option_payload_ty(ty)
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        e.push_tmp(fail_n, CTY_UNIT, TY_NASH_UNIT)
-        let cps = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: fail_n, ty: inner_c, nash_ty: c, discard: false })
-        e.pop_vars(2u64)
-        let some_lam = if is_data {
-            e.ast.add_lam(e.emit_app2(uplc.BI_CONSTR_DATA, e.emit_int(0i64), e.emit_data_list([e.ast.add_var(1u32)])))
-        } else {
-            e.ast.add_lam(e.ast.add_constr(0u64, [e.ast.add_var(1u32)]))
-        }
-        let none_delay = if is_data {
-            e.ast.add_delay(e.emit_app2(uplc.BI_CONSTR_DATA, e.emit_int(1i64), e.ast.add_const(e.arena.mk_nil_list(uplc.TY_DATA))))
-        } else {
-            e.ast.add_delay(e.ast.add_constr(1u64, Vec.new<u32>()))
-        }
-        return e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(cps)), some_lam), none_delay)
-    }
-    if kind == CK_FALLBACK {
-        let ok_n = e.fresh_tmp("__eok")
-        let fail_n = e.fresh_tmp("__efl")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        e.push_tmp(fail_n, CTY_UNIT, TY_NASH_UNIT)
-        let cps = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: fail_n, ty, nash_ty: TY_NASH_DATA, discard: false })
-        e.pop_vars(2u64)
-        let rhs_d = e.ast.add_delay(e.emit_node(b))
-        return e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(cps)), e.ast.add_lam(e.ast.add_var(1u32))), rhs_d)
-    }
     if kind == CK_PROF_SPAN {
         let (sm, em) = e.prof_marker_pair(e.cp.str_of(b), line, e.cp.str_of(c))
         let start_call = e.emit_prof_trace(sm, e.emit_unit())
@@ -5784,587 +4871,6 @@ priv fn Emitter.emit_node(mut e: Emitter, nid: u32) -> u32 {
         return e.ast.add_apply(e.ast.add_lam(inner), start_call)
     }
     e.emit_unit()
-}
-
-priv fn core_node_may_fail(cp: CoreProgram, nid: u32) -> bool {
-    if nid == NO_NODE { return false }
-    let nv = cp.nodes.view_of()
-    let i = nid.to_u64()
-    let k = nv.kind[i]
-    let a = nv.a[i]
-    let b = nv.b[i]
-    let c = nv.c[i]
-    if k == CK_FAIL || k == CK_VALIDATE || k == CK_ASSERT || k == CK_ASSERT_SOME_BY_IDX || k == CK_QUERY || k == CK_INDEX || k == CK_INDEX_HOISTED || k == CK_LET_PAT || k == CK_CALL || k == CK_CALL_FN || k == CK_SCRIPT_CALL || k == CK_MATCH {
-        return true
-    }
-    if k == CK_STDLIB {
-        if cp.stdlib[a.to_u64()].failable { return true }
-        let off = nv.off[i].to_u64()
-        let n = nv.n[i].to_u64()
-        for j in 0..n { if core_node_may_fail(cp, cp.kids[off + j]) { return true } }
-        return false
-    }
-    if k == CK_BINARY {
-        let op = binop_from_u32(a)
-        if op == .Quot || op == .Rem { return true }
-        if (op == .LtEq || op == .GtEq) && nv.ty[b.to_u64()] == CTY_VALUE { return true }
-        return core_node_may_fail(cp, b) || core_node_may_fail(cp, c)
-    }
-    if k == CK_LET { return core_node_may_fail(cp, b) || core_node_may_fail(cp, c) }
-    if k == CK_IF { return core_node_may_fail(cp, a) || core_node_may_fail(cp, b) || core_node_may_fail(cp, c) }
-    if k == CK_DECODE { return b != DK_TRUST_TYPED || core_node_may_fail(cp, a) }
-    if k == CK_ENCODE || k == CK_PROF_SPAN || k == CK_PROJECT_DATA || k == CK_PROJECT_SOP { return core_node_may_fail(cp, a) }
-    if k == CK_UNARY { return core_node_may_fail(cp, b) }
-    if k == CK_SEQ || k == CK_FALLBACK { return core_node_may_fail(cp, a) || core_node_may_fail(cp, b) }
-    if k == CK_HOIST_ARRAY { return core_node_may_fail(cp, b) || core_node_may_fail(cp, c) }
-    false
-}
-
-priv fn Emitter.emit_cps_node(mut e: Emitter, nid: u32, cont: CpsCont) -> u32 {
-    if nid == NO_NODE { return e.emit_cps_ok(cont.ok, e.emit_unit()) }
-    if e.pending_prof_end_cps != "" {
-        if e.pending_prof_skip_let_cps {
-            e.pending_prof_skip_let_cps = false
-        } else {
-            let em = e.pending_prof_end_cps.clone()
-            let restore_kf = e.pending_prof_restore_kfail.clone()
-            e.pending_prof_end_cps = ""
-            e.pending_prof_restore_kfail = ""
-            let end_call = e.emit_prof_trace(em, e.emit_unit())
-            e.push_tmp("__prof_e", CTY_UNIT, TY_NASH_UNIT)
-            let inner = e.emit_cps_node(nid, CpsCont { ok: cont.ok.clone(), fail: if restore_kf != "" { restore_kf } else { cont.fail.clone() }, ty: cont.ty, nash_ty: cont.nash_ty, discard: cont.discard })
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(inner), end_call)
-        }
-    }
-    if !core_node_may_fail(e.cp, nid) {
-        return e.emit_cps_val(cont, e.emit_node(nid), e.cp.node_ty(nid))
-    }
-    let nv = e.cp.nodes.view_of()
-    let i = nid.to_u64()
-    let kind = nv.kind[i]
-    let ty = nv.ty[i]
-    let a = nv.a[i]
-    let b = nv.b[i]
-    let c = nv.c[i]
-    let off = nv.off[i]
-    let n = nv.n[i]
-    let line = nv.line[i]
-
-    if kind == CK_FAIL { return e.emit_cps_fail(cont.fail) }
-    if kind == CK_ASSERT {
-        if e.cp.node_ty(a) != CTY_BOOL {
-            let ok_n = e.fresh_tmp("__aok")
-            e.push_tmp("_", e.cp.node_ty(a), TY_NASH_UNIT)
-            let after_a = if c == NO_NODE {
-                e.emit_cps_ok(cont.ok, e.emit_unit())
-            } else {
-                e.emit_cps_node(c, cont.clone_cont())
-            }
-            e.pop_vars(1u64)
-            let a_ok = e.ast.add_lam(after_a)
-            e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-            let c_body = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: e.cp.node_ty(a), nash_ty: TY_NASH_UNIT, discard: true })
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(c_body), a_ok)
-        }
-        e.push_tmp("__abv", CTY_BOOL, TY_NASH_BOOL)
-        let after_t = if c == NO_NODE {
-            e.emit_cps_ok(cont.ok, e.emit_unit())
-        } else {
-            e.emit_cps_node(c, cont.clone_cont())
-        }
-        let cond_br = e.emit_case_bool(e.ast.add_var(1u32), e.emit_cps_fail(cont.fail), after_t)
-        e.pop_vars(1u64)
-        let cond_ok = e.ast.add_lam(cond_br)
-        let bn = e.fresh_tmp("__ab")
-        e.push_tmp(bn, CTY_UNIT, TY_NASH_UNIT)
-        let c_body = e.emit_cps_node(a, CpsCont { ok: bn, fail: cont.fail.clone(), ty: CTY_BOOL, nash_ty: TY_NASH_BOOL, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(c_body), cond_ok)
-    }
-    if kind == CK_LET {
-        let saved_pe = e.pending_prof_end_cps.clone()
-        let saved_kf = e.pending_prof_restore_kfail.clone()
-        e.pending_prof_end_cps = ""
-        e.pending_prof_restore_kfail = ""
-        let bv_k = e.cp.nodes.view_of().kind[b.to_u64()]
-        if bv_k == CK_VALIDATE {
-            let v_scrut = e.cp.nodes.view_of().a[b.to_u64()]
-            let v_mode = e.cp.nodes.view_of().b[b.to_u64()]
-            let v_nty = e.cp.nodes.view_of().c[b.to_u64()]
-            let v_err = e.cp.str_of(e.cp.nodes.view_of().off[b.to_u64()])
-            let v_sc = e.cp.node_ty(v_scrut)
-            e.push_tmp("__vsv", v_sc, v_nty)
-            e.pending_prof_end_cps = saved_pe.clone()
-            e.pending_prof_restore_kfail = saved_kf.clone()
-            let k_val = e.emit_bind_validate_cont(a, e.cp.var_ty(a), v_nty, e.ast.add_var(1u32), v_sc, v_mode, v_err, c, .Some(cont.clone_cont()))
-            e.pending_prof_end_cps = ""
-            e.pending_prof_restore_kfail = ""
-            e.pop_vars(1u64)
-            let scrut_ok_n = e.fresh_tmp("__vsok")
-            e.push_tmp(scrut_ok_n, CTY_UNIT, TY_NASH_UNIT)
-            let eval_s = e.emit_cps_node(v_scrut, CpsCont { ok: scrut_ok_n, fail: cont.fail.clone(), ty: v_sc, nash_ty: v_nty, discard: false })
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(eval_s), e.ast.add_lam(k_val))
-        }
-        let ok_n = e.fresh_tmp("__lok")
-        let vc = e.cp.var_ty(a)
-        let vnt = e.cp.vars.view_of().nash_ty[a.to_u64()]
-        e.push_core_var(a, vc, vnt)
-        e.pending_prof_end_cps = saved_pe
-        e.pending_prof_restore_kfail = saved_kf
-        let body_cps = e.emit_cps_node(c, cont.clone_cont())
-        e.pending_prof_end_cps = ""
-        e.pending_prof_restore_kfail = ""
-        e.pop_vars(1u64)
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_v = e.emit_cps_node(b, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: vc, nash_ty: vnt, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_v), e.ast.add_lam(body_cps))
-    }
-    if kind == CK_LET_PAT {
-        let saved_pe = e.pending_prof_end_cps.clone()
-        let saved_kf = e.pending_prof_restore_kfail.clone()
-        e.pending_prof_end_cps = ""
-        e.pending_prof_restore_kfail = ""
-        let val_c = e.cp.node_ty(a)
-        let p_nty = e.cp.pats.view_of().nash_ty[off.to_u64()]
-        let s_tmp = e.fresh_tmp("__lp")
-        e.push_tmp(s_tmp, val_c, p_nty)
-        e.pending_prof_end_cps = saved_pe
-        e.pending_prof_restore_kfail = saved_kf
-        let body_cps = e.emit_pat_work_core([CorePatWork { pat: off, tmp_name: s_tmp, cty: val_c, nash_ty: p_nty, mode: n }], 0u64, c, .Some(cont.clone_cont()), cont.fail.clone(), e.cp.str_of(b))
-        e.pending_prof_end_cps = ""
-        e.pending_prof_restore_kfail = ""
-        e.pop_vars(1u64)
-        let ok_n = e.fresh_tmp("__lpok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_v = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: val_c, nash_ty: p_nty, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_v), e.ast.add_lam(body_cps))
-    }
-    if kind == CK_IF {
-        let ok_n = e.fresh_tmp("__iok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_c = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: CTY_BOOL, nash_ty: TY_NASH_BOOL, discard: false })
-        e.pop_vars(1u64)
-        e.push_tmp("__ifv", CTY_BOOL, TY_NASH_BOOL)
-        let br = e.emit_case_bool(e.ast.add_var(1u32), e.emit_cps_node(c, cont.clone_cont()), e.emit_cps_node(b, cont.clone_cont()))
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_c), e.ast.add_lam(br))
-    }
-    if kind == CK_MATCH {
-        return e.emit_match_core(a, off, n, ty, c, e.cp.str_of(b), .Some(cont.clone_cont()))
-    }
-    if kind == CK_QUERY {
-        return e.emit_query_cps_core(a.to_u64(), cont)
-    }
-    if kind == CK_ASSERT_SOME_BY_IDX {
-        let qi = a.to_u64()
-        let ok_n = e.fresh_tmp("__asok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let q_c = CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: e.cp.var_ty(e.cp.queries[qi].elem_var), nash_ty: e.cp.queries[qi].elem_nash_ty, discard: true }
-        let q_t = e.emit_query_cps_core(qi, q_c)
-        e.pop_vars(1u64)
-        e.push_tmp("__asv", e.cp.var_ty(e.cp.queries[qi].elem_var), e.cp.queries[qi].elem_nash_ty)
-        let r_t = if c == NO_NODE { e.emit_cps_ok(cont.ok, e.emit_unit()) } else { e.emit_cps_node(c, cont) }
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(q_t), e.ast.add_lam(r_t))
-    }
-    if kind == CK_STDLIB {
-        let args = e.cp.kids_vec(off, n)
-        let arg_tmps = Vec.with_capacity<str>(args.len())
-        let arg_ctys = Vec.with_capacity<u32>(args.len())
-        return e.emit_stdlib_args_cps(a, args.view_of(), 0u64, mut arg_tmps, mut arg_ctys, b, cont)
-    }
-    if kind == CK_BINARY {
-        let op = binop_from_u32(a)
-        if op == .And {
-            let bn = e.fresh_tmp("__and")
-            e.push_tmp(bn, CTY_UNIT, TY_NASH_UNIT)
-            let eval_l = e.emit_cps_node(b, CpsCont { ok: bn, fail: cont.fail.clone(), ty: CTY_BOOL, nash_ty: TY_NASH_BOOL, discard: false })
-            e.pop_vars(1u64)
-            e.push_tmp("__andv", CTY_BOOL, TY_NASH_BOOL)
-            let cont_l_body = e.emit_case_bool(e.ast.add_var(1u32), e.emit_cps_ok(cont.ok, e.emit_bool(false)), e.emit_cps_node(c, cont))
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(eval_l), e.ast.add_lam(cont_l_body))
-        }
-        if op == .Or {
-            let bn = e.fresh_tmp("__or")
-            e.push_tmp(bn, CTY_UNIT, TY_NASH_UNIT)
-            let eval_l = e.emit_cps_node(b, CpsCont { ok: bn, fail: cont.fail.clone(), ty: CTY_BOOL, nash_ty: TY_NASH_BOOL, discard: false })
-            e.pop_vars(1u64)
-            e.push_tmp("__orv", CTY_BOOL, TY_NASH_BOOL)
-            let cont_l_body = e.emit_case_bool(e.ast.add_var(1u32), e.emit_cps_node(c, cont), e.emit_cps_ok(cont.ok, e.emit_bool(true)))
-            e.pop_vars(1u64)
-            return e.ast.add_apply(e.ast.add_lam(eval_l), e.ast.add_lam(cont_l_body))
-        }
-        let lc = e.cp.node_ty(b)
-        let rc = e.cp.node_ty(c)
-        let ln = e.fresh_tmp("__bl")
-        let rn = e.fresh_tmp("__br")
-        e.push_tmp(ln, lc, off)
-        e.push_tmp(rn, rc, off)
-        let res = if op == .Quot || op == .Rem {
-            let btag = if op == .Quot { uplc.BI_QUOTIENT_INTEGER } else { uplc.BI_REMAINDER_INTEGER }
-            let is_z = e.emit_app2(uplc.BI_EQUALS_INTEGER, e.tmp_term(rn), e.emit_int(0i64))
-            e.emit_case_bool(is_z, e.emit_cps_ok(cont.ok, e.emit_app2(btag, e.tmp_term(ln), e.tmp_term(rn))), e.emit_cps_fail(cont.fail))
-        } else if (op == .LtEq || op == .GtEq) && lc == CTY_VALUE {
-            let ok_b = e.emit_and_bool(e.emit_value_all_pos(e.tmp_term(ln)), e.emit_value_all_pos(e.tmp_term(rn)))
-            let call_t = if op == .LtEq {
-                e.emit_app2(uplc.BI_VALUE_CONTAINS, e.tmp_term(rn), e.tmp_term(ln))
-            } else {
-                e.emit_app2(uplc.BI_VALUE_CONTAINS, e.tmp_term(ln), e.tmp_term(rn))
-            }
-            e.emit_cps_guard(ok_b, call_t, cont.ok, cont.fail)
-        } else {
-            let val_t = e.emit_binary_terms_core(op, e.tmp_term(ln), lc, e.tmp_term(rn), rc, off)
-            e.emit_cps_val(cont, val_t, ty)
-        }
-        e.pop_vars(1u64)
-        let ok_r = e.fresh_tmp("__brok")
-        e.push_tmp(ok_r, CTY_UNIT, TY_NASH_UNIT)
-        let eval_r = e.emit_cps_node(c, CpsCont { ok: ok_r, fail: cont.fail.clone(), ty: rc, nash_ty: off, discard: false })
-        e.pop_vars(2u64)
-        let with_r = e.ast.add_lam(e.ast.add_apply(e.ast.add_lam(eval_r), e.ast.add_lam(res)))
-        let ok_l = e.fresh_tmp("__blok")
-        e.push_tmp(ok_l, CTY_UNIT, TY_NASH_UNIT)
-        let eval_l = e.emit_cps_node(b, CpsCont { ok: ok_l, fail: cont.fail.clone(), ty: lc, nash_ty: off, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_l), with_r)
-    }
-    if kind == CK_INDEX {
-        let tgt_c = e.cp.node_ty(a)
-        let is_arr = match e.cp.core_types.ty(tgt_c) { .Array(_, _) => true, _ => false }
-        let tn = e.fresh_tmp("__idxt")
-        let in_n = e.fresh_tmp("__idxi")
-        e.push_tmp(tn, tgt_c, TY_NASH_DATA)
-        e.push_tmp(in_n, CTY_INT, TY_NASH_INT)
-        let lookup = if is_arr {
-            let len_t = e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.tmp_term(tn))
-            let ok_b = e.emit_int_in_range_bool(e.tmp_term(in_n), 0i64, len_t)
-            let ok_t = e.emit_cps_val(cont, e.emit_app2(uplc.BI_INDEX_ARRAY, e.tmp_term(tn), e.tmp_term(in_n)), ty)
-            e.emit_case_bool(ok_b, e.emit_cps_fail(cont.fail), ok_t)
-        } else {
-            let dropped = e.emit_app2(uplc.BI_DROP_LIST, e.tmp_term(in_n), e.tmp_term(tn))
-            e.push_tmp("__ih", ty, TY_NASH_DATA)
-            e.push_tmp("__it", tgt_c, TY_NASH_DATA)
-            let ok_t = e.emit_cps_val(cont, e.ast.add_var(2u32), ty)
-            e.pop_vars(2u64)
-            let lkp = e.emit_case_list(dropped, e.ast.add_lam(e.ast.add_lam(ok_t)), e.emit_cps_fail(cont.fail))
-            e.emit_case_bool(e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(in_n), e.emit_int(0i64)), lkp, e.emit_cps_fail(cont.fail))
-        }
-        let guarded = if c != NO_NODE {
-            e.emit_case_bool(e.emit_node(c), e.emit_cps_fail(cont.fail), lookup)
-        } else { lookup }
-        e.pop_vars(2u64)
-        let body = e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(guarded)), e.emit_node(a)), e.emit_node(b))
-        let _ = line
-        return body
-    }
-    if kind == CK_INDEX_HOISTED {
-        let it = e.emit_node(b)
-        let in_n = e.fresh_tmp("__ihidx")
-        e.push_tmp(in_n, CTY_INT, TY_NASH_INT)
-        let len_t = if off != NO_NODE { e.core_var_term(off) } else { e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.core_var_term(a)) }
-        let ok_b = e.emit_int_in_range_bool(e.tmp_term(in_n), 0i64, len_t)
-        let ok_t = e.emit_cps_val(cont, e.emit_app2(uplc.BI_INDEX_ARRAY, e.core_var_term(a), e.tmp_term(in_n)), ty)
-        let lkp = e.emit_case_bool(ok_b, e.emit_cps_fail(cont.fail), ok_t)
-        let guarded = if c != NO_NODE { e.emit_case_bool(e.emit_node(c), e.emit_cps_fail(cont.fail), lkp) } else { lkp }
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(guarded), it)
-    }
-    if kind == CK_HOIST_ARRAY {
-        let arr_t = e.emit_app1(uplc.BI_LIST_TO_ARRAY, e.emit_node(b))
-        e.push_core_var(a, e.cp.var_ty(a), TY_NASH_UNIT)
-        if off != NO_NODE {
-            let len_t = e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.ast.add_var(1u32))
-            e.push_core_var(off, CTY_INT, TY_NASH_INT)
-            let body = e.emit_cps_node(c, cont)
-            e.pop_vars(2u64)
-            return e.ast.add_apply(e.ast.add_lam(e.ast.add_apply(e.ast.add_lam(body), len_t)), arr_t)
-        }
-        let body = e.emit_cps_node(c, cont)
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(body), arr_t)
-    }
-    if kind == CK_SEQ {
-        let ok_n = e.fresh_tmp("__sqok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_a = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: e.cp.node_ty(a), nash_ty: TY_NASH_UNIT, discard: true })
-        e.pop_vars(1u64)
-        e.push_tmp("__sqv", e.cp.node_ty(a), TY_NASH_UNIT)
-        let after_a = e.emit_cps_node(b, cont)
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_a), e.ast.add_lam(after_a))
-    }
-    if kind == CK_FALLBACK {
-        let fb_n = e.fresh_tmp("__fbf")
-        let fb_d = e.ast.add_delay(e.emit_cps_node(b, cont.clone_cont()))
-        e.push_tmp(fb_n, CTY_UNIT, TY_NASH_UNIT)
-        let body = e.emit_cps_node(a, CpsCont { ok: cont.ok.clone(), fail: fb_n, ty: cont.ty, nash_ty: cont.nash_ty, discard: cont.discard })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(body), fb_d)
-    }
-    if kind == CK_PROF_SPAN {
-        let (sm, em) = e.prof_marker_pair(e.cp.str_of(b), line, e.cp.str_of(c))
-        let start_call = e.emit_prof_trace(sm, e.emit_unit())
-        e.push_tmp("__prof_s", CTY_UNIT, TY_NASH_UNIT)
-        let kf_w = e.emit_cps_prof_kfail_wrap(cont.fail, em)
-        let kf_n = e.fresh_tmp("__pkf")
-        e.push_tmp(kf_n, CTY_UNIT, TY_NASH_UNIT)
-        let inner = if off == 1u32 {
-            let ak = e.cp.nodes.view_of().kind[a.to_u64()]
-            e.pending_prof_end_cps = em
-            e.pending_prof_restore_kfail = cont.fail.clone()
-            e.pending_prof_skip_let_cps = ak == CK_LET || ak == CK_LET_PAT
-            let t = e.emit_cps_node(a, CpsCont { ok: cont.ok.clone(), fail: kf_n, ty: cont.ty, nash_ty: cont.nash_ty, discard: cont.discard })
-            e.pending_prof_end_cps = ""
-            e.pending_prof_restore_kfail = ""
-            e.pending_prof_skip_let_cps = false
-            t
-        } else {
-            let ko_w = e.emit_cps_prof_kok_wrap(cont.ok, em)
-            let ko_n = e.fresh_tmp("__pko")
-            e.push_tmp(ko_n, CTY_UNIT, TY_NASH_UNIT)
-            let t = e.emit_cps_node(a, CpsCont { ok: ko_n, fail: kf_n, ty: cont.ty, nash_ty: cont.nash_ty, discard: cont.discard })
-            e.pop_vars(1u64)
-            e.ast.add_apply(e.ast.add_lam(t), ko_w)
-        }
-        e.pop_vars(2u64)
-        return e.ast.add_apply(e.ast.add_lam(e.ast.add_apply(e.ast.add_lam(inner), kf_w)), start_call)
-    }
-    if kind == CK_CALL_FN {
-        let args = e.cp.kids_vec(off, n)
-        let arg_tmps = Vec.with_capacity<str>(args.len())
-        let arg_ctys = Vec.with_capacity<u32>(args.len())
-        return e.emit_call_args_cps_core(0u8, a, args.view_of(), 0u64, mut arg_tmps, mut arg_ctys, cont)
-    }
-    if kind == CK_SCRIPT_CALL {
-        let args = e.cp.kids_vec(off, n)
-        let arg_tmps = Vec.with_capacity<str>(args.len())
-        let arg_ctys = Vec.with_capacity<u32>(args.len())
-        return e.emit_call_args_cps_core(1u8, a, args.view_of(), 0u64, mut arg_tmps, mut arg_ctys, cont)
-    }
-    if kind == CK_CALL {
-        let args = e.cp.kids_vec(off, n)
-        let arg_tmps = Vec.with_capacity<str>(args.len())
-        let arg_ctys = Vec.with_capacity<u32>(args.len())
-        return e.emit_call_args_cps_core(2u8, a, args.view_of(), 0u64, mut arg_tmps, mut arg_ctys, cont)
-    }
-    if kind == CK_UNARY {
-        let op_c = e.cp.node_ty(b)
-        let vn = e.fresh_tmp("__unv")
-        e.push_tmp(vn, op_c, TY_NASH_DATA)
-        let vt = e.tmp_term(vn)
-        let res_t = if a == 0u32 { e.emit_app2(uplc.BI_SUBTRACT_INTEGER, e.emit_int(0i64), vt) } else { e.emit_case_bool(vt, e.emit_bool(true), e.emit_bool(false)) }
-        let after = e.emit_cps_val(cont, res_t, ty)
-        e.pop_vars(1u64)
-        let ok_n = e.fresh_tmp("__unok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_b = e.emit_cps_node(b, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: op_c, nash_ty: TY_NASH_DATA, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_b), e.ast.add_lam(after))
-    }
-    if kind == CK_ENCODE || kind == CK_DECODE || kind == CK_PROJECT_DATA || kind == CK_PROJECT_SOP {
-        let src_c = e.cp.node_ty(a)
-        let vn = e.fresh_tmp("__cv")
-        e.push_tmp(vn, src_c, TY_NASH_DATA)
-        let vt = e.tmp_term(vn)
-        let res_t = if kind == CK_ENCODE {
-            e.emit_encode_val(vt, src_c, ty)
-        } else if kind == CK_DECODE {
-            e.emit_decode_val(vt, b, src_c, ty)
-        } else if kind == CK_PROJECT_DATA {
-            let layout = match e.cp.core_types.ty(src_c) {
-                .DataRepr(did, _) => e.cp.nash_types.defs[did.to_u64()].layout
-                _ => DataLayout.DefaultConstr
-            }
-            if layout == .Transparent {
-                vt
-            } else if layout == .ListLayout {
-                e.emit_list_nth(e.emit_app1(uplc.BI_UN_LIST_DATA, vt), b.to_u64(), "missing field")
-            } else if layout == .MapLayout {
-                let fname = match e.cp.core_types.ty(src_c) {
-                    .DataRepr(did, _) => match e.cp.nash_types.defs[did.to_u64()].kind {
-                        .Record(fs) => if b.to_u64() < fs.len() { fs[b.to_u64()].name.clone() } else { "" }
-                        _ => ""
-                    }
-                    _ => ""
-                }
-                e.emit_map_field_lookup(vt, fname, "missing field")
-            } else {
-                let picked = e.emit_list_nth(e.ast.add_var(1u32), b.to_u64(), "missing field")
-                e.ast.add_case(vt, [e.ast.add_lam(picked)])
-            }
-        } else {
-            match e.cp.core_types.ty(src_c) {
-                .Pair(.Sop, _, _) | .Pair(.DataPair, _, _) => {
-                    let db = if b == 0u32 { 2u32 } else { 1u32 }
-                    e.emit_case_pair(vt, e.ast.add_lam(e.ast.add_lam(e.ast.add_var(db))))
-                }
-                .Sop(did, _) => {
-                    let nf: u64 = match e.cp.nash_types.defs[did.to_u64()].kind {
-                        .Record(fs) => fs.len()
-                        .Distinct(_) => 0u64
-                        _ => 1u64
-                    }
-                    if nf == 0u64 {
-                        vt
-                    } else {
-                        let db = (nf - b.to_u64()).to_u32()
-                        let lam = e.ast.add_var(db)
-                        for _ in 0..nf { lam = e.ast.add_lam(lam) }
-                        e.ast.add_case(vt, [lam])
-                    }
-                }
-                _ => vt
-            }
-        }
-        let after = e.emit_cps_val(cont, res_t, ty)
-        e.pop_vars(1u64)
-        let ok_n = e.fresh_tmp("__cok")
-        e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-        let eval_a = e.emit_cps_node(a, CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: src_c, nash_ty: TY_NASH_DATA, discard: false })
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(eval_a), e.ast.add_lam(after))
-    }
-    e.emit_cps_val(cont, e.emit_node(nid), ty)
-}
-
-priv fn Emitter.emit_call_args_cps_core(
-    mut e: Emitter,
-    call_kind: u8,
-    callee_or_fid: u32,
-    args: [u32],
-    idx: u64,
-    mut arg_tmps: Vec<str>,
-    mut arg_ctys: Vec<u32>,
-    cont: CpsCont,
-) -> u32 {
-    if idx >= args.len() {
-        if call_kind == 1u8 {
-            // CK_SCRIPT_CALL: encode all args to Data and evaluate script body in CPS!
-            let fi = callee_or_fid.to_u64()
-            let data_args = Vec.with_capacity<u32>(arg_tmps.len())
-            for k in 0..arg_tmps.len() {
-                data_args.push(e.emit_encode_val(e.tmp_term(arg_tmps[k]), arg_ctys[k], CTY_DATA))
-            }
-            let np = e.cp.fns[fi].params.len()
-            let p_ids = Vec.with_capacity<u32>(np)
-            for k in 0..np { p_ids.push(e.cp.fns[fi].params[k]) }
-            let saved_vr = e.validated_records.len()
-            let saved_cse = e.elem_cse.len()
-            for k in 0..np {
-                let vid = p_ids[k]
-                e.push_core_var(vid, e.cp.var_ty(vid), e.cp.vars.view_of().nash_ty[vid.to_u64()])
-            }
-            let body_cont = CpsCont { ok: cont.ok.clone(), fail: cont.fail.clone(), ty: CTY_UNIT, nash_ty: TY_NASH_UNIT, discard: cont.discard }
-            let body_cps = e.emit_cps_node(e.cp.fns[fi].body, body_cont)
-            e.pop_vars(np)
-            if e.validated_records.len() > saved_vr { e.validated_records.truncate(saved_vr) }
-            if e.elem_cse.len() > saved_cse { e.elem_cse.truncate(saved_cse) }
-            let lam = body_cps
-            for _ in 0..np { lam = e.ast.add_lam(lam) }
-            let cur = lam
-            for k in 0..data_args.len() { cur = e.ast.add_apply(cur, data_args[k]) }
-            return cur
-        }
-        if call_kind == 0u8 {
-            // CK_CALL_FN
-            let fi = callee_or_fid.to_u64()
-            let is_fail = e.cp.fns[fi].failable
-            let is_rec = e.cp.fns[fi].is_recursive
-            let np = e.cp.fns[fi].params.len()
-            if !is_fail || is_rec || arg_tmps.len() != np {
-                let cur = e.emit_fn_value(callee_or_fid)
-                for k in 0..arg_tmps.len() { cur = e.ast.add_apply(cur, e.tmp_term(arg_tmps[k])) }
-                return e.emit_cps_val(cont, cur, e.cp.fns[fi].ret_ty)
-            }
-            let arg_terms = Vec.with_capacity<u32>(arg_tmps.len())
-            for k in 0..arg_tmps.len() { arg_terms.push(e.tmp_term(arg_tmps[k])) }
-            let p_ids = Vec.with_capacity<u32>(np)
-            for k in 0..np { p_ids.push(e.cp.fns[fi].params[k]) }
-            let saved_vr = e.validated_records.len()
-            let saved_cse = e.elem_cse.len()
-            for k in 0..np {
-                let vid = p_ids[k]
-                e.push_core_var(vid, e.cp.var_ty(vid), e.cp.vars.view_of().nash_ty[vid.to_u64()])
-            }
-            let body_cps = e.emit_cps_node(e.cp.fns[fi].body, cont)
-            e.pop_vars(np)
-            if e.validated_records.len() > saved_vr { e.validated_records.truncate(saved_vr) }
-            if e.elem_cse.len() > saved_cse { e.elem_cse.truncate(saved_cse) }
-            let lam = body_cps
-            for _ in 0..np { lam = e.ast.add_lam(lam) }
-            let cur = lam
-            for k in 0..arg_terms.len() { cur = e.ast.add_apply(cur, arg_terms[k]) }
-            return cur
-        }
-        // CK_CALL (indirect closure/fn value)
-        let cur = e.emit_node(callee_or_fid)
-        for k in 0..arg_tmps.len() { cur = e.ast.add_apply(cur, e.tmp_term(arg_tmps[k])) }
-        let ret_c = e.fn_ret_cty(e.cp.node_ty(callee_or_fid))
-        return e.emit_cps_val(cont, cur, ret_c)
-    }
-    let ac = e.cp.node_ty(args[idx])
-    let tmp = e.fresh_tmp("__ca")
-    if !core_node_may_fail(e.cp, args[idx]) {
-        let at = e.emit_node(args[idx])
-        e.push_tmp(tmp, ac, TY_NASH_DATA)
-        arg_tmps.push(tmp)
-        arg_ctys.push(ac)
-        let inner = e.emit_call_args_cps_core(call_kind, callee_or_fid, args, idx + 1u64, mut arg_tmps, mut arg_ctys, cont)
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(inner), at)
-    }
-    e.push_tmp(tmp, ac, TY_NASH_DATA)
-    arg_tmps.push(tmp)
-    arg_ctys.push(ac)
-    let inner = e.emit_call_args_cps_core(call_kind, callee_or_fid, args, idx + 1u64, mut arg_tmps, mut arg_ctys, cont)
-    e.pop_vars(1u64)
-    let ok_n = e.fresh_tmp("__caok")
-    e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-    let eval_a = e.emit_cps_node(args[idx], CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: ac, nash_ty: TY_NASH_DATA, discard: false })
-    e.pop_vars(1u64)
-    e.ast.add_apply(e.ast.add_lam(eval_a), e.ast.add_lam(inner))
-}
-
-priv fn Emitter.emit_stdlib_args_cps(
-    mut e: Emitter,
-    std_idx: u32,
-    args: [u32],
-    idx: u64,
-    mut arg_tmps: Vec<str>,
-    mut arg_ctys: Vec<u32>,
-    nash_ret_ty: u32,
-    cont: CpsCont,
-) -> u32 {
-    if idx >= args.len() {
-        return e.emit_stdlib_cps_from_env_core(std_idx, arg_tmps.view_of(), arg_ctys.view_of(), nash_ret_ty, cont)
-    }
-    let ac = e.cp.node_ty(args[idx])
-    let tmp = e.fresh_tmp("__sa")
-    if !core_node_may_fail(e.cp, args[idx]) {
-        let at = e.emit_node(args[idx])
-        e.push_tmp(tmp, ac, TY_NASH_DATA)
-        arg_tmps.push(tmp)
-        arg_ctys.push(ac)
-        let inner = e.emit_stdlib_args_cps(std_idx, args, idx + 1u64, mut arg_tmps, mut arg_ctys, nash_ret_ty, cont)
-        e.pop_vars(1u64)
-        return e.ast.add_apply(e.ast.add_lam(inner), at)
-    }
-    e.push_tmp(tmp, ac, TY_NASH_DATA)
-    arg_tmps.push(tmp)
-    arg_ctys.push(ac)
-    let inner = e.emit_stdlib_args_cps(std_idx, args, idx + 1u64, mut arg_tmps, mut arg_ctys, nash_ret_ty, cont)
-    e.pop_vars(1u64)
-    let ok_n = e.fresh_tmp("__saok")
-    e.push_tmp(ok_n, CTY_UNIT, TY_NASH_UNIT)
-    let eval_a = e.emit_cps_node(args[idx], CpsCont { ok: ok_n, fail: cont.fail.clone(), ty: ac, nash_ty: TY_NASH_DATA, discard: false })
-    e.pop_vars(1u64)
-    e.ast.add_apply(e.ast.add_lam(eval_a), e.ast.add_lam(inner))
 }
 
 // ---------------------------------------------------------------------------
@@ -6534,7 +5040,7 @@ priv fn scan_script_bytes_in_expr(prog: CheckedProgram, m: u64, eid: u32, mut st
             scan_script_bytes_in_expr(prog, m, then_br, mut stack)?
             scan_script_bytes_in_expr(prog, m, else_br, mut stack)?
         }
-        .Binary { op: _, lhs, rhs, span: _ } | .Pipe { lhs, rhs, span: _ } | .Fallback { lhs, rhs, span: _ } => {
+        .Binary { op: _, lhs, rhs, span: _ } | .Pipe { lhs, rhs, span: _ } => {
             scan_script_bytes_in_expr(prog, m, lhs, mut stack)?
             scan_script_bytes_in_expr(prog, m, rhs, mut stack)?
         }
@@ -6840,9 +5346,10 @@ pub fn TestSession.compile_tests(
             let tname = s.sess.prog.modules[m].parsed.tests[ti].name.clone()
             if !filter.matches(tname) { continue }
             let budget = s.sess.prog.modules[m].parsed.tests[ti].budget
+            let expect_fail = s.sess.prog.modules[m].parsed.tests[ti].expect_fail
             let cp = s.sess.lower_test(m, ti, opts)?
             let art = compile_one_core_artifact(mut s.sess, move cp, tname, mpath, opts, false, mut s.script_bytes_cache)?
-            out.push(CompiledTest { artifact: art, budget })
+            out.push(CompiledTest { artifact: art, budget, expect_fail })
         }
     }
     out
@@ -6864,9 +5371,10 @@ pub fn TestSession.compile_tests_cached(
             let tname = s.sess.prog.modules[m].parsed.tests[ti].name.clone()
             if !filter.matches(tname) { continue }
             let budget = s.sess.prog.modules[m].parsed.tests[ti].budget
+            let expect_fail = s.sess.prog.modules[m].parsed.tests[ti].expect_fail
             let cp = s.sess.lower_test(m, ti, opts)?
             let art = compile_one_core_artifact_cached(mut s.sess, move cp, tname, mpath, opts, false, mut s.script_bytes_cache, mut store)?
-            out.push(CompiledTest { artifact: art, budget })
+            out.push(CompiledTest { artifact: art, budget, expect_fail })
         }
     }
     out
@@ -6886,9 +5394,10 @@ pub fn TestSession.compile_fuzzes(
         for fi in 0..nf {
             let fname = s.sess.prog.modules[m].parsed.fuzzes[fi].name.clone()
             if !filter.matches(fname) { continue }
+            let expect_fail = s.sess.prog.modules[m].parsed.fuzzes[fi].expect_fail
             let (pnames, ptys, cp) = s.sess.lower_fuzz(m, fi, opts)?
             let art = compile_one_core_artifact(mut s.sess, move cp, fname, mpath, opts, true, mut s.script_bytes_cache)?
-            out.push(CompiledFuzz { artifact: art, param_names: pnames, param_tys: ptys })
+            out.push(CompiledFuzz { artifact: art, param_names: pnames, param_tys: ptys, expect_fail })
         }
     }
     out

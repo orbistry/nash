@@ -189,8 +189,6 @@ pub enum Expr {
     Binary { op: BinOp, lhs: u32, rhs: u32, span: Span },
     /// Pipe operator `lhs |> rhs` (pipe-to-last with `_` hole override)
     Pipe { lhs: u32, rhs: u32, span: Span },
-    /// Deterministic failure fallback `lhs else rhs`
-    Fallback { lhs: u32, rhs: u32, span: Span },
     /// Conditional `if cond: then_br else: else_br`
     If { cond: u32, then_br: u32, else_br: u32, span: Span },
     /// Pattern match
@@ -310,6 +308,7 @@ pub fn BudgetConstraint.none() -> BudgetConstraint {
 pub struct TestDecl {
     pub name: str,
     pub budget: BudgetConstraint,
+    pub expect_fail: bool,
     pub body: u32,
     pub span: Span,
 }
@@ -317,6 +316,7 @@ pub struct TestDecl {
 pub struct FuzzDecl {
     pub name: str,
     pub params: Vec<Param>,
+    pub expect_fail: bool,
     pub body: u32,
     pub span: Span,
 }
