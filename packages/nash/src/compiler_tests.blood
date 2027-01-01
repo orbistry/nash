@@ -5665,3 +5665,164 @@ test "core ir: verify_core rejects Sop vs Data mismatch with nash::core::verify"
     }
     assert(err_code == "nash::core::verify")
 }
+
+test "map keys and values are lists of Data until read" {
+    assert_passes_in_every_mode("import (
+    list,
+    map,
+    value,
+)
+
+fn total(xs: List<Int>) -> Int:
+    match xs:
+        [] -> 0
+        [h, ..t] -> h + total(t)
+
+test \"keys and values\":
+    let m = map.insert(1, #aa, map.empty())
+    let ks = map.keys(m)
+    assert ks == [1] and map.values(m) == [#aa]
+    assert map.values(map.insert(1, [2], map.empty())) == [[2]]
+    assert total(ks) == 1 and ks[0] == 1 and list.head(ks) == 1 and 1 in ks
+    assert ks ++ [2] == [1, 2] and list.cons(7, ks) == [7, 1] and list.take(1, ks) == [1]
+    assert list.concat([1], ks) == [1, 1] and list.reverse(ks) == [1]
+    assert list.map(map.keys, [m, m]) == [[1], [1]]
+    let ys = list.foldl([], (acc, n) -> acc ++ ks, [1, 2])
+    assert (sum k for k in ys) == 2 and ys[1] + 1 == 2
+    let v = value.insert(#aa, #01, 5, value.empty())
+    assert value.asset_count(value.keep_policies(map.values(m), v)) == 1
+")?
+}
+
+test "a list inside a list of Data stays a list" {
+    assert_passes_in_every_mode("import (
+    array,
+    data,
+    list,
+    map,
+)
+
+fn total(xs: List<Int>) -> Int:
+    match xs:
+        [] -> 0
+        [h, ..t] -> h + total(t)
+
+fn? last<T>(xs: List<List<T>>) -> T:
+    xs[0][1]
+
+test \"nested\":
+    let vs = map.values(map.insert(1, [5, 6], map.empty()))
+    let ys = list.foldl([], (acc, n) -> acc ++ vs, [1, 2])
+    let xs = array.from_list(vs)
+    let h = ys[0]
+    assert h[1] + 1 == 7 and xs[0][1] + 1 == 7 and last(ys) + 1 == 7
+    assert (sum k for k in xs[0]) == 11 and (count e in ys where 6 in e) == 2
+    assert total(ys[0]) == 11 and list.cons(1, ys[0]) == [1, 5, 6]
+    let? found = some e in ys where list.length(e) == 2
+    assert found[1] == 6
+    let ms = map.values(map.insert(1, map.insert(7, 8, map.empty()), map.empty()))
+    assert 7 in map.keys(ms[0]) and map.values(ms[0])[0] + 1 == 9
+
+test \"an unread bad element\":
+    let! r: List<List<Int>> = data.list([data.list([data.int(5), data.bytes(#aa)]), data.bytes(#bb)])
+    let h = r[0]
+    assert list.length(h) == 2 and h[0] == 5
+    assert list.length(array.from_list(r)[0]) == 2
+")?
+}
+
+test "folds keep a raw accumulator raw" {
+    assert_passes_in_every_mode("import (
+    array,
+    data,
+    list,
+    map,
+    pair,
+)
+
+type Rec:
+    a: Int
+    b: Bytes
+
+fn bump(r: Rec, n: Int) -> Rec:
+    Rec { a: r.a + n, b: r.b }
+
+fn over<A, B>(xs: List<A>, z: B, f: fn(B, A) -> B) -> B:
+    list.foldl(z, f, xs)
+
+script raw(d: Data):
+    let! r: Rec = d
+    let one = Rec { a: 1, b: #bb }
+    assert list.foldl(r, (acc, n) -> acc, [1]).a == 5
+    assert list.foldr(r, (n, acc) -> acc, [1]).a == 5
+    assert array.foldl(r, (acc, n) -> acc, array.from_list([1])).a == 5
+    assert list.foldl(one, (acc, x) -> x, [r]).a == 5
+    assert list.foldl(r.a, (acc, n) -> acc + n, [1, 2]) == 8
+
+script steps(d: Data):
+    let! r: Rec = d
+    assert list.foldl(r, bump, [1, 2]).a == 8
+    assert over([1, 2], r, bump).a == 8
+    assert pair.fst(list.foldl((r, 0), (acc, n) -> (pair.fst(acc), n), [1])).a == 5
+    let m = list.foldl(map.empty(), (acc, x) -> map.insert(x.a, x, acc), [r])
+    assert map.get(5, m).a == 5
+
+test \"an accumulator's unread field is never decoded\":
+    raw(data.constr(0, [data.int(5), data.int(99)]))
+
+test \"steps that rebuild the accumulator\":
+    steps(data.constr(0, [data.int(5), data.bytes(#aa)]))
+")?
+}
+
+test "raw lists reach arrays and native-list builtins" {
+    assert_passes_in_every_mode("import (
+    array,
+    bytes/bits,
+    data,
+    list,
+    value,
+)
+
+type Holder:
+    xs: List<Bytes>
+    f: fn(Int) -> Int
+
+script lists(ps: Data, ix: Data):
+    let! ps: List<Bytes> = ps
+    let! ix: List<Int> = ix
+    let v = value.insert(#bb, #01, 7, value.insert(#aa, #01, 5, value.empty()))
+    assert value.asset_count(value.keep_policies(ps, v)) == 1
+    assert value.asset_count(value.drop_policies(ps, v)) == 1
+    assert bits.write_bits(ix, true, #00) == #01
+    assert array.index(0, array.from_list(ps)) == #aa
+    assert array.multi_index(ix, array.from_list(ps)) == [#aa]
+    let bs = array.from_list(ps)
+    assert bs[0] == #aa and array.from_list([ps])[0] == [#aa]
+    let ns = array.from_list(ix)
+    let k = list.length(ix) - 1
+    assert ns[k] + 1 == 1 and ns[0] * 2 == 0
+    assert list.length(array.index(0, array.from_list([ps]))) == 1
+    let h = Holder { xs: ps, f: n -> n }
+    assert h.xs == [#aa]
+
+fn pick(b: Bool, x: Array<Int>, y: Array<Int>) -> Array<Int>:
+    if b:
+        x
+    else:
+        y
+
+script joined(ix: Data):
+    let! ix: List<Int> = ix
+    let raw = array.from_list(ix)
+    let built = array.from_list([7, 8])
+    assert array.index(0, pick(true, raw, built)) == 0
+    assert array.index(1, pick(false, raw, built)) == 8
+
+test \"lists\":
+    lists(data.list([data.bytes(#aa)]), data.list([data.int(0)]))
+
+test \"raw and built arrays meet\":
+    joined(data.list([data.int(0)]))
+")?
+}

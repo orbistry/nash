@@ -1963,6 +1963,10 @@ priv fn Emitter.emit_encode_val(mut e: Emitter, term: u32, src_cty: u32, dst_cty
             }
             _ => {}
         }
+        .Array(.DataElem, _) => match e.cp.core_types.ty(src_cty) {
+            .Array(.Native, el_cty) => return e.emit_map_array_to_data(term, src_cty, el_cty)
+            _ => {}
+        }
         .Pair(.DataPair, x2, y2) => match e.cp.core_types.ty(src_cty) {
             .Pair(.Sop, x1, y1) => {
                 e.push_tmp("__ep0", x1, TY_NASH_DATA)
@@ -2038,6 +2042,28 @@ priv fn Emitter.emit_map_list_to_data(mut e: Emitter, list_term: u32, el_cty: u3
     e.pop_vars(2u64)
     let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
     e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), list_term)
+}
+
+priv fn Emitter.emit_map_array_to_data(mut e: Emitter, arr_term: u32, arr_cty: u32, el_cty: u32) -> u32 {
+    let arr_n = e.fresh_tmp("__ada")
+    let len_n = e.fresh_tmp("__adl")
+    let f_n = e.fresh_tmp("__adf")
+    let i_n = e.fresh_tmp("__adi")
+    e.push_tmp(arr_n, arr_cty, TY_NASH_DATA)
+    e.push_tmp(len_n, CTY_INT, TY_NASH_INT)
+    e.push_tmp_self(f_n)
+    e.push_tmp(i_n, CTY_INT, TY_NASH_INT)
+    let in_b = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(i_n), e.tmp_term(len_n))
+    let el = e.emit_encode_val(e.emit_app2(uplc.BI_INDEX_ARRAY, e.tmp_term(arr_n), e.tmp_term(i_n)), el_cty, CTY_DATA)
+    let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.emit_app2(uplc.BI_ADD_INTEGER, e.tmp_term(i_n), e.emit_int(1i64)))
+    let loop_body = e.emit_case_bool(in_b, e.ast.add_const(e.arena.mk_nil_list(uplc.TY_DATA)), e.emit_app2(uplc.BI_MK_CONS, el, rec))
+    e.pop_vars(2u64)
+    let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
+    let xs = e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), e.emit_int(0i64))
+    e.pop_vars(1u64)
+    let with_len = e.ast.add_apply(e.ast.add_lam(e.emit_app1(uplc.BI_LIST_TO_ARRAY, xs)), e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.tmp_term(arr_n)))
+    e.pop_vars(1u64)
+    e.ast.add_apply(e.ast.add_lam(with_len), arr_term)
 }
 
 priv fn Emitter.emit_to_data_body(mut e: Emitter, term: u32, src_cty: u32) -> u32 {
@@ -4516,6 +4542,8 @@ priv fn Emitter.emit_stdlib_special_core(
     if sid == SP_LIST_FOLDR {
         let cb_ps = e.fn_param_ctys(ctys[1])
         let cb_p0 = if cb_ps.is_empty() { e.cp.core_types.list_elem_ty(ctys[2]) } else { cb_ps[0] }
+        let cb_p1 = if cb_ps.len() >= 2u64 { cb_ps[1] } else { ret_cty }
+        let cb_r = e.fn_ret_cty(ctys[1])
         let el_c = e.cp.core_types.list_elem_ty(ctys[2])
         let step_n = e.fresh_tmp("__lfrs")
         let init_n = e.fresh_tmp("__lfri")
@@ -4524,7 +4552,7 @@ priv fn Emitter.emit_stdlib_special_core(
         let h_n = e.fresh_tmp("__lfrh")
         let t_n = e.fresh_tmp("__lfrt")
         e.push_tmp(step_n, ctys[1], TY_NASH_UNIT)
-        e.push_tmp(init_n, ctys[0], TY_NASH_DATA)
+        e.push_tmp(init_n, ret_cty, TY_NASH_DATA)
         e.push_tmp_self(f_n)
         e.push_tmp(l_n, ctys[2], TY_NASH_DATA)
         let nil_br = e.tmp_term(init_n)
@@ -4532,12 +4560,14 @@ priv fn Emitter.emit_stdlib_special_core(
         e.push_tmp(t_n, ctys[2], TY_NASH_DATA)
         let cb_arg = e.cb_arg_coerce(e.tmp_term(h_n), el_c, cb_p0)
         let rec = e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.tmp_term(t_n))
-        let cons_body = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), cb_arg), rec)
+        let stepped = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), cb_arg), e.cb_arg_coerce(rec, ret_cty, cb_p1))
+        let cons_body = e.cb_arg_coerce(stepped, cb_r, ret_cty)
         e.pop_vars(2u64)
         let body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(cons_body)), nil_br)
         e.pop_vars(4u64)
         let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-        let outer = e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(body))))), terms[1]), terms[0])
+        let init_t = e.cb_arg_coerce(terms[0], ctys[0], ret_cty)
+        let outer = e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(body))))), terms[1]), init_t)
         return e.ast.add_apply(outer, terms[2])
     }
     if sid == SP_LIST_CONCAT {
@@ -4615,6 +4645,8 @@ priv fn Emitter.emit_stdlib_special_core(
         let cb_ps = e.fn_param_ctys(ctys[1])
         let cb_p1 = if cb_ps.len() >= 2u64 { cb_ps[1] } else { e.cp.core_types.array_elem_ty(ctys[2]) }
         let in_el = e.cp.core_types.array_elem_ty(ctys[2])
+        let cb_p0 = if cb_ps.is_empty() { ret_cty } else { cb_ps[0] }
+        let cb_r = e.fn_ret_cty(ctys[1])
         let init_n = e.fresh_tmp("__afi")
         let step_n = e.fresh_tmp("__afs")
         let arr_n = e.fresh_tmp("__afa")
@@ -4622,16 +4654,17 @@ priv fn Emitter.emit_stdlib_special_core(
         let f_n = e.fresh_tmp("__aff")
         let i_n = e.fresh_tmp("__afidx")
         let acc_n = e.fresh_tmp("__afacc")
-        e.push_tmp(init_n, ctys[0], TY_NASH_DATA)
+        e.push_tmp(init_n, ret_cty, TY_NASH_DATA)
         e.push_tmp(step_n, ctys[1], TY_NASH_UNIT)
         e.push_tmp(arr_n, ctys[2], TY_NASH_DATA)
         e.push_tmp(len_n, CTY_INT, TY_NASH_INT)
         e.push_tmp_self(f_n)
         e.push_tmp(i_n, CTY_INT, TY_NASH_INT)
-        e.push_tmp(acc_n, ctys[0], TY_NASH_DATA)
+        e.push_tmp(acc_n, ret_cty, TY_NASH_DATA)
         let in_b = e.emit_app2(uplc.BI_LESS_THAN_INTEGER, e.tmp_term(i_n), e.tmp_term(len_n))
         let cb_arg = e.cb_arg_coerce(e.emit_app2(uplc.BI_INDEX_ARRAY, e.tmp_term(arr_n), e.tmp_term(i_n)), in_el, cb_p1)
-        let next_acc = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), e.tmp_term(acc_n)), cb_arg)
+        let stepped = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), e.cb_arg_coerce(e.tmp_term(acc_n), ret_cty, cb_p0)), cb_arg)
+        let next_acc = e.cb_arg_coerce(stepped, cb_r, ret_cty)
         let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), e.emit_app2(uplc.BI_ADD_INTEGER, e.tmp_term(i_n), e.emit_int(1i64))), next_acc)
         let loop_body = e.emit_case_bool(in_b, e.tmp_term(acc_n), rec)
         e.pop_vars(3u64)
@@ -4640,7 +4673,8 @@ priv fn Emitter.emit_stdlib_special_core(
         e.pop_vars(1u64)
         let with_len = e.ast.add_apply(e.ast.add_lam(run_loop), e.emit_app1(uplc.BI_LENGTH_OF_ARRAY, e.tmp_term(arr_n)))
         e.pop_vars(3u64)
-        return e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(with_len))), terms[0]), terms[1]), terms[2])
+        let init_t = e.cb_arg_coerce(terms[0], ctys[0], ret_cty)
+        return e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(with_len))), init_t), terms[1]), terms[2])
     }
     if sid == SP_LIST_HEAD {
         let el_c = e.cp.core_types.list_elem_ty(ctys[0])
@@ -4731,27 +4765,31 @@ priv fn Emitter.emit_stdlib_special_core(
     if sid == SP_LIST_FOLDL {
         let cb_ps = e.fn_param_ctys(ctys[1])
         let in_el = e.cp.core_types.list_elem_ty(ctys[2])
+        let cb_p0 = if cb_ps.is_empty() { ret_cty } else { cb_ps[0] }
         let cb_p1 = if cb_ps.len() >= 2u64 { cb_ps[1] } else { in_el }
+        let cb_r = e.fn_ret_cty(ctys[1])
         let step_n = e.fresh_tmp("__lfs")
         let f_n = e.fresh_tmp("__lflf")
         let acc_n = e.fresh_tmp("__lfla")
         let l_n = e.fresh_tmp("__lfll")
         e.push_tmp(step_n, ctys[1], TY_NASH_UNIT)
         e.push_tmp_self(f_n)
-        e.push_tmp(acc_n, ctys[0], TY_NASH_DATA)
+        e.push_tmp(acc_n, ret_cty, TY_NASH_DATA)
         e.push_tmp(l_n, ctys[2], TY_NASH_DATA)
         let nil_br = e.tmp_term(acc_n)
         e.push_tmp("__lflh", in_el, TY_NASH_DATA)
         e.push_tmp("__lflt", ctys[2], TY_NASH_DATA)
         let cb_arg = e.cb_arg_coerce(e.ast.add_var(2u32), in_el, cb_p1)
-        let next_acc = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), e.tmp_term(acc_n)), cb_arg)
+        let stepped = e.ast.add_apply(e.ast.add_apply(e.tmp_term(step_n), e.cb_arg_coerce(e.tmp_term(acc_n), ret_cty, cb_p0)), cb_arg)
+        let next_acc = e.cb_arg_coerce(stepped, cb_r, ret_cty)
         let rec = e.ast.add_apply(e.ast.add_apply(e.ast.add_apply(e.tmp_term(f_n), e.tmp_term(f_n)), next_acc), e.ast.add_var(1u32))
         e.pop_vars(2u64)
         let body = e.emit_case_list(e.tmp_term(l_n), e.ast.add_lam(e.ast.add_lam(rec)), nil_br)
         e.pop_vars(4u64)
         let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
         let outer = e.ast.add_apply(e.ast.add_lam(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(e.ast.add_lam(body))))), terms[1])
-        return e.ast.add_apply(e.ast.add_apply(outer, terms[0]), terms[2])
+        let init_t = e.cb_arg_coerce(terms[0], ctys[0], ret_cty)
+        return e.ast.add_apply(e.ast.add_apply(outer, init_t), terms[2])
     }
     if sid == SP_VALUE_EMPTY {
         return e.ast.add_const(uplc.mk_empty_value(mut e.arena))
@@ -4826,7 +4864,9 @@ priv fn Emitter.emit_stdlib_special_core(
         let cons_body = e.emit_case_pair(e.ast.add_var(2u32), e.ast.add_lam(e.ast.add_lam(e.emit_app2(uplc.BI_MK_CONS, pick, rec))))
         let loop_body = e.emit_case_list(e.ast.add_var(1u32), e.ast.add_lam(e.ast.add_lam(cons_body)), e.ast.add_const(e.arena.mk_nil_list(uplc.TY_DATA)))
         let fix = e.ast.add_lam(e.ast.add_apply(e.ast.add_var(1u32), e.ast.add_var(1u32)))
-        return e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), m_t)
+        let picked = e.ast.add_apply(e.ast.add_apply(fix, e.ast.add_lam(e.ast.add_lam(loop_body))), m_t)
+        let el = match e.cp.core_types.ty(ret_cty) { .List(_, el) => el, _ => CTY_DATA }
+        return e.emit_coerce_core(picked, e.cp.core_types.mk_list(.DataElem, el), ret_cty)
     }
     if sid == SP_MAP_FROM_DATA {
         return e.emit_app1(uplc.BI_UN_MAP_DATA, terms[0])
