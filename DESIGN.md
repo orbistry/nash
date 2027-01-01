@@ -361,35 +361,55 @@ All bundled modules use a uniform **data-last** argument order (matching `|>` pi
 
 ```mermaid
 flowchart TD
-    A["Surface .nash Sources + nash.json"] --> B["Stage 1: Frontend (Lexer, Parser, HM Type + 1-Bit Effect Check, Monomorphizer)"]
-    B --> C["Alpha-Normalized Core IR + Semantic Content Hash"]
-    C -->|"Cache Hit (core_hash, profile)"| G["Stage 5: UPLC 1.2 Flat"]
-    C -->|"Cache Miss"| D["Stage 2: Query & Failure Lowering (Scan IR, Vertical/Horizontal Fusion, 2-Cont CPS)"]
-    D --> E["Stage 3: Demand-Driven Representation Inference (RawData / Native / Projected)"]
-    E --> F["Stage 4: Slotted E-Graph Optimizer + CostModel Extraction (balanced / budget / size)"]
-    F --> H["Compile-Time Eval on packages/uplc VM (const + script_bytes DAG)"]
-    H --> G
+    A["Surface .nash Sources + nash.json"] --> B["Stage 1: Frontend (Lexer, Parser, HM Type + 1-Bit Effect Check)"]
+    B --> C["Stage 2: Monomorphization to Typed Core IR (lower.blood -> core.blood)"]
+    C --> D["Stage 3: Core Optimizer & Sound Representation Lattice (core_opt.blood)"]
+    D --> E["Stage 4: Strict Core IR Verifier (verify_core, nash::core::verify)"]
+    E --> F["Stage 5: UPLC 1.2 Emission + 2-Cont CPS (emit_uplc.blood)"]
+    F --> G["Stage 6: Slotted E-Graph Optimizer + CostModel Extraction (opt.blood / egraph.blood)"]
+    G --> H["Compile-Time script_bytes DAG + Flat Encoder + ContentStore"]
 ```
 
-### 8.1 Stage 3: Demand-Driven Representation Inference
-Whole-program dataflow over monomorphic Core IR classifies every `Data`-originating binding on a representation lattice:
-- **`RawData`**: Never unpacked (used only for `==` → `equalsData`, hashing → `serialiseData`, or forwarding as `Data`).
-- **`Projected(fields)`**: Struct cursor over a raw `Data` field list; lowers to sorted minimal `dropList` + UPLC 1.2 `case` steps, skipping unused fields at 0 cost.
-- **`Native`**: Unboxed UPLC 1.2 `integer`, `bytestring`, `bool`, `value`, `array`, `list`, `pair`, or SOP `constr`/`case`.
-- **Automatic boundary specialization**: Functions called with both `RawData` and `Native` arguments are specialized (at most 2 clones) or converted at the cheaper side according to `CostModel`.
+### 8.1 Typed Monomorphic Core IR (`core.blood`, `lower.blood`)
+[`packages/nash/src/core.blood`](packages/nash/src/core.blood) defines a flat columnar (`@derive(Copy, std.SoA)`) monomorphic IR with shared side buffers (`{off, n}` slices in `kids`, `arms`, `strs`, `ints`, and byte pools). Unlike the surface `Ty`, **`CoreTy` makes UPLC representation explicit in every value, binding, field projection, and function signature**:
+- **Primitives**: `Int`, `Bytes`, `String`, `Bool`, `Unit`, `Data`, `Value`, `BlsG1`, `BlsG2`, `BlsMl`.
+- **User records/enums**: explicit `Sop(did, args)` vs `DataRepr(did, args)` (respecting `@constr`, `@list`, `@map`, and `@transparent` layouts).
+- **Containers**: `Option(Sop|Data, T)`, `Pair(Sop|Data|DataPair, A, B)`, `List(Native|DataElem|DataPair, T)`, `Map(K, V)`, `Array(Native|DataElem, T)`.
+- **First-class functions**: `Fn { params: [CoreTy], ret: CoreTy, failable: bool }`, where every parameter and return preserves its exact `Sop` vs `Data` representation (preventing silent eager decodes at indirect calls).
+- **Explicit representation & effect nodes**: `CK_ENCODE` (`Sop -> Data`, total), `CK_DECODE` (`Data -> Sop`, explicit `DK_OUTER` / `DK_TRUST_TYPED` / `DK_FULL`), `CK_PROJECT_DATA` (lazy sibling-skipping field read on `Data`) vs `CK_PROJECT_SOP`, `CK_VALIDATE` (`let?` / `let!` / `let*` / `data.is_valid`), `CK_QUERY`, `CK_HOIST_ARRAY`, `CK_INDEX_HOISTED`, `CK_ASSERT`, `CK_ASSERT_SOME_BY_IDX`, `CK_HOLDS`, `CK_OPT`, `CK_FALLBACK`, `CK_PROF_SPAN`, and `CK_SCRIPT_BYTES`.
 
-### 8.2 Stage 4: Slotted E-Graph Optimizer ([PLDI 2025])
+[`packages/nash/src/lower.blood`](packages/nash/src/lower.blood) monomorphizes each entry `script`, `test`, or `fuzz` and its reachable helpers from `CheckedProgram` into a self-contained `CoreProgram` (concretizing generic type parameters in both nodes and `CorePat` metadata and rejecting non-regular growing recursive types).
+
+### 8.2 Sound `Sop <= Data` Lattice, Core Passes (`core_opt.blood`), & `verify_core`
+[`packages/nash/src/core_opt.blood`](packages/nash/src/core_opt.blood) runs whole-program optimization and representation inference strictly before UPLC emission:
+1. **`pass_inline_and_ho_spec`**: Beta-reduction and small-function / higher-order inlining (e.g. `apply(x -> x.price < 10, o)` reduces away without indirect dispatch).
+2. **`pass_repr_analysis`**: Fixed-point monotone upward propagation over the **`Sop <= Data` lattice**:
+   - `Sop(T) -> Data(T)` (`CK_ENCODE`) is **total** and always sound.
+   - `Data(T) -> Sop(T)` (`CK_DECODE(DK_FULL)`) is **partial** and never inserted silently on `let!` / `let?` values with unread or unvalidated fields.
+   - Whenever `Sop(T)` and `Data(T)` meet at a join (`if`/`match`, list literal, closure parameter, or `let f = if ...`), the join moves upward to **`Data(T)`** (`Encode` the `Sop` side), keeping non-inlined dynamic closures lazy (`fn(Data(Order)) -> Bool`) while leaving pure local values as zero-overhead `Sop`.
+   - Materialization rewrites `CK_PROJECT_SOP` on promoted `DataRepr` values to `CK_PROJECT_DATA`, inserts total `CK_ENCODE` boundaries, decodes `CTY_DATA` outer containers for stdlib calls, and keeps non-encodable types containing `Array` in `Sop`.
+3. **`pass_fuse_queries`**: Horizontal `only + sum/count` query fusion (disabled under `--profile` so both queries keep separate ExBudget spans).
+4. **`pass_assert_shortcuts`**: Direct short-circuiting `assert A and B`, `assert not X`, and `assert some ... by idx where P`.
+5. **`pass_hoist_lists`**: Cost-model-driven `listToArray` / bare `unListData` hoisting gated by `--no-opt` (`opts.enable_egraph`) and lexical scope tracking.
+6. **`pass_cleanup`**: `Encode(Decode(x))` and constructor/projection simplifications.
+
+Before UPLC emission, **`verify_core`** ([`packages/nash/src/core.blood`](packages/nash/src/core.blood)) strictly validates every `script`, `test`, and `fuzz` `CoreProgram`: scoping, arities, branch/arm agreement, `CK_ENCODE`/`CK_DECODE` legality, pattern bindings, non-regular script parameters, and exact `Sop` vs `Data` match on every operand, call argument, and projection — returning `nash::core::verify` on any mismatch.
+
+### 8.3 UPLC Emission (`emit_uplc.blood`) & Slotted E-Graph Optimizer (`opt.blood`, `egraph.blood`)
+[`packages/nash/src/emit_uplc.blood`](packages/nash/src/emit_uplc.blood) lowers verified `Core` directly to `uplc.ProgramAst` + `uplc.VmArena`: peeled `let?` record fields (`1..=6` direct `case_list` peeling, `> 6` field-list reuse), two-continuation CPS for failable code (including `value` precondition guards), single-switch nested enum dispatch, `unIData`/`unBData` scalar leaf comparisons, dev vs release trace stripping, `--profile` constraint spans (`VmArena.profile_traces`), and compile-time `script_bytes` DAG folding (propagating any dependency `CompileError`).
+
+The emitted UPLC term then feeds into the **Slotted E-Graph Optimizer** ([PLDI 2025]):
 - Native bound-variable slots handle alpha-equivalence and capture-avoiding substitution cleanly for lambda terms.
-- Unified rewrite set: beta/eta reduction, `case`-of-`constr`/`case`/`const`, `Data`↔`Native` cancellations (`unIData(iData(x)) == x`, `equalsData(iData(x), iData(y)) == equalsInteger(x, y)`), CSE/`let`-hoisting, dead-binding elimination, and **cross-module alpha-equivalent subterm deduplication**.
+- Unified rewrite set: safe CBV beta/eta reduction, **exact CBV head-of-case reduction** (`(λb. case b brs...) arg -> case arg brs...` when `b` is unused in every branch), `case`-of-`constr`/`case`/`const`, `Data`↔`Native` cancellations (`unIData(iData(x)) == x`, `equalsData(iData(x), iData(y)) == equalsInteger(x, y)`), CSE/`let`-hoisting, dead-binding elimination, and **cross-module alpha-equivalent subterm deduplication**.
 - **Cost-Model-Guided Extraction**: Queries [`packages/uplc/src/budget.blood`](packages/uplc/src/budget.blood) directly with three profiles:
   - `balanced`: weighted `(cpu, mem, flat_bytes)`
   - `budget`: minimize ExUnits (aggressive inlining, fusion, specialization)
   - `size`: minimize Flat script bytes (aggressive `let`-sharing and deduplication)
 - **Data-Oriented Compiler Storage (`@derive(Copy, std.SoA)`)**:
   - E-nodes, e-classes, union-find parents, and open-addressing hash-cons entries live in native Blood `@derive(Copy, std.SoA)` containers ([`packages/nash/src/egraph.blood`](packages/nash/src/egraph.blood)); `AppliedId` is a `Copy` `{id, map}` pair referencing an interned `SlotMap` word pool with memoized compose/invert/sort; `Constr`/`Case` kids share one flat side buffer (`{off, n}` slices); hash-consing uses injective `u32` word keys + `u64` FNV-1a probing with O(1) generation clear; extraction flattens node costs/children into CSR and runs topological DAG use-count passes.
-  - [`TypeArena`](packages/nash/src/types.blood) stores `@derive(Copy, std.SoA)` `TyNode` records with a shared `args` side buffer, hash-consed compound types, a `has_var` column (skipping ground subtrees in `instantiate_ty`), and CSR script/fuzz param tables; the typechecker uses a single flat scope stack and hashed `(module, name)` indexes ([`packages/nash/src/typecheck.blood`](packages/nash/src/typecheck.blood)); CLI invocations typecheck once and share one `Codegen` session across scripts, tests, and fuzzes (~1.7–2.1× faster `build`/`test` wall time & instruction count across `examples/*`, up to 3.3× fewer `check` instructions on large contracts, with byte-identical UPLC output).
+  - [`TypeArena`](packages/nash/src/types.blood) stores `@derive(Copy, std.SoA)` `TyNode` records with a shared `args` side buffer, hash-consed compound types, a `has_var` column (skipping ground subtrees in `instantiate_ty`), and CSR script/fuzz param tables; the typechecker uses a single flat scope stack and hashed `(module, name)` indexes ([`packages/nash/src/typecheck.blood`](packages/nash/src/typecheck.blood)); CLI invocations typecheck once and share one `CoreSession` across scripts, tests, and fuzzes.
 
-### 8.3 Content-Addressable Hashing & Local Store
+### 8.4 Content-Addressable Hashing & Local Store
 1. **Incremental Build & Test Cache**: Alpha-normalized Core IR hashes make comments, formatting, and local renames zero-cost no-ops for both `nash build` and `nash test`, and enable audit checks proving zero semantic diff.
 2. **E-Graph Deduplication**: Hash-consed e-classes automatically share alpha-equivalent subterms across modules.
 3. **Compile-Time `script_bytes`**: Scripts form a compile-time DAG; dependencies compile first and fold directly into literal constants via `packages/uplc`.
@@ -398,7 +418,7 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
    - `nash.lock` (committed canonical JSON): pins `@author/pkg` upstream provenance (`source`, `ref`, 40-char `rev`, `subdir`, `path`) AND deterministic BLAKE2b-256 source hashes for tamper detection and reproducible builds.
    - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, release_flag)` artifacts, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
 
-### 8.4 Dev vs Release Traces
+### 8.5 Dev vs Release Traces
 - **Dev / Test**: Every `assert`, `let?`, `let!`, and `let*` automatically emits `file:line: <expr> failed` (or custom `? "msg"` label) via UPLC `trace` before `(error)`.
 - **Release**: All automatic traces and `debug.trace` calls strip cleanly to bare `(error)` with zero ExBudget or script-size tax.
 
@@ -445,9 +465,9 @@ Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|pl
 
 ## 10. Implementation Status & Remaining Roadmap
 
-- **Milestone 1 — Frontend & Vertical Slice (Shipped)**: `nash.json`, `nash.lock`, external `@author/package` loader, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker with generic user types and bidirectional lambda inference, monomorphizer, direct UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, all bundled stdlib modules including `cardano/*`), `nash test` running in-process on `packages/uplc`.
-- **Milestone 2 — Query & Representation Engine (Shipped)**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, cost-driven `listToArray` + `indexArray` hoisting, demand-driven `RawData` / `Projected` / `Native` inference with boundary specialization, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
-- **Milestone 3 — Slotted E-Graph & Content Addressing (Shipped)**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic BLAKE2b-256 IR hashing, pure-Blood `bsqlite` `.nash/store.db` caching & delta tracking, `script_bytes` compile-time DAG, `nash fmt [--check]`.
+- **Milestone 1 — Frontend & Vertical Slice (Shipped)**: `nash.json`, `nash.lock`, external `@author/package` loader, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker with generic user types and bidirectional lambda inference, UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, all bundled stdlib modules including `cardano/*`), `nash test` running in-process on `packages/uplc`.
+- **Milestone 2 — Typed Core IR, Query & Representation Engine (Shipped)**: Flat SoA monomorphic `Core` IR ([`core.blood`](packages/nash/src/core.blood), [`lower.blood`](packages/nash/src/lower.blood), [`core_opt.blood`](packages/nash/src/core_opt.blood), [`emit_uplc.blood`](packages/nash/src/emit_uplc.blood)) with explicit `Sop` vs `Data` `CoreTy`, HO inlining/specialization, sound `Sop <= Data` fixed-point representation inference (lazy dynamic closures & upward joins), strict `verify_core` (`nash::core::verify`), first-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, cost-driven `listToArray` + `indexArray` hoisting, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
+- **Milestone 3 — Slotted E-Graph & Content Addressing (Shipped)**: Slotted E-Graph optimizer with exact CBV head-of-case reduction and `CostModel`-weighted extraction (`balanced | budget | size`), semantic BLAKE2b-256 IR hashing, pure-Blood `bsqlite` `.nash/store.db` caching & delta tracking, `script_bytes` compile-time DAG, `nash fmt [--check]`.
 - **Milestone 4 — DX, Fuzzing, & Ecosystem (Mostly Shipped)**:
   - **Shipped**: Project scaffolding (`nash new` / `nash init` with validator & `--lib` templates, offline), vendor-first smart-contract package manager (`packages/<author>/<pkg>/` + provenance/hash-pinned `nash.lock` + `nash pkg {add, update, prune, verify, lock}` with 100% offline compilation), `@budget(cpu, mem, size)`, per-constraint `nash test --profile` ExBudget attribution (with zero-hot-path-overhead `VmArena.profile_traces`), smart-contract query lints (`nash::lint::some_continuing_output`, `nash::lint::linear_scan_indexable`), type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types (verified 100% wire-compatible with `aiken-lang/stdlib v4.0.0`), 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`), and head-to-head ExBudget & Flat-size benchmarks against Aiken `v1.1.24` (see [`README.md`](README.md)).
   - **Planned**: CIP-57 `--blueprint` output (`plutus.json`) and optional Plinth comparison benchmarks.

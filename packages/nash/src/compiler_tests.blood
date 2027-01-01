@@ -5493,3 +5493,175 @@ test "nash test filtering (-k repeatable, --exact) and --list" {
     assert(f_none_res.is_empty())
 }
 
+test "core ir: apply(x -> x.price < 10, o) on let! Order with corrupted unread owner passes; price=15 fails" {
+    let src = "import data
+
+type Order:
+    price: Int
+    owner: Bytes
+
+fn apply(f: fn(Order) -> Bool, o: Order) -> Bool:
+    f(o)
+
+script s(d: Data):
+    let! o: Order = d
+    assert apply(x -> x.price < 10, o)
+
+test \"corrupted unread owner passes and price>=10 fails\":
+    assert holds(s(data.constr(0, [data.int(5), data.int(999)])))
+    assert not holds(s(data.constr(0, [data.int(15), data.int(999)])))
+"
+    assert_passes_in_every_mode(src)?
+}
+
+test "core ir: non-inlined dynamic closure on let! Order infers fn(Data(Order)) -> Bool" {
+    let src = "import data
+
+type Order:
+    price: Int
+    owner: Bytes
+
+script s(d: Data, flag: Bool):
+    let! o: Order = d
+    let f = if flag:
+        (x: Order) -> x.price < 10
+    else:
+        (x: Order) -> x.price > 0
+    assert f(o)
+
+test \"dynamic closure stays lazy on both arms\":
+    assert holds(s(data.constr(0, [data.int(5), data.int(999)]), true))
+    assert not holds(s(data.constr(0, [data.int(15), data.int(999)]), true))
+    assert holds(s(data.constr(0, [data.int(15), data.int(999)]), false))
+    assert not holds(s(data.constr(0, [data.int(0), data.int(999)]), false))
+"
+    assert_passes_in_every_mode(src)?
+}
+
+test "core ir: mixed Data(Order) and Sop(Order) join upward to Data(Order) without decoding unread owner" {
+    let src = "import data
+
+type Order:
+    price: Int
+    owner: Bytes
+
+script s(d: Data, flag: Bool):
+    let! o: Order = d
+    let f = if flag:
+        (x: Order) -> x.price < 10
+    else:
+        (x: Order) -> x.price > 0
+    let o2 = if flag:
+        o
+    else:
+        Order { price: 3, owner: #aa }
+    assert f(o2)
+
+test \"mixed join encodes Sop side and never decodes Data side\":
+    assert holds(s(data.constr(0, [data.int(5), data.int(999)]), true))
+    assert not holds(s(data.constr(0, [data.int(15), data.int(999)]), true))
+    assert holds(s(data.constr(0, [data.int(999), data.int(999)]), false))
+"
+    assert_passes_in_every_mode(src)?
+}
+
+test "core ir: let* strict decode still rejects corrupted unread Order field" {
+    let src = "import data
+
+type Order:
+    price: Int
+    owner: Bytes
+
+fn apply(f: fn(Order) -> Bool, o: Order) -> Bool:
+    f(o)
+
+script s(d: Data):
+    let* o: Order = d
+    assert apply(x -> x.price < 10, o)
+
+test \"strict decode rejects corrupted unread owner\":
+    assert not holds(s(data.constr(0, [data.int(5), data.int(999)])))
+    assert holds(s(data.constr(0, [data.int(5), data.bytes(#aa)])))
+"
+    assert_passes_in_every_mode(src)?
+}
+
+test "core ir: pure local SOP Order passed through apply stays Native with zero constrData/unConstrData" {
+    let src = "type Order:
+    price: Int
+    owner: Bytes
+
+fn apply(f: fn(Order) -> Bool, o: Order) -> Bool:
+    f(o)
+
+script s(p: Int):
+    let o = Order { price: p + 1, owner: #aa }
+    assert apply(x -> x.price < 10, o)
+"
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 1u64)
+    let has_constr_data = false
+    let has_unconstr_data = false
+    for ti in 0..arts[0].ast.terms.len() {
+        let node = arts[0].ast.terms[ti]
+        if node.tag == uplc.TERM_BUILTIN {
+            let b = node.a.to_u8()
+            if b == uplc.BI_CONSTR_DATA { has_constr_data = true }
+            if b == uplc.BI_UN_CONSTR_DATA { has_unconstr_data = true }
+        }
+    }
+    assert(!has_constr_data)
+    assert(!has_unconstr_data)
+}
+
+test "core ir: verify_core rejects Sop vs Data mismatch with nash::core::verify" {
+    let nt = TypeArena.new()
+    let did = nt.defs.len().to_u32()
+    let fields = Vec.new<ResolvedField>()
+    fields.push(ResolvedField { name: "price", ty: TY_NASH_INT })
+    nt.defs.push(ResolvedTypeDef {
+        id: did,
+        module_path: "~/t",
+        name: "Order",
+        is_pub: true,
+        layout: .DefaultConstr,
+        type_params: Vec.new<str>(),
+        type_param_vars: Vec.new<u32>(),
+        kind: .Record(fields),
+    })
+    let cp = CoreProgram.new(move nt, Vec.new<StdFnSpec>())
+    let data_order = cp.core_types.mk_data_repr(did, Vec.new<u32>().view_of())
+    let param_vid = cp.push_var("o", data_order, TY_NASH_DATA)
+    let var_node = cp.push_node(CoreNode { kind: CK_VAR, ty: data_order, a: param_vid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: 7u32 })
+    // Deliberately claim `CK_PROJECT_SOP` on a `DataRepr(Order)` value without decoding!
+    let bad_proj = cp.push_node(CoreNode { kind: CK_PROJECT_SOP, ty: CTY_INT, a: var_node, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: 7u32 })
+    let ps = Vec.new<u32>()
+    ps.push(param_vid)
+    cp.fns.push(CoreFn {
+        id: 0u32,
+        name_id: cp.intern_str("bad"),
+        params: ps,
+        ret_ty: CTY_INT,
+        failable: false,
+        is_recursive: false,
+        is_script: false,
+        is_fuzz: false,
+        body: bad_proj,
+        src_mod: 0u32,
+        src_fn: 0u32,
+        ret_nash_ty: TY_NASH_INT,
+        line: 7u32,
+        n_script_params: 0u32,
+        param_nash_tys: Vec.new<u32>(),
+    })
+    let err_code = ""
+    verify_core(mut cp) catch {
+        CompileError.Error(d) => {
+            match d.code {
+                .Some(c) => { err_code = c }
+                .None => {}
+            }
+        }
+    }
+    assert(err_code == "nash::core::verify")
+}

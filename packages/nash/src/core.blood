@@ -1,0 +1,2357 @@
+namespace nash
+
+// ---------------------------------------------------------------------------
+// Explicit Representation Tags for Typed Monomorphic Core IR
+// ---------------------------------------------------------------------------
+
+/// Runtime UPLC representation for user records/enums and `Option<T>`.
+@derive(Copy, Eq, Show)
+pub enum ContainerRepr {
+    /// UPLC 1.2 SOP constructor (`constr tag [fields...]`).
+    Sop,
+    /// CBOR `Data` encoding (`Constr(tag, [data...])` or `@list`/`@map`/`@transparent` layout).
+    Data,
+}
+
+/// Runtime UPLC representation for `Pair<A, B>`.
+@derive(Copy, Eq, Show)
+pub enum PairRepr {
+    /// UPLC 1.2 SOP constructor (`constr 0 [a, b]`).
+    Sop,
+    /// CBOR `Data` constructor (`Constr(0, [da, db])`).
+    Data,
+    /// UPLC builtin `Pair<Data, Data>` (`mkPairData` / `case pair`).
+    DataPair,
+}
+
+/// Runtime UPLC representation for `List<T>`.
+@derive(Copy, Eq, Show)
+pub enum ListRepr {
+    /// UPLC `List<NativeElem>`.
+    Native,
+    /// UPLC `List<Data>` with CBOR `Data` elements.
+    DataElem,
+    /// UPLC `List<Pair<Data, Data>>` (used for `Map<K, V>` and `List<Pair<Data, Data>>`).
+    DataPair,
+}
+
+/// Runtime UPLC representation for `Array<T>`.
+@derive(Copy, Eq, Show)
+pub enum ArrayRepr {
+    /// UPLC `Array<NativeElem>`.
+    Native,
+    /// UPLC `Array<Data>` with CBOR `Data` elements.
+    DataElem,
+}
+
+/// Pre-allocated primitive `CoreTyId` constants in `CoreTypeArena`.
+pub const CTY_INT: u32 = 0u32
+pub const CTY_BYTES: u32 = 1u32
+pub const CTY_STRING: u32 = 2u32
+pub const CTY_BOOL: u32 = 3u32
+pub const CTY_UNIT: u32 = 4u32
+pub const CTY_DATA: u32 = 5u32
+pub const CTY_VALUE: u32 = 6u32
+pub const CTY_BLS_G1: u32 = 7u32
+pub const CTY_BLS_G2: u32 = 8u32
+pub const CTY_BLS_ML: u32 = 9u32
+
+priv const CTT_INT: u8 = 0u8
+priv const CTT_BYTES: u8 = 1u8
+priv const CTT_STRING: u8 = 2u8
+priv const CTT_BOOL: u8 = 3u8
+priv const CTT_UNIT: u8 = 4u8
+priv const CTT_DATA: u8 = 5u8
+priv const CTT_VALUE: u8 = 6u8
+priv const CTT_BLS_G1: u8 = 7u8
+priv const CTT_BLS_G2: u8 = 8u8
+priv const CTT_BLS_ML: u8 = 9u8
+priv const CTT_NAMED: u8 = 10u8
+priv const CTT_OPTION: u8 = 11u8
+priv const CTT_PAIR: u8 = 12u8
+priv const CTT_LIST: u8 = 13u8
+priv const CTT_MAP: u8 = 14u8
+priv const CTT_ARRAY: u8 = 15u8
+priv const CTT_FN: u8 = 16u8
+priv const CTT_FN_FAIL: u8 = 17u8
+
+/// Decoded view of a concrete, monomorphic Core IR type with explicit UPLC representation.
+@derive(Copy)
+pub enum CoreTy {
+    Int,
+    Bytes,
+    String,
+    Bool,
+    Unit,
+    Data,
+    Value,
+    BlsG1,
+    BlsG2,
+    BlsMl,
+    Sop(u32, TyArgs),
+    DataRepr(u32, TyArgs),
+    Option(ContainerRepr, u32),
+    Pair(PairRepr, u32, u32),
+    List(ListRepr, u32),
+    Map(u32, u32),
+    Array(ArrayRepr, u32),
+    Fn {
+        params: TyArgs,
+        ret: u32,
+        failable: bool,
+    },
+}
+
+/// Columnar hash-consed node stored inside `CoreTypeArena`.
+@derive(Copy, std.SoA)
+priv struct CoreTyNode {
+    pub tag: u8,
+    pub repr: u8,
+    pub a: u32,
+    pub b: u32,
+    pub off: u32,
+    pub n: u32,
+}
+
+/// Flat hash-consed arena of concrete monomorphic `CoreTy` types.
+/// Equal `(tag, repr, args)` always receive the exact same `u32` id, so equality is O(1).
+pub struct CoreTypeArena {
+    nodes: CoreTyNode.SoA,
+    args: Vec<u32>,
+    intern: Map<u64, u32>,
+}
+
+pub fn CoreTypeArena.new() -> CoreTypeArena {
+    let a = CoreTypeArena {
+        nodes: CoreTyNode.SoA.with_capacity(128),
+        args: Vec.with_capacity<u32>(64),
+        intern: Map.with_capacity<u64, u32>(64),
+    }
+    for t in 0..10u64 {
+        a.nodes.push(CoreTyNode { tag: t.to_u8(), repr: 0u8, a: 0u32, b: 0u32, off: 0u32, n: 0u32 })
+    }
+    a
+}
+
+priv fn cty_mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x100000001b3u64)
+}
+
+priv fn CoreTypeArena.push_args(mut a: CoreTypeArena, xs: [u32]) -> u32 {
+    let off = a.args.len().to_u32()
+    a.args.reserve(xs.len())
+    for i in 0..xs.len() {
+        a.args.push(xs[i])
+    }
+    off
+}
+
+priv fn CoreTypeArena.intern_node(mut a: CoreTypeArena, tag: u8, repr: u8, x: u32, y: u32, off: u32, n: u32) -> u32 {
+    let h = cty_mix(cty_mix(cty_mix(cty_mix(0xcbf29ce484222325u64, tag.to_u64()), repr.to_u64()), x.to_u64()), y.to_u64())
+    for i in 0..n.to_u64() {
+        h = cty_mix(h, a.args[off.to_u64() + i].to_u64())
+    }
+    h = cty_mix(h, n.to_u64())
+    let v = a.nodes.view_of()
+    let fresh_key = match a.intern.get_cloned(h) {
+        .Some(id) => {
+            let j = id.to_u64()
+            if v.tag[j] == tag && v.repr[j] == repr && v.a[j] == x && v.b[j] == y && v.n[j] == n {
+                let same = for i in 0..n.to_u64() {
+                    if a.args[v.off[j].to_u64() + i] != a.args[off.to_u64() + i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if same {
+                    if n > 0u32 { a.args.truncate(off.to_u64()) }
+                    return id
+                }
+            }
+            false
+        }
+        .None => true,
+    }
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(CoreTyNode { tag, repr, a: x, b: y, off, n })
+    if fresh_key {
+        a.intern.insert(h, id)
+    }
+    id
+}
+
+pub fn CoreTypeArena.ty(a: CoreTypeArena, cid: u32) -> CoreTy {
+    let v = a.nodes.view_of()
+    let i = cid.to_u64()
+    let repr = v.repr[i]
+    match v.tag[i] {
+        0 => .Int
+        1 => .Bytes
+        2 => .String
+        3 => .Bool
+        4 => .Unit
+        5 => .Data
+        6 => .Value
+        7 => .BlsG1
+        8 => .BlsG2
+        9 => .BlsMl
+        10 => if repr == 0u8 {
+            .Sop(v.a[i], TyArgs { off: v.off[i], n: v.n[i] })
+        } else {
+            .DataRepr(v.a[i], TyArgs { off: v.off[i], n: v.n[i] })
+        }
+        11 => .Option(if repr == 0u8 { .Sop } else { .Data }, v.a[i])
+        12 => .Pair(
+            if repr == 0u8 { .Sop } else if repr == 1u8 { .Data } else { .DataPair },
+            v.a[i],
+            v.b[i],
+        )
+        13 => .List(
+            if repr == 0u8 { .Native } else if repr == 1u8 { .DataElem } else { .DataPair },
+            v.a[i],
+        )
+        14 => .Map(v.a[i], v.b[i])
+        15 => .Array(if repr == 0u8 { .Native } else { .DataElem }, v.a[i])
+        16 => .Fn { params: TyArgs { off: v.off[i], n: v.n[i] }, ret: v.a[i], failable: false }
+        _ => .Fn { params: TyArgs { off: v.off[i], n: v.n[i] }, ret: v.a[i], failable: true }
+    }
+}
+
+pub fn CoreTypeArena.arg(a: CoreTypeArena, r: TyArgs, i: u64) -> u32 {
+    a.args[r.off.to_u64() + i]
+}
+
+pub fn CoreTypeArena.args_vec(a: CoreTypeArena, r: TyArgs) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(r.len())
+    for i in 0..r.len() {
+        out.push(a.args[r.off.to_u64() + i])
+    }
+    out
+}
+
+pub fn CoreTypeArena.mk_sop(mut a: CoreTypeArena, did: u32, targs: [u32]) -> u32 {
+    let off = a.push_args(targs)
+    a.intern_node(CTT_NAMED, 0u8, did, 0u32, off, targs.len().to_u32())
+}
+
+pub fn CoreTypeArena.mk_data_repr(mut a: CoreTypeArena, did: u32, targs: [u32]) -> u32 {
+    let off = a.push_args(targs)
+    a.intern_node(CTT_NAMED, 1u8, did, 0u32, off, targs.len().to_u32())
+}
+
+pub fn CoreTypeArena.mk_option(mut a: CoreTypeArena, repr: ContainerRepr, inner: u32) -> u32 {
+    let r: u8 = if repr == .Sop { 0u8 } else { 1u8 }
+    a.intern_node(CTT_OPTION, r, inner, 0u32, 0u32, 0u32)
+}
+
+pub fn CoreTypeArena.mk_pair(mut a: CoreTypeArena, repr: PairRepr, x: u32, y: u32) -> u32 {
+    let r: u8 = match repr {
+        .Sop => 0u8
+        .Data => 1u8
+        .DataPair => 2u8
+    }
+    a.intern_node(CTT_PAIR, r, x, y, 0u32, 0u32)
+}
+
+pub fn CoreTypeArena.mk_list(mut a: CoreTypeArena, repr: ListRepr, elem: u32) -> u32 {
+    let r: u8 = match repr {
+        .Native => 0u8
+        .DataElem => 1u8
+        .DataPair => 2u8
+    }
+    a.intern_node(CTT_LIST, r, elem, 0u32, 0u32, 0u32)
+}
+
+pub fn CoreTypeArena.mk_map(mut a: CoreTypeArena, k: u32, v: u32) -> u32 {
+    a.intern_node(CTT_MAP, 2u8, k, v, 0u32, 0u32)
+}
+
+pub fn CoreTypeArena.mk_array(mut a: CoreTypeArena, repr: ArrayRepr, elem: u32) -> u32 {
+    let r: u8 = if repr == .Native { 0u8 } else { 1u8 }
+    a.intern_node(CTT_ARRAY, r, elem, 0u32, 0u32, 0u32)
+}
+
+pub fn CoreTypeArena.mk_fn(mut a: CoreTypeArena, params: [u32], ret: u32, failable: bool) -> u32 {
+    let off = a.push_args(params)
+    let tag = if failable { CTT_FN_FAIL } else { CTT_FN }
+    a.intern_node(tag, 0u8, ret, 0u32, off, params.len().to_u32())
+}
+
+pub fn CoreTypeArena.is_data_like(a: CoreTypeArena, cid: u32) -> bool {
+    match a.ty(cid) {
+        .Data | .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) => true
+        _ => false
+    }
+}
+
+pub fn CoreTypeArena.is_sop_or_data_repr(a: CoreTypeArena, cid: u32) -> bool {
+    match a.ty(cid) {
+        .Sop(_, _) | .DataRepr(_, _) => true
+        _ => false
+    }
+}
+
+pub fn CoreTypeArena.format_ty(a: CoreTypeArena, cid: u32, ntypes: TypeArena) -> str {
+    match a.ty(cid) {
+        .Int => "Int"
+        .Bytes => "Bytes"
+        .String => "String"
+        .Bool => "Bool"
+        .Unit => "Unit"
+        .Data => "Data"
+        .Value => "Value"
+        .BlsG1 => "G1"
+        .BlsG2 => "G2"
+        .BlsMl => "MlResult"
+        .Sop(did, args) => format_named_core(a, ntypes, "Sop", did, args)
+        .DataRepr(did, args) => format_named_core(a, ntypes, "Data", did, args)
+        .Option(r, inner) => {
+            let rs = if r == .Sop { "Sop" } else { "Data" }
+            "Option(${rs}, ${a.format_ty(inner, ntypes)})"
+        }
+        .Pair(r, x, y) => {
+            let rs = match r { .Sop => "Sop", .Data => "Data", .DataPair => "DataPair" }
+            "Pair(${rs}, ${a.format_ty(x, ntypes)}, ${a.format_ty(y, ntypes)})"
+        }
+        .List(r, e) => {
+            let rs = match r { .Native => "Native", .DataElem => "DataElem", .DataPair => "DataPair" }
+            "List(${rs}, ${a.format_ty(e, ntypes)})"
+        }
+        .Map(k, v) => "Map(${a.format_ty(k, ntypes)}, ${a.format_ty(v, ntypes)})"
+        .Array(r, e) => {
+            let rs = if r == .Native { "Native" } else { "DataElem" }
+            "Array(${rs}, ${a.format_ty(e, ntypes)})"
+        }
+        .Fn { params, ret, failable } => {
+            let kw = if failable { "fn?" } else { "fn" }
+            let s = "${kw}("
+            for i in 0..params.len() {
+                if i > 0u64 { s = "${s}, " }
+                s = "${s}${a.format_ty(a.arg(params, i), ntypes)}"
+            }
+            "${s}) -> ${a.format_ty(ret, ntypes)}"
+        }
+    }
+}
+
+priv fn format_named_core(a: CoreTypeArena, ntypes: TypeArena, prefix: str, did: u32, args: TyArgs) -> str {
+    let base = ntypes.defs[did.to_u64()].name.clone()
+    if args.is_empty() {
+        return "${prefix}(${base})"
+    }
+    let s = "${prefix}(${base}<"
+    for i in 0..args.len() {
+        if i > 0u64 { s = "${s}, " }
+        s = "${s}${a.format_ty(a.arg(args, i), ntypes)}"
+    }
+    "${s}>)"
+}
+
+/// True iff elements of `List<ty>` / `Array<ty>` are kept as CBOR `Data` in canonical layout.
+pub fn is_data_elem_nash_ty(ntypes: TypeArena, ty: u32) -> bool {
+    let u = ntypes.underlying(ty)
+    match ntypes.ty(u) {
+        .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
+        .Pair(a, b) => !(is_data_nash_ty(ntypes, a) && is_data_nash_ty(ntypes, b))
+        _ => false
+    }
+}
+
+pub fn is_data_nash_ty(ntypes: TypeArena, ty: u32) -> bool {
+    match ntypes.ty(ntypes.underlying(ty)) {
+        .Data => true
+        _ => false
+    }
+}
+
+/// Convert a concrete Nash `TyId` to its canonical `CoreTyId`.
+pub fn CoreTypeArena.from_nash_canon(mut a: CoreTypeArena, mut ntypes: TypeArena, nty: u32) -> u32 {
+    let u = ntypes.underlying_mut(nty)
+    match ntypes.ty(u) {
+        .Int => CTY_INT
+        .Bytes => CTY_BYTES
+        .String => CTY_STRING
+        .Bool => CTY_BOOL
+        .Unit => CTY_UNIT
+        .Data => CTY_DATA
+        .Value => CTY_VALUE
+        .BlsG1 => CTY_BLS_G1
+        .BlsG2 => CTY_BLS_G2
+        .BlsMl => CTY_BLS_ML
+        .List(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            let repr: ListRepr = if is_data_elem_nash_ty(ntypes, e) { .DataElem } else { .Native }
+            a.mk_list(repr, ce)
+        }
+        .Array(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            let repr: ArrayRepr = if is_data_elem_nash_ty(ntypes, e) { .DataElem } else { .Native }
+            a.mk_array(repr, ce)
+        }
+        .Option(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            a.mk_option(.Sop, ce)
+        }
+        .Pair(x, y) => {
+            if is_data_nash_ty(ntypes, x) && is_data_nash_ty(ntypes, y) {
+                a.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+            } else {
+                let cx = a.from_nash_canon(mut ntypes, x)
+                let cy = a.from_nash_canon(mut ntypes, y)
+                a.mk_pair(.Sop, cx, cy)
+            }
+        }
+        .Map(k, v) => {
+            let ck = a.from_nash_canon(mut ntypes, k)
+            let cv = a.from_nash_canon(mut ntypes, v)
+            a.mk_map(ck, cv)
+        }
+        .Named(did, args) => {
+            let raw_args = ntypes.args_vec(args)
+            let cargs = Vec.with_capacity<u32>(raw_args.len())
+            for i in 0..raw_args.len() {
+                cargs.push(a.from_nash_canon(mut ntypes, raw_args[i]))
+            }
+            a.mk_sop(did, cargs.view_of())
+        }
+        .Fn { params, ret, failable } => {
+            let raw_ps = ntypes.args_vec(params)
+            let cps = Vec.with_capacity<u32>(raw_ps.len())
+            for i in 0..raw_ps.len() {
+                cps.push(a.from_nash_canon(mut ntypes, raw_ps[i]))
+            }
+            let cret = a.from_nash_canon(mut ntypes, ret)
+            a.mk_fn(cps.view_of(), cret, failable)
+        }
+        .Var(_) => CTY_DATA
+    }
+}
+
+/// Convert a concrete Nash `TyId` living inside a CBOR `Data` slot (field, `List<Data>`, `Option(Data)`, `Pair(Data)`).
+/// Records/enums/options/pairs retain their typed `Data` wrapper; scalars/lists/maps/arrays/values become `CTY_DATA`.
+pub fn CoreTypeArena.from_nash_data_slot(mut a: CoreTypeArena, mut ntypes: TypeArena, nty: u32) -> u32 {
+    let u = ntypes.underlying_mut(nty)
+    match ntypes.ty(u) {
+        .Named(did, args) => {
+            let raw_args = ntypes.args_vec(args)
+            let cargs = Vec.with_capacity<u32>(raw_args.len())
+            for i in 0..raw_args.len() {
+                cargs.push(a.from_nash_canon(mut ntypes, raw_args[i]))
+            }
+            a.mk_data_repr(did, cargs.view_of())
+        }
+        .Option(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            a.mk_option(.Data, ce)
+        }
+        .Pair(x, y) => {
+            let cx = a.from_nash_canon(mut ntypes, x)
+            let cy = a.from_nash_canon(mut ntypes, y)
+            a.mk_pair(.Data, cx, cy)
+        }
+        _ => CTY_DATA
+    }
+}
+
+/// Convert a `CoreTy` (representing the logical inner element/field type) to its CBOR `Data` slot `CoreTy`.
+pub fn CoreTypeArena.to_data_slot(mut a: CoreTypeArena, cid: u32) -> u32 {
+    match a.ty(cid) {
+        .Sop(did, args) | .DataRepr(did, args) => {
+            let ac = a.args_vec(args)
+            a.mk_data_repr(did, ac.view_of())
+        }
+        .Option(_, inner) => a.mk_option(.Data, inner)
+        .Pair(_, x, y) => a.mk_pair(.Data, x, y)
+        _ => CTY_DATA
+    }
+}
+
+/// Convert a `CoreTy` to its canonical `Sop`/`Native` counterpart (used only by `DK_FULL` and metadata queries).
+pub fn CoreTypeArena.to_sop_canon(mut a: CoreTypeArena, cid: u32) -> u32 {
+    match a.ty(cid) {
+        .DataRepr(did, args) => {
+            let ac = a.args_vec(args)
+            a.mk_sop(did, ac.view_of())
+        }
+        .Option(.Data, inner) => a.mk_option(.Sop, inner)
+        .Pair(.Data, x, y) => {
+            if x == CTY_DATA && y == CTY_DATA {
+                a.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+            } else {
+                a.mk_pair(.Sop, x, y)
+            }
+        }
+        .List(.DataElem, e) => a.mk_list(.Native, e)
+        _ => cid
+    }
+}
+
+/// Result of `DecodeOuter` (`Data -> outer UPLC shape`).
+pub fn CoreTypeArena.after_decode_outer(mut a: CoreTypeArena, mut ntypes: TypeArena, nty: u32) -> u32 {
+    let u = ntypes.underlying_mut(nty)
+    match ntypes.ty(u) {
+        .Int => CTY_INT
+        .Bytes => CTY_BYTES
+        .String => CTY_STRING
+        .Bool => CTY_BOOL
+        .Unit => CTY_UNIT
+        .Value => CTY_VALUE
+        .Data => CTY_DATA
+        .List(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            a.mk_list(.DataElem, ce)
+        }
+        .Map(k, v) => {
+            let ck = a.from_nash_canon(mut ntypes, k)
+            let cv = a.from_nash_canon(mut ntypes, v)
+            a.mk_map(ck, cv)
+        }
+        .Array(e) => {
+            let ce = a.from_nash_canon(mut ntypes, e)
+            let repr: ArrayRepr = if is_data_elem_nash_ty(ntypes, e) { .DataElem } else { .Native }
+            a.mk_array(repr, ce)
+        }
+        _ => a.from_nash_data_slot(mut ntypes, u)
+    }
+}
+
+/// Element `CoreTy` yielded when iterating or indexing `list_cty`.
+pub fn CoreTypeArena.list_elem_ty(mut a: CoreTypeArena, list_cty: u32) -> u32 {
+    match a.ty(list_cty) {
+        .List(.Native, e) => e
+        .List(.DataElem, e) => a.to_data_slot(e)
+        .List(.DataPair, _) => a.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+        .Map(_, _) => a.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+        _ => CTY_DATA
+    }
+}
+
+/// Element `CoreTy` yielded when indexing `arr_cty`.
+pub fn CoreTypeArena.array_elem_ty(mut a: CoreTypeArena, arr_cty: u32) -> u32 {
+    match a.ty(arr_cty) {
+        .Array(.Native, e) => e
+        .Array(.DataElem, e) => a.to_data_slot(e)
+        _ => CTY_DATA
+    }
+}
+
+/// Payload `CoreTy` inside `Option::Some` for `opt_cty`.
+pub fn CoreTypeArena.option_payload_ty(mut a: CoreTypeArena, opt_cty: u32) -> u32 {
+    match a.ty(opt_cty) {
+        .Option(.Sop, e) => e
+        .Option(.Data, e) => a.to_data_slot(e)
+        _ => CTY_DATA
+    }
+}
+
+/// Payload `(fst_cty, snd_cty)` of a `Pair` type.
+pub fn CoreTypeArena.pair_payload_tys(mut a: CoreTypeArena, pair_cty: u32) -> (u32, u32) {
+    match a.ty(pair_cty) {
+        .Pair(.Sop, x, y) => (x, y)
+        .Pair(.Data, x, y) => (a.to_data_slot(x), a.to_data_slot(y))
+        .Pair(.DataPair, _, _) => (CTY_DATA, CTY_DATA)
+        _ => (CTY_DATA, CTY_DATA)
+    }
+}
+
+/// Return true if two `CoreTy`s share the same logical Nash type (differing only in `Sop` vs `Data` repr).
+pub fn CoreTypeArena.same_shape(a: CoreTypeArena, t1: u32, t2: u32) -> bool {
+    if t1 == t2 { return true }
+    match a.ty(t1) {
+        .Sop(d1, a1) | .DataRepr(d1, a1) => match a.ty(t2) {
+            .Sop(d2, a2) | .DataRepr(d2, a2) => {
+                if d1 != d2 || a1.len() != a2.len() { return false }
+                for i in 0..a1.len() {
+                    if !a.same_shape(a.arg(a1, i), a.arg(a2, i)) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Option(_, e1) => match a.ty(t2) { .Option(_, e2) => a.same_shape(e1, e2), _ => false }
+        .Pair(_, x1, y1) => match a.ty(t2) {
+            .Pair(_, x2, y2) => a.same_shape(x1, x2) && a.same_shape(y1, y2)
+            _ => false
+        }
+        .List(_, e1) => match a.ty(t2) { .List(_, e2) => a.same_shape(e1, e2), _ => false }
+        .Array(_, e1) => match a.ty(t2) { .Array(_, e2) => a.same_shape(e1, e2), _ => false }
+        .Map(k1, v1) => match a.ty(t2) {
+            .Map(k2, v2) => a.same_shape(k1, k2) && a.same_shape(v1, v2)
+            _ => false
+        }
+        .Fn { params: p1, ret: r1, failable: _ } => match a.ty(t2) {
+            .Fn { params: p2, ret: r2, failable: _ } => {
+                if p1.len() != p2.len() { return false }
+                for i in 0..p1.len() {
+                    if !a.same_shape(a.arg(p1, i), a.arg(p2, i)) { return false }
+                }
+                a.same_shape(r1, r2)
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Least upper bound in the sound representation lattice **`Sop <= Data`**.
+/// Joining `Sop(T)` and `DataRepr(T)` ALWAYS yields `DataRepr(T)` (total `Encode`),
+/// NEVER `Sop(T)` (which would require partial `Decode`).
+pub fn CoreTypeArena.join(mut a: CoreTypeArena, t1: u32, t2: u32) -> u32 {
+    if t1 == t2 { return t1 }
+    if t1 == CTY_DATA || t2 == CTY_DATA { return CTY_DATA }
+    match a.ty(t1) {
+        .Sop(d1, a1) => match a.ty(t2) {
+            .DataRepr(d2, _) if d1 == d2 => t2
+            .Sop(d2, _) if d1 == d2 => t1
+            _ => t1
+        }
+        .DataRepr(d1, _) => match a.ty(t2) {
+            .Sop(d2, _) if d1 == d2 => t1
+            .DataRepr(d2, _) if d1 == d2 => t1
+            _ => t1
+        }
+        .Option(r1, e1) => match a.ty(t2) {
+            .Option(r2, e2) => {
+                let r: ContainerRepr = if r1 == .Data || r2 == .Data { .Data } else { .Sop }
+                a.mk_option(r, a.join(e1, e2))
+            }
+            _ => t1
+        }
+        .Pair(r1, x1, y1) => match a.ty(t2) {
+            .Pair(r2, x2, y2) => {
+                let r: PairRepr = if r1 == .Data || r2 == .Data {
+                    .Data
+                } else if r1 == .DataPair || r2 == .DataPair {
+                    .DataPair
+                } else {
+                    .Sop
+                }
+                a.mk_pair(r, a.join(x1, x2), a.join(y1, y2))
+            }
+            _ => t1
+        }
+        .List(r1, e1) => match a.ty(t2) {
+            .List(r2, e2) => {
+                let r: ListRepr = if r1 == .DataPair || r2 == .DataPair {
+                    .DataPair
+                } else if r1 == .DataElem || r2 == .DataElem {
+                    .DataElem
+                } else {
+                    .Native
+                }
+                a.mk_list(r, a.join(e1, e2))
+            }
+            _ => t1
+        }
+        .Array(r1, e1) => match a.ty(t2) {
+            .Array(r2, e2) => {
+                let r: ArrayRepr = if r1 == .DataElem || r2 == .DataElem { .DataElem } else { .Native }
+                a.mk_array(r, a.join(e1, e2))
+            }
+            _ => t1
+        }
+        .Fn { params: p1, ret: r1, failable: f1 } => match a.ty(t2) {
+            .Fn { params: p2, ret: r2, failable: f2 } if p1.len() == p2.len() => {
+                let np = p1.len()
+                let c1 = a.args_vec(p1)
+                let c2 = a.args_vec(p2)
+                let out = Vec.with_capacity<u32>(np)
+                for i in 0..np {
+                    out.push(a.join(c1[i], c2[i]))
+                }
+                let jr = a.join(r1, r2)
+                a.mk_fn(out.view_of(), jr, f1 || f2)
+            }
+            _ => t1
+        }
+        _ => t1
+    }
+}
+
+/// True iff `src_ty -> dst_ty` is a valid total upward `CK_ENCODE` conversion.
+pub fn CoreTypeArena.can_encode(a: CoreTypeArena, src_ty: u32, dst_ty: u32) -> bool {
+    if src_ty == dst_ty { return true }
+    if dst_ty == CTY_DATA {
+        return match a.ty(src_ty) {
+            .Fn { params: _, ret: _, failable: _ } | .Array(_, _) | .BlsG1 | .BlsG2 | .BlsMl => false
+            _ => true
+        }
+    }
+    match a.ty(src_ty) {
+        .Sop(d1, a1) => match a.ty(dst_ty) {
+            .DataRepr(d2, a2) => d1 == d2 && a1.len() == a2.len()
+            _ => false
+        }
+        .Option(.Sop, e1) => match a.ty(dst_ty) {
+            .Option(.Data, e2) => a.same_shape(e1, e2)
+            _ => false
+        }
+        .Pair(.Sop, x1, y1) | .Pair(.DataPair, x1, y1) => match a.ty(dst_ty) {
+            .Pair(.Data, x2, y2) => a.same_shape(x1, x2) && a.same_shape(y1, y2)
+            _ => false
+        }
+        .List(.Native, e1) => match a.ty(dst_ty) {
+            .List(.DataElem, e2) => a.same_shape(e1, e2)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// True iff `src_ty -> dst_ty` is a valid `CK_DECODE` conversion for `dkind`.
+pub fn CoreTypeArena.can_decode(a: CoreTypeArena, dkind: u32, src_ty: u32, dst_ty: u32) -> bool {
+    if src_ty == dst_ty { return true }
+    if dkind == DK_OUTER {
+        if src_ty != CTY_DATA { return false }
+        return match a.ty(dst_ty) {
+            .Int | .Bytes | .String | .Bool | .Unit | .Value | .Data => true
+            .List(.DataElem, _) | .Map(_, _) | .Array(_, _) => true
+            _ => false
+        }
+    }
+    if dkind == DK_TRUST_TYPED {
+        if src_ty != CTY_DATA { return false }
+        return match a.ty(dst_ty) {
+            .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) => true
+            _ => false
+        }
+    }
+    if dkind == DK_FULL {
+        if src_ty == CTY_DATA {
+            return match a.ty(dst_ty) {
+                .Fn { params: _, ret: _, failable: _ } | .BlsG1 | .BlsG2 | .BlsMl => false
+                _ => true
+            }
+        }
+        return match a.ty(src_ty) {
+            .DataRepr(d1, a1) => match a.ty(dst_ty) {
+                .Sop(d2, a2) => d1 == d2 && a1.len() == a2.len()
+                _ => false
+            }
+            .Option(.Data, e1) => match a.ty(dst_ty) {
+                .Option(.Sop, e2) => a.same_shape(e1, e2)
+                _ => false
+            }
+            .Pair(.Data, x1, y1) => match a.ty(dst_ty) {
+                .Pair(.Sop, x2, y2) | .Pair(.DataPair, x2, y2) => a.same_shape(x1, x2) && a.same_shape(y1, y2)
+                _ => false
+            }
+            .List(.DataElem, e1) => match a.ty(dst_ty) {
+                .List(.Native, e2) => a.same_shape(e1, e2)
+                _ => false
+            }
+            _ => false
+        }
+    }
+    false
+}
+
+/// True iff `src_ty` holds a CBOR `Data` value (or `List`/`Map`) eligible for `CK_VALIDATE`.
+pub fn CoreTypeArena.is_validatable_src(a: CoreTypeArena, src_ty: u32) -> bool {
+    match a.ty(src_ty) {
+        .Data | .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) | .List(.DataElem, _) | .Map(_, _) => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flat SoA Core IR Nodes, Patterns, Arms, Variables, Queries, & Program
+// ---------------------------------------------------------------------------
+
+pub const CK_UNIT: u8 = 0u8
+pub const CK_BOOL: u8 = 1u8
+pub const CK_INT: u8 = 2u8
+pub const CK_BYTES: u8 = 3u8
+pub const CK_STR: u8 = 4u8
+pub const CK_VAR: u8 = 5u8
+/// `a` = var_id, `b` = val_node, `c` = body_node, `off` = flags (bit 0: validated record peel)
+pub const CK_LET: u8 = 6u8
+/// `off, n` = param var_ids in `kids`, `a` = body_node, `b` = failable (0/1)
+pub const CK_LAM: u8 = 7u8
+/// `a` = callee_node, `off, n` = arg nodes in `kids`
+pub const CK_CALL: u8 = 8u8
+/// `a` = fn_id, `off, n` = arg nodes in `kids`
+pub const CK_CALL_FN: u8 = 9u8
+/// `a` = fn_id
+pub const CK_FN_REF: u8 = 10u8
+/// `a` = std_idx, `off, n` = arg nodes in `kids`, `b` = nash_ret_ty, `c` = raw_ret_flag (0/1)
+pub const CK_STDLIB: u8 = 11u8
+/// `a` = std_idx
+pub const CK_STDLIB_REF: u8 = 12u8
+/// `a` = script CoreFn id, `off, n` = arg nodes in `kids`
+pub const CK_SCRIPT_CALL: u8 = 13u8
+/// `a` = target_mod, `b` = script_idx
+pub const CK_SCRIPT_BYTES: u8 = 14u8
+/// `a` = unary op (0=Neg, 1=Not), `b` = operand
+pub const CK_UNARY: u8 = 15u8
+/// `a` = BinOp tag, `b` = lhs, `c` = rhs, `off` = nash_lhs_ty
+pub const CK_BINARY: u8 = 16u8
+/// `a` = ctor tag, `b` = repr (0=Sop, 1=Data, 2=DataPair), `c` = nash_ty, `off, n` = field nodes in `kids`
+pub const CK_CTOR: u8 = 17u8
+/// `a` = ListRepr (0=Native, 1=DataElem), `c` = nash_ty, `off, n` = elem nodes in `kids`
+pub const CK_LIST_LIT: u8 = 18u8
+/// `a` = target, `b` = field_idx
+pub const CK_PROJECT_SOP: u8 = 19u8
+/// `a` = target, `b` = field_idx
+pub const CK_PROJECT_DATA: u8 = 20u8
+/// Total upward conversion `Sop -> Data`: `a` = val_node
+pub const CK_ENCODE: u8 = 21u8
+/// Explicit decode: `a` = val_node, `b` = `DK_OUTER` / `DK_TRUST_TYPED` / `DK_FULL`
+pub const CK_DECODE: u8 = 22u8
+/// Provenance check (`let?`/`let!`/`let*`): `a` = scrut, `b` = DecodeMode (0/1/2), `c` = nash_target_ty, `off` = err_str_id
+pub const CK_VALIDATE: u8 = 23u8
+/// `a` = cond, `b` = then_br, `c` = else_br
+pub const CK_IF: u8 = 24u8
+/// `a` = scrut, `off, n` = arm range in `CoreProgram.arms`, `b` = err_str_id, `c` = nash_scrut_ty
+pub const CK_MATCH: u8 = 25u8
+/// `a` = cond, `b` = err_str_id, `c` = rest_node (or NO_NODE for standalone)
+pub const CK_ASSERT: u8 = 26u8
+/// `a` = cond, `c` = rest_node (or NO_NODE)
+pub const CK_ASSUME: u8 = 27u8
+/// `a` = err_str_id
+pub const CK_FAIL: u8 = 28u8
+/// `a` = inner_node
+pub const CK_HOLDS: u8 = 29u8
+/// `a` = inner_node, `c` = nash_opt_ty
+pub const CK_OPT: u8 = 30u8
+/// `a` = lhs, `b` = rhs
+pub const CK_FALLBACK: u8 = 31u8
+/// `a` = query_idx in `CoreProgram.queries`
+pub const CK_QUERY: u8 = 32u8
+/// `a` = target, `b` = index, `c` = guard (or NO_NODE), `off` = nash_target_ty
+pub const CK_INDEX: u8 = 33u8
+/// `a` = target, `b` = policy, `c` = token
+pub const CK_VALUE_INDEX: u8 = 34u8
+/// `a` = arr_var_id, `b` = list_expr, `c` = body, `off` = len_var_id (or NO_NODE), `n` = elem_core_ty
+pub const CK_HOIST_ARRAY: u8 = 35u8
+/// `a` = arr_var_id, `b` = index, `c` = guard (or NO_NODE), `off` = len_var_id (or NO_NODE)
+pub const CK_INDEX_HOISTED: u8 = 36u8
+/// `a` = query_idx, `b` = err_str_id, `c` = rest_node (or NO_NODE)
+pub const CK_ASSERT_SOME_BY_IDX: u8 = 37u8
+/// `a` = body, `b` = kind_str_id, `c` = label_str_id, `off` = end_kind_mode (0=expr, 1=let, 2=assert)
+pub const CK_PROF_SPAN: u8 = 38u8
+/// `a` = target, `b` = owner_def, `c` = nash_ty, `off, n` = (field_idx, val_node) pairs in `kids`
+pub const CK_RECORD_UPDATE: u8 = 39u8
+/// `a` = first, `b` = second
+pub const CK_SEQ: u8 = 40u8
+/// `a` = val_node (used for `let?` pattern destructuring when RHS is total & pure), `off` = pat_id, `b` = err_str_id, `c` = rest, `n` = DecodeMode
+pub const CK_LET_PAT: u8 = 41u8
+
+pub const DK_OUTER: u32 = 0u32
+pub const DK_TRUST_TYPED: u32 = 1u32
+pub const DK_FULL: u32 = 2u32
+
+/// DecodeMode numeric encoding stored in `CoreNode` fields.
+pub fn decode_mode_to_u32(m: DecodeMode) -> u32 {
+    match m {
+        .Checked => 0u32
+        .Trusted => 1u32
+        .Strict => 2u32
+    }
+}
+
+pub fn decode_mode_from_u32(x: u32) -> DecodeMode {
+    if x == 1u32 { .Trusted } else if x == 2u32 { .Strict } else { .Checked }
+}
+
+/// BinOp numeric encoding stored in `CoreNode.a`.
+pub fn binop_to_u32(op: BinOp) -> u32 {
+    match op {
+        .Add => 0u32
+        .Sub => 1u32
+        .Mul => 2u32
+        .Quot => 3u32
+        .Rem => 4u32
+        .Concat => 5u32
+        .Eq => 6u32
+        .Neq => 7u32
+        .Lt => 8u32
+        .LtEq => 9u32
+        .Gt => 10u32
+        .GtEq => 11u32
+        .And => 12u32
+        .Or => 13u32
+        .In => 14u32
+    }
+}
+
+pub fn binop_from_u32(x: u32) -> BinOp {
+    match x {
+        0 => .Add
+        1 => .Sub
+        2 => .Mul
+        3 => .Quot
+        4 => .Rem
+        5 => .Concat
+        6 => .Eq
+        7 => .Neq
+        8 => .Lt
+        9 => .LtEq
+        10 => .Gt
+        11 => .GtEq
+        12 => .And
+        13 => .Or
+        _ => .In
+    }
+}
+
+/// Flat columnar Core IR expression node.
+@derive(Copy, std.SoA)
+pub struct CoreNode {
+    pub kind: u8,
+    pub ty: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub off: u32,
+    pub n: u32,
+    pub line: u32,
+}
+
+/// Flat columnar variable table entry (`var_id` is its dense index).
+@derive(Copy, std.SoA)
+pub struct CoreVar {
+    pub name_id: u32,
+    pub ty: u32,
+    pub nash_ty: u32,
+}
+
+pub const CP_WILDCARD: u8 = 0u8
+/// `a` = var_id, `b` = has_ty_ann (0/1)
+pub const CP_BIND: u8 = 1u8
+/// `a` = int_id
+pub const CP_INT_LIT: u8 = 2u8
+/// `a` = 0/1
+pub const CP_BOOL_LIT: u8 = 3u8
+/// `a` = bytes_id
+pub const CP_BYTES_LIT: u8 = 4u8
+/// `a` = tag, `b` = num_variants, `off, n` = sub-pat ids in `kids`
+pub const CP_CTOR: u8 = 5u8
+/// `a` = fst_pat, `b` = snd_pat
+pub const CP_PAIR: u8 = 6u8
+/// `a` = tail_pat (or NO_NODE), `off, n` = elem pat ids in `kids`
+pub const CP_LIST: u8 = 7u8
+
+/// Flat columnar Core IR pattern node.
+@derive(Copy, std.SoA)
+pub struct CorePat {
+    pub kind: u8,
+    pub ty: u32,
+    pub nash_ty: u32,
+    pub a: u32,
+    pub b: u32,
+    pub off: u32,
+    pub n: u32,
+}
+
+/// Flat columnar `CK_MATCH` arm.
+@derive(Copy, std.SoA)
+pub struct CoreArm {
+    pub pat: u32,
+    pub body: u32,
+}
+
+/// First-class query node (single query OR horizontally fused `only + sum/count`).
+pub struct CoreQuery {
+    pub kind: QueryKind,
+    pub elem_var: u32,
+    pub acc_var: u32,
+    pub init_expr: u32,
+    pub source: u32,
+    pub by_index: u32,
+    pub predicate: u32,
+    pub body_expr: u32,
+    pub elem_nash_ty: u32,
+    pub src_nash_ty: u32,
+    pub hoisted_arr_var: u32,
+    pub hoisted_len_var: u32,
+    pub line: u32,
+    pub prof_label_id: u32,
+    // Horizontal fusion payload (`fused == true` means `only` + `sum`/`count` in one pass!)
+    pub fused: bool,
+    pub q2_kind: QueryKind,
+    pub q2_var: u32,
+    pub q2_pred: u32,
+    pub q2_body: u32,
+    pub cont_var_a: u32,
+    pub cont_var_b: u32,
+    pub cont_body: u32,
+    pub fail_none_id: u32,
+    pub fail_dup_id: u32,
+}
+
+/// Monomorphic Core function (helper, script entry, test entry, or fuzz entry).
+pub struct CoreFn {
+    pub id: u32,
+    pub name_id: u32,
+    pub params: Vec<u32>,
+    pub ret_ty: u32,
+    pub failable: bool,
+    pub is_recursive: bool,
+    pub is_script: bool,
+    pub is_fuzz: bool,
+    pub body: u32,
+    pub src_mod: u32,
+    pub src_fn: u32,
+    pub ret_nash_ty: u32,
+    pub line: u32,
+    /// Number of leading parameters that are on-chain `script` params (vs ctx params).
+    pub n_script_params: u32,
+    /// Original Nash param types (used for `fuzz` metadata and diagnostics).
+    pub param_nash_tys: Vec<u32>,
+}
+
+/// Self-contained monomorphic typed Core IR program for one compilation artifact (or test/fuzz).
+pub struct CoreProgram {
+    pub core_types: CoreTypeArena,
+    pub nash_types: TypeArena,
+    pub stdlib: Vec<StdFnSpec>,
+    pub nodes: CoreNode.SoA,
+    pub vars: CoreVar.SoA,
+    pub pats: CorePat.SoA,
+    pub arms: CoreArm.SoA,
+    pub kids: Vec<u32>,
+    pub queries: Vec<CoreQuery>,
+    pub fns: Vec<CoreFn>,
+    pub entry_fn: u32,
+    pub strs: Vec<str>,
+    pub str_intern: Map<str, u32>,
+    pub ints: Vec<i64>,
+    pub bytes_pool: Vec<u8>,
+    pub bytes_offs: Vec<u32>,
+    pub bytes_lens: Vec<u32>,
+    pub fused_query_count: u32,
+    pub hoisted_array_count: u32,
+}
+
+pub fn CoreProgram.new(move nash_types: TypeArena, move stdlib: Vec<StdFnSpec>) -> CoreProgram {
+    CoreProgram {
+        core_types: CoreTypeArena.new(),
+        nash_types,
+        stdlib,
+        nodes: CoreNode.SoA.with_capacity(256),
+        vars: CoreVar.SoA.with_capacity(64),
+        pats: CorePat.SoA.with_capacity(64),
+        arms: CoreArm.SoA.with_capacity(32),
+        kids: Vec.with_capacity<u32>(256),
+        queries: Vec.new<CoreQuery>(),
+        fns: Vec.new<CoreFn>(),
+        entry_fn: 0u32,
+        strs: Vec.with_capacity<str>(64),
+        str_intern: Map.with_capacity<str, u32>(64),
+        ints: Vec.with_capacity<i64>(32),
+        bytes_pool: Vec.with_capacity<u8>(64),
+        bytes_offs: Vec.with_capacity<u32>(16),
+        bytes_lens: Vec.with_capacity<u32>(16),
+        fused_query_count: 0u32,
+        hoisted_array_count: 0u32,
+    }
+}
+
+pub fn CoreProgram.intern_str(mut cp: CoreProgram, s: str) -> u32 {
+    match cp.str_intern.get_cloned(s) {
+        .Some(id) => id
+        .None => {
+            let id = cp.strs.len().to_u32()
+            cp.strs.push(s.clone())
+            cp.str_intern.insert(s.clone(), id)
+            id
+        }
+    }
+}
+
+pub fn CoreProgram.str_of(cp: CoreProgram, id: u32) -> str {
+    if id == NO_NODE || id.to_u64() >= cp.strs.len() {
+        return ""
+    }
+    cp.strs[id.to_u64()].clone()
+}
+
+pub fn CoreProgram.intern_int(mut cp: CoreProgram, n: i64) -> u32 {
+    let id = cp.ints.len().to_u32()
+    cp.ints.push(n)
+    id
+}
+
+pub fn CoreProgram.intern_bytes(mut cp: CoreProgram, bs: [u8]) -> u32 {
+    let off = cp.bytes_pool.len().to_u32()
+    let len = bs.len().to_u32()
+    cp.bytes_pool.reserve(bs.len())
+    for i in 0..bs.len() {
+        cp.bytes_pool.push(bs[i])
+    }
+    let id = cp.bytes_offs.len().to_u32()
+    cp.bytes_offs.push(off)
+    cp.bytes_lens.push(len)
+    id
+}
+
+pub fn CoreProgram.bytes_of(cp: CoreProgram, id: u32) -> Vec<u8> {
+    let off = cp.bytes_offs[id.to_u64()].to_u64()
+    let len = cp.bytes_lens[id.to_u64()].to_u64()
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(cp.bytes_pool[off + i])
+    }
+    out
+}
+
+pub fn CoreProgram.push_var(mut cp: CoreProgram, name: str, ty: u32, nash_ty: u32) -> u32 {
+    let name_id = cp.intern_str(name)
+    let id = cp.vars.len().to_u32()
+    cp.vars.push(CoreVar { name_id, ty, nash_ty })
+    id
+}
+
+pub fn CoreProgram.push_kids(mut cp: CoreProgram, xs: [u32]) -> (u32, u32) {
+    let off = cp.kids.len().to_u32()
+    cp.kids.reserve(xs.len())
+    for i in 0..xs.len() {
+        cp.kids.push(xs[i])
+    }
+    (off, xs.len().to_u32())
+}
+
+pub fn CoreProgram.kids_vec(cp: CoreProgram, off: u32, n: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0..n.to_u64() {
+        out.push(cp.kids[off.to_u64() + i])
+    }
+    out
+}
+
+pub fn CoreProgram.push_node(mut cp: CoreProgram, node: CoreNode) -> u32 {
+    let id = cp.nodes.len().to_u32()
+    cp.nodes.push(node)
+    id
+}
+
+pub fn CoreProgram.push_pat(mut cp: CoreProgram, pat: CorePat) -> u32 {
+    let id = cp.pats.len().to_u32()
+    cp.pats.push(pat)
+    id
+}
+
+pub fn CoreProgram.push_arm(mut cp: CoreProgram, pat: u32, body: u32) -> u32 {
+    let id = cp.arms.len().to_u32()
+    cp.arms.push(CoreArm { pat, body })
+    id
+}
+
+pub fn CoreProgram.push_arms(mut cp: CoreProgram, arms_list: [CoreArm]) -> (u32, u32) {
+    let off = cp.arms.len().to_u32()
+    for i in 0..arms_list.len() {
+        cp.arms.push(arms_list[i])
+    }
+    (off, arms_list.len().to_u32())
+}
+
+pub fn CoreProgram.node_ty(cp: CoreProgram, nid: u32) -> u32 {
+    cp.nodes.view_of().ty[nid.to_u64()]
+}
+
+pub fn CoreProgram.var_ty(cp: CoreProgram, vid: u32) -> u32 {
+    cp.vars.view_of().ty[vid.to_u64()]
+}
+
+pub fn CoreProgram.set_node_ty(mut cp: CoreProgram, nid: u32, ty: u32) {
+    let vm = cp.nodes.view_of_mut()
+    vm.ty[nid.to_u64()] = ty
+}
+
+pub fn CoreProgram.set_var_ty(mut cp: CoreProgram, vid: u32, ty: u32) {
+    let vm = cp.vars.view_of_mut()
+    vm.ty[vid.to_u64()] = ty
+}
+
+pub fn CoreProgram.def_inst_field_nash_tys(mut cp: CoreProgram, did: u32, targs: [u32], vi: u64) -> Vec<u32> {
+    let raw = Vec.new<u32>()
+    match cp.nash_types.defs[did.to_u64()].kind {
+        .Record(fields) => {
+            for i in 0..fields.len() { raw.push(fields[i].ty) }
+        }
+        .Enum(vars) => {
+            if vi < vars.len() {
+                for i in 0..vars[vi].fields.len() { raw.push(vars[vi].fields[i].ty) }
+            }
+        }
+        .Distinct(base) => raw.push(base)
+    }
+    let out = Vec.with_capacity<u32>(raw.len())
+    for i in 0..raw.len() {
+        out.push(cp.nash_types.subst_def_ty(did, targs, raw[i]))
+    }
+    out
+}
+
+/// Convert `CoreTy` args of `Sop(did, args)` / `DataRepr(did, args)` into concrete Nash type args
+/// (via `def_field_core_ty` helpers that only inspect the `CoreTypeArena` + `TypeArena.defs`).
+priv fn core_arg_to_nash_ty(mut cp: CoreProgram, cid: u32) -> u32 {
+    match cp.core_types.ty(cid) {
+        .Int => TY_NASH_INT
+        .Bytes => TY_NASH_BYTES
+        .String => TY_NASH_STRING
+        .Bool => TY_NASH_BOOL
+        .Unit => TY_NASH_UNIT
+        .Data => TY_NASH_DATA
+        .Value => TY_NASH_VALUE
+        .BlsG1 => TY_NASH_BLS_G1
+        .BlsG2 => TY_NASH_BLS_G2
+        .BlsMl => TY_NASH_BLS_ML
+        .List(_, e) => {
+            let ne = core_arg_to_nash_ty(mut cp, e)
+            cp.nash_types.mk_list(ne)
+        }
+        .Array(_, e) => {
+            let ne = core_arg_to_nash_ty(mut cp, e)
+            cp.nash_types.mk_array(ne)
+        }
+        .Option(_, e) => {
+            let ne = core_arg_to_nash_ty(mut cp, e)
+            cp.nash_types.mk_option(ne)
+        }
+        .Pair(_, x, y) => {
+            let nx = core_arg_to_nash_ty(mut cp, x)
+            let ny = core_arg_to_nash_ty(mut cp, y)
+            cp.nash_types.mk_pair(nx, ny)
+        }
+        .Map(k, v) => {
+            let nk = core_arg_to_nash_ty(mut cp, k)
+            let nv = core_arg_to_nash_ty(mut cp, v)
+            cp.nash_types.mk_map(nk, nv)
+        }
+        .Sop(did, args) | .DataRepr(did, args) => {
+            let ac = cp.core_types.args_vec(args)
+            let nas = Vec.with_capacity<u32>(ac.len())
+            for i in 0..ac.len() {
+                nas.push(core_arg_to_nash_ty(mut cp, ac[i]))
+            }
+            cp.nash_types.mk_named(did, nas.view_of())
+        }
+        .Fn { params, ret, failable } => {
+            let pc = cp.core_types.args_vec(params)
+            let nps = Vec.with_capacity<u32>(pc.len())
+            for i in 0..pc.len() {
+                nps.push(core_arg_to_nash_ty(mut cp, pc[i]))
+            }
+            let nr = core_arg_to_nash_ty(mut cp, ret)
+            cp.nash_types.mk_fn(nps, nr, failable)
+        }
+    }
+}
+
+pub fn CoreProgram.core_to_nash_ty(mut cp: CoreProgram, cid: u32) -> u32 {
+    core_arg_to_nash_ty(mut cp, cid)
+}
+
+/// Instantiate field `fidx` of record/enum variant `vi` for `did` with Core type arguments `cargs`,
+/// returning its canonical `CoreTy` (for `Sop`) or `Data` slot `CoreTy` (for `DataRepr`).
+pub fn CoreProgram.def_field_core_ty(
+    mut cp: CoreProgram,
+    did: u32,
+    cargs: [u32],
+    vi: u64,
+    fidx: u64,
+    as_data_slot: bool,
+) -> Option<u32> {
+    let ntargs = Vec.with_capacity<u32>(cargs.len())
+    for i in 0..cargs.len() {
+        ntargs.push(core_arg_to_nash_ty(mut cp, cargs[i]))
+    }
+    let raw_fty: Option<u32> = match cp.nash_types.defs[did.to_u64()].kind {
+        .Record(fields) => if fidx < fields.len() { .Some(fields[fidx].ty) } else { .None }
+        .Enum(vars) => {
+            if vi < vars.len() && fidx < vars[vi].fields.len() {
+                .Some(vars[vi].fields[fidx].ty)
+            } else {
+                .None
+            }
+        }
+        .Distinct(base) => if fidx == 0u64 { .Some(base) } else { .None }
+    }
+    let raw = match raw_fty {
+        .Some(t) => t
+        .None => return .None
+    }
+    let sub = cp.nash_types.subst_def_ty(did, ntargs.view_of(), raw)
+    let res = if as_data_slot {
+        cp.core_types.from_nash_data_slot(mut cp.nash_types, sub)
+    } else {
+        cp.core_types.from_nash_canon(mut cp.nash_types, sub)
+    }
+    .Some(res)
+}
+
+pub fn CoreProgram.def_num_variants(cp: CoreProgram, did: u32) -> u64 {
+    match cp.nash_types.defs[did.to_u64()].kind {
+        .Enum(vars) => vars.len()
+        _ => 1u64
+    }
+}
+
+pub fn CoreProgram.def_variant_arity(cp: CoreProgram, did: u32, vi: u64) -> u64 {
+    match cp.nash_types.defs[did.to_u64()].kind {
+        .Record(fields) => fields.len()
+        .Enum(vars) => if vi < vars.len() { vars[vi].fields.len() } else { 0u64 }
+        .Distinct(_) => 1u64
+    }
+}
+
+pub fn CoreProgram.record_field_names(cp: CoreProgram, did: u32) -> Vec<str> {
+    match cp.nash_types.defs[did.to_u64()].kind {
+        .Record(fields) => {
+            let out = Vec.with_capacity<str>(fields.len())
+            for i in 0..fields.len() { out.push(fields[i].name.clone()) }
+            out
+        }
+        _ => Vec.new<str>()
+    }
+}
+
+priv fn CoreProgram.cty_is_encodable_rec(mut cp: CoreProgram, cty: u32, mut seen: Vec<u32>, depth: u32) -> bool {
+    if depth > 16u32 { return false }
+    match cp.core_types.ty(cty) {
+        .Array(_, _) | .Fn { params: _, ret: _, failable: _ } | .BlsG1 | .BlsG2 | .BlsMl => false
+        .List(_, el) | .Option(_, el) => cp.cty_is_encodable_rec(el, mut seen, depth + 1u32)
+        .Pair(_, x, y) | .Map(x, y) => {
+            cp.cty_is_encodable_rec(x, mut seen, depth + 1u32)
+                && cp.cty_is_encodable_rec(y, mut seen, depth + 1u32)
+        }
+        .Sop(did, args) | .DataRepr(did, args) => {
+            let canon = cp.core_types.to_sop_canon(cty)
+            for i in 0..seen.len() {
+                if seen[i] == canon { return true }
+            }
+            seen.push(canon)
+            let ac = cp.core_types.args_vec(args)
+            let nv = cp.def_num_variants(did)
+            let ok = for vi in 0..nv {
+                let nf = cp.def_variant_arity(did, vi)
+                let vok = for fi in 0..nf {
+                    match cp.def_field_core_ty(did, ac.view_of(), vi, fi, false) {
+                        .Some(ft) => {
+                            if !cp.cty_is_encodable_rec(ft, mut seen, depth + 1u32) {
+                                break false
+                            }
+                        }
+                        .None => {}
+                    }
+                } else { true }
+                if !vok { break false }
+            } else { true }
+            seen.truncate(seen.len() - 1u64)
+            ok
+        }
+        _ => true
+    }
+}
+
+pub fn CoreProgram.cty_is_encodable(mut cp: CoreProgram, cty: u32) -> bool {
+    let seen = Vec.new<u32>()
+    cp.cty_is_encodable_rec(cty, mut seen, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Strict Core IR Verifier (`verify_core`)
+// ---------------------------------------------------------------------------
+
+priv fn verify_err(line: u32, msg: str) -> CompileError {
+    let sp = Span { file_id: 0u32, off: 0u32, len: 0u32, line, col: 0u32 }
+    .Error(
+        Diag.new(sp, "core IR verification failed: ${msg}")
+            .with_code("nash::core::verify")
+            .with_label(msg),
+    )
+}
+
+priv fn verify_pat_bind(
+    mut cp: CoreProgram,
+    pat_id: u32,
+    expected_ty: u32,
+    mut in_scope: Vec<bool>,
+    mut pushed: Vec<u32>,
+    line: u32,
+) fails { CompileError } {
+    let pv = cp.pats.view_of()
+    let pi = pat_id.to_u64()
+    if pi >= pv.kind.len() {
+        fail verify_err(line, "pattern id out of bounds")
+    }
+    let pk = pv.kind[pi]
+    let p_a = pv.a[pi]
+    let p_b = pv.b[pi]
+    let p_off = pv.off[pi]
+    let p_n = pv.n[pi]
+    let p_ty = pv.ty[pi]
+    if pk == CP_WILDCARD {
+        return
+    }
+    if pk == CP_BIND {
+        let vid = p_a
+        if vid.to_u64() >= cp.vars.len() {
+            fail verify_err(line, "pattern bind var out of bounds")
+        }
+        let vty = cp.var_ty(vid)
+        if vty != expected_ty && !(p_b == 1u32 && expected_ty == CTY_DATA && cp.core_types.is_data_like(vty)) {
+            let es = cp.core_types.format_ty(expected_ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(vty, cp.nash_types)
+            fail verify_err(line, "pattern bind type mismatch: expected ${es}, got ${gs}")
+        }
+        in_scope[vid.to_u64()] = true
+        pushed.push(vid)
+        return
+    }
+    if pk == CP_INT_LIT || pk == CP_BOOL_LIT || pk == CP_BYTES_LIT {
+        let _ = p_ty
+        return
+    }
+    if pk == CP_PAIR {
+        let (ft, st) = cp.core_types.pair_payload_tys(expected_ty)
+        verify_pat_bind(mut cp, p_a, ft, mut in_scope, mut pushed, line)?
+        verify_pat_bind(mut cp, p_b, st, mut in_scope, mut pushed, line)?
+        return
+    }
+    if pk == CP_LIST {
+        let elem_ty = match cp.core_types.ty(expected_ty) {
+            .List(_, _) => cp.core_types.list_elem_ty(expected_ty)
+            .Data => CTY_DATA
+            _ => {
+                let gs = cp.core_types.format_ty(expected_ty, cp.nash_types)
+                fail verify_err(line, "list pattern on non-list type ${gs}")
+            }
+        }
+        let list_tail_ty = match cp.core_types.ty(expected_ty) {
+            .List(_, _) => expected_ty
+            _ => {
+                let elem_ct = cp.core_types.from_nash_canon(mut cp.nash_types, pv.nash_ty[pi])
+                match cp.core_types.ty(elem_ct) {
+                    .List(_, inner) => cp.core_types.mk_list(.DataElem, inner)
+                    _ => CTY_DATA
+                }
+            }
+        }
+        let kids = cp.kids_vec(p_off, p_n)
+        for i in 0..kids.len() {
+            verify_pat_bind(mut cp, kids[i], elem_ty, mut in_scope, mut pushed, line)?
+        }
+        if p_a != NO_NODE {
+            verify_pat_bind(mut cp, p_a, list_tail_ty, mut in_scope, mut pushed, line)?
+        }
+        return
+    }
+    if pk == CP_CTOR {
+        let tag = p_a.to_u64()
+        let kids = cp.kids_vec(p_off, p_n)
+        match cp.core_types.ty(expected_ty) {
+            .Option(r, inner) => {
+                let payload = if r == .Sop { inner } else { cp.core_types.to_data_slot(inner) }
+                if tag == 0u64 {
+                    if kids.len() != 1u64 {
+                        fail verify_err(line, "Option::Some pattern arity mismatch")
+                    }
+                    verify_pat_bind(mut cp, kids[0], payload, mut in_scope, mut pushed, line)?
+                } else if !kids.is_empty() {
+                    fail verify_err(line, "Option::None pattern must have 0 args")
+                }
+                return
+            }
+            .Sop(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                for i in 0..kids.len() {
+                    let fty = match cp.def_field_core_ty(did, ac.view_of(), tag, i, false) {
+                        .Some(t) => t
+                        .None => fail verify_err(line, "constructor pattern field out of bounds")
+                    }
+                    verify_pat_bind(mut cp, kids[i], fty, mut in_scope, mut pushed, line)?
+                }
+                return
+            }
+            .DataRepr(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                for i in 0..kids.len() {
+                    let fty = match cp.def_field_core_ty(did, ac.view_of(), tag, i, true) {
+                        .Some(t) => t
+                        .None => fail verify_err(line, "Data constructor pattern field out of bounds")
+                    }
+                    verify_pat_bind(mut cp, kids[i], fty, mut in_scope, mut pushed, line)?
+                }
+                return
+            }
+            _ => {
+                let gs = cp.core_types.format_ty(expected_ty, cp.nash_types)
+                fail verify_err(line, "constructor pattern on non-constructor type ${gs}")
+            }
+        }
+    }
+    fail verify_err(line, "unknown pattern kind")
+}
+
+priv fn verify_node(mut cp: CoreProgram, nid: u32, mut in_scope: Vec<bool>) -> u32 fails { CompileError } {
+    if nid == NO_NODE || nid.to_u64() >= cp.nodes.len() {
+        fail verify_err(0u32, "node id out of bounds")
+    }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_UNIT {
+        if ty != CTY_UNIT { fail verify_err(line, "CK_UNIT must have type Unit") }
+        return ty
+    }
+    if kind == CK_BOOL {
+        if ty != CTY_BOOL { fail verify_err(line, "CK_BOOL must have type Bool") }
+        return ty
+    }
+    if kind == CK_INT {
+        if ty != CTY_INT { fail verify_err(line, "CK_INT must have type Int") }
+        return ty
+    }
+    if kind == CK_BYTES {
+        if ty != CTY_BYTES { fail verify_err(line, "CK_BYTES must have type Bytes") }
+        return ty
+    }
+    if kind == CK_STR {
+        if ty != CTY_STRING { fail verify_err(line, "CK_STR must have type String") }
+        return ty
+    }
+    if kind == CK_FAIL {
+        return ty
+    }
+    if kind == CK_VAR {
+        if a.to_u64() >= cp.vars.len() || !in_scope[a.to_u64()] {
+            let vn = if a.to_u64() < cp.vars.len() { cp.str_of(cp.vars.view_of().name_id[a.to_u64()]) } else { "?" }
+            fail verify_err(line, "unbound variable `${vn}` (v${std.text.show(a)})")
+        }
+        let vty = cp.var_ty(a)
+        if vty != ty {
+            let es = cp.core_types.format_ty(vty, cp.nash_types)
+            let gs = cp.core_types.format_ty(ty, cp.nash_types)
+            fail verify_err(line, "variable type mismatch: declared ${es}, node has ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_LET {
+        if a.to_u64() >= cp.vars.len() {
+            fail verify_err(line, "CK_LET var out of bounds")
+        }
+        let val_ty = verify_node(mut cp, b, mut in_scope)?
+        let vty = cp.var_ty(a)
+        let val_is_fail = cp.nodes.view_of().kind[b.to_u64()] == CK_FAIL
+        if !val_is_fail && val_ty != vty {
+            let es = cp.core_types.format_ty(vty, cp.nash_types)
+            let gs = cp.core_types.format_ty(val_ty, cp.nash_types)
+            fail verify_err(line, "CK_LET value type mismatch: var expects ${es}, got ${gs}")
+        }
+        let prev = in_scope[a.to_u64()]
+        in_scope[a.to_u64()] = true
+        let body_ty = verify_node(mut cp, c, mut in_scope)?
+        in_scope[a.to_u64()] = prev
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && body_ty != ty {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(body_ty, cp.nash_types)
+            fail verify_err(line, "CK_LET result type mismatch: node has ${es}, body has ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_LET_PAT {
+        let val_ty = verify_node(mut cp, a, mut in_scope)?
+        let pushed = Vec.new<u32>()
+        verify_pat_bind(mut cp, off, val_ty, mut in_scope, mut pushed, line)?
+        let body_ty = verify_node(mut cp, c, mut in_scope)?
+        for k in 0..pushed.len() { in_scope[pushed[k].to_u64()] = false }
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && body_ty != ty {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(body_ty, cp.nash_types)
+            fail verify_err(line, "CK_LET_PAT result type mismatch: expected ${es}, got ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_LAM {
+        let pvars = cp.kids_vec(off, n)
+        let prevs = Vec.with_capacity<bool>(pvars.len())
+        let ptys = Vec.with_capacity<u32>(pvars.len())
+        for k in 0..pvars.len() {
+            let pv = pvars[k]
+            if pv.to_u64() >= cp.vars.len() { fail verify_err(line, "CK_LAM param out of bounds") }
+            prevs.push(in_scope[pv.to_u64()])
+            in_scope[pv.to_u64()] = true
+            ptys.push(cp.var_ty(pv))
+        }
+        let body_ty = verify_node(mut cp, a, mut in_scope)?
+        for k in 0..pvars.len() {
+            in_scope[pvars[k].to_u64()] = prevs[k]
+        }
+        match cp.core_types.ty(ty) {
+            .Fn { params, ret, failable: _ } => {
+                if params.len() != ptys.len() {
+                    fail verify_err(line, "CK_LAM param count mismatch")
+                }
+                for k in 0..ptys.len() {
+                    let expected_p = cp.core_types.arg(params, k)
+                    if expected_p != ptys[k] {
+                        let es = cp.core_types.format_ty(expected_p, cp.nash_types)
+                        let gs = cp.core_types.format_ty(ptys[k], cp.nash_types)
+                        fail verify_err(line, "CK_LAM param ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+                    }
+                }
+                if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && ret != body_ty {
+                    let es = cp.core_types.format_ty(ret, cp.nash_types)
+                    let gs = cp.core_types.format_ty(body_ty, cp.nash_types)
+                    fail verify_err(line, "CK_LAM return mismatch: expected ${es}, got ${gs}")
+                }
+            }
+            _ => {
+                let gs = cp.core_types.format_ty(ty, cp.nash_types)
+                fail verify_err(line, "CK_LAM must have Fn type, got ${gs}")
+            }
+        }
+        return ty
+    }
+    if kind == CK_CALL {
+        let callee_ty = verify_node(mut cp, a, mut in_scope)?
+        let args = cp.kids_vec(off, n)
+        match cp.core_types.ty(callee_ty) {
+            .Fn { params, ret, failable: _ } => {
+                if params.len() != args.len() {
+                    fail verify_err(line, "CK_CALL arg count mismatch")
+                }
+                let pvec = cp.core_types.args_vec(params)
+                for k in 0..args.len() {
+                    let aty = verify_node(mut cp, args[k], mut in_scope)?
+                    if cp.nodes.view_of().kind[args[k].to_u64()] != CK_FAIL && aty != pvec[k] {
+                        let es = cp.core_types.format_ty(pvec[k], cp.nash_types)
+                        let gs = cp.core_types.format_ty(aty, cp.nash_types)
+                        fail verify_err(line, "CK_CALL arg ${std.text.show(k)} repr/type mismatch: expected ${es}, got ${gs}")
+                    }
+                }
+                if ret != ty {
+                    let es = cp.core_types.format_ty(ret, cp.nash_types)
+                    let gs = cp.core_types.format_ty(ty, cp.nash_types)
+                    fail verify_err(line, "CK_CALL return mismatch: expected ${es}, got ${gs}")
+                }
+            }
+            _ => {
+                let gs = cp.core_types.format_ty(callee_ty, cp.nash_types)
+                fail verify_err(line, "CK_CALL callee is not a function: ${gs}")
+            }
+        }
+        return ty
+    }
+    if kind == CK_CALL_FN {
+        if a.to_u64() >= cp.fns.len() {
+            fail verify_err(line, "CK_CALL_FN target out of bounds")
+        }
+        let np = cp.fns[a.to_u64()].params.len()
+        let args = cp.kids_vec(off, n)
+        if np != args.len() {
+            fail verify_err(line, "CK_CALL_FN arg count mismatch")
+        }
+        for k in 0..np {
+            let pvid = cp.fns[a.to_u64()].params[k]
+            let pty = cp.var_ty(pvid)
+            let aty = verify_node(mut cp, args[k], mut in_scope)?
+            if cp.nodes.view_of().kind[args[k].to_u64()] != CK_FAIL && aty != pty {
+                let es = cp.core_types.format_ty(pty, cp.nash_types)
+                let gs = cp.core_types.format_ty(aty, cp.nash_types)
+                fail verify_err(line, "CK_CALL_FN arg ${std.text.show(k)} repr/type mismatch: expected ${es}, got ${gs}")
+            }
+        }
+        let fret = cp.fns[a.to_u64()].ret_ty
+        if fret != ty {
+            let es = cp.core_types.format_ty(fret, cp.nash_types)
+            let gs = cp.core_types.format_ty(ty, cp.nash_types)
+            fail verify_err(line, "CK_CALL_FN return mismatch: expected ${es}, got ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_FN_REF {
+        if a.to_u64() >= cp.fns.len() {
+            fail verify_err(line, "CK_FN_REF target out of bounds")
+        }
+        let np = cp.fns[a.to_u64()].params.len()
+        match cp.core_types.ty(ty) {
+            .Fn { params, ret, failable: _ } => {
+                if params.len() != np { fail verify_err(line, "CK_FN_REF arity mismatch") }
+                for k in 0..np {
+                    let pty = cp.var_ty(cp.fns[a.to_u64()].params[k])
+                    let ep = cp.core_types.arg(params, k)
+                    if pty != ep {
+                        let es = cp.core_types.format_ty(pty, cp.nash_types)
+                        let gs = cp.core_types.format_ty(ep, cp.nash_types)
+                        fail verify_err(line, "CK_FN_REF param ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+                    }
+                }
+                if ret != cp.fns[a.to_u64()].ret_ty {
+                    fail verify_err(line, "CK_FN_REF return mismatch")
+                }
+            }
+            _ => fail verify_err(line, "CK_FN_REF must have Fn type")
+        }
+        return ty
+    }
+    if kind == CK_STDLIB {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            let _ = verify_node(mut cp, args[k], mut in_scope)?
+        }
+        return ty
+    }
+    if kind == CK_STDLIB_REF {
+        match cp.core_types.ty(ty) {
+            .Fn { params: _, ret: _, failable: _ } => return ty
+            _ => fail verify_err(line, "CK_STDLIB_REF must have Fn type")
+        }
+    }
+    if kind == CK_SCRIPT_CALL {
+        if a.to_u64() >= cp.fns.len() {
+            fail verify_err(line, "CK_SCRIPT_CALL target out of bounds")
+        }
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            let _ = verify_node(mut cp, args[k], mut in_scope)?
+        }
+        if ty != CTY_UNIT {
+            fail verify_err(line, "CK_SCRIPT_CALL must have type Unit")
+        }
+        return ty
+    }
+    if kind == CK_SCRIPT_BYTES {
+        if ty != CTY_BYTES { fail verify_err(line, "CK_SCRIPT_BYTES must have type Bytes") }
+        return ty
+    }
+    if kind == CK_UNARY {
+        let oty = verify_node(mut cp, b, mut in_scope)?
+        if a == 0u32 {
+            if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && oty != CTY_INT {
+                fail verify_err(line, "CK_UNARY Neg expects Int")
+            }
+            if ty != CTY_INT { fail verify_err(line, "CK_UNARY Neg result must be Int") }
+        } else {
+            if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && oty != CTY_BOOL {
+                fail verify_err(line, "CK_UNARY Not expects Bool")
+            }
+            if ty != CTY_BOOL { fail verify_err(line, "CK_UNARY Not result must be Bool") }
+        }
+        return ty
+    }
+    if kind == CK_BINARY {
+        let lt = verify_node(mut cp, b, mut in_scope)?
+        let rt = verify_node(mut cp, c, mut in_scope)?
+        let op = binop_from_u32(a)
+        let lf = cp.nodes.view_of().kind[b.to_u64()] == CK_FAIL
+        let rf = cp.nodes.view_of().kind[c.to_u64()] == CK_FAIL
+        if (op == .And || op == .Or) {
+            if (!lf && lt != CTY_BOOL) || (!rf && rt != CTY_BOOL) || ty != CTY_BOOL {
+                fail verify_err(line, "logical binary op requires Bool operands and result")
+            }
+        } else if op == .Eq || op == .Neq {
+            if ty != CTY_BOOL { fail verify_err(line, "equality op must return Bool") }
+        } else if op == .In {
+            if ty != CTY_BOOL { fail verify_err(line, "`in` op must return Bool") }
+        } else if op == .Quot || op == .Rem {
+            if (!lf && lt != CTY_INT) || (!rf && rt != CTY_INT) || ty != CTY_INT {
+                fail verify_err(line, "quot/rem requires Int operands and result")
+            }
+        }
+        return ty
+    }
+    if kind == CK_CTOR {
+        let fields = cp.kids_vec(off, n)
+        for k in 0..fields.len() {
+            let fty = verify_node(mut cp, fields[k], mut in_scope)?
+            if cp.nodes.view_of().kind[fields[k].to_u64()] == CK_FAIL {
+                continue
+            }
+            if b == 0u32 {
+                // Sop ctor
+                match cp.core_types.ty(ty) {
+                    .Sop(did, args) => {
+                        let ac = cp.core_types.args_vec(args)
+                        match cp.def_field_core_ty(did, ac.view_of(), a.to_u64(), k, false) {
+                            .Some(exp) => if fty != exp {
+                                let es = cp.core_types.format_ty(exp, cp.nash_types)
+                                let gs = cp.core_types.format_ty(fty, cp.nash_types)
+                                fail verify_err(line, "CK_CTOR(Sop) field ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+                            }
+                            .None => fail verify_err(line, "CK_CTOR(Sop) field index out of bounds")
+                        }
+                    }
+                    .Option(.Sop, inner) => {
+                        if a == 0u32 && fty != inner {
+                            let es = cp.core_types.format_ty(inner, cp.nash_types)
+                            let gs = cp.core_types.format_ty(fty, cp.nash_types)
+                            fail verify_err(line, "Option::Some(Sop) payload mismatch: expected ${es}, got ${gs}")
+                        }
+                    }
+                    .Pair(.Sop, x, y) => {
+                        let exp = if k == 0u64 { x } else { y }
+                        if fty != exp {
+                            let es = cp.core_types.format_ty(exp, cp.nash_types)
+                            let gs = cp.core_types.format_ty(fty, cp.nash_types)
+                            fail verify_err(line, "Pair(Sop) field ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+                        }
+                    }
+                    _ => fail verify_err(line, "CK_CTOR(Sop) requires Sop/Option(Sop)/Pair(Sop) result type")
+                }
+            } else if b == 1u32 {
+                // Data ctor
+                if !cp.core_types.is_data_like(fty) {
+                    let gs = cp.core_types.format_ty(fty, cp.nash_types)
+                    fail verify_err(line, "CK_CTOR(Data) field ${std.text.show(k)} must be Data-like, got ${gs}")
+                }
+                match cp.core_types.ty(ty) {
+                    .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) | .Data => {}
+                    _ => fail verify_err(line, "CK_CTOR(Data) requires DataRepr/Option(Data)/Pair(Data) result type")
+                }
+            } else if b == 2u32 {
+                if fty != CTY_DATA {
+                    fail verify_err(line, "CK_CTOR(DataPair) fields must be Data")
+                }
+                match cp.core_types.ty(ty) {
+                    .Pair(.DataPair, _, _) => {}
+                    _ => fail verify_err(line, "CK_CTOR(DataPair) requires Pair(DataPair) result type")
+                }
+            }
+        }
+        return ty
+    }
+    if kind == CK_LIST_LIT {
+        let elems = cp.kids_vec(off, n)
+        match cp.core_types.ty(ty) {
+            .List(r, _) => {
+                if a == 0u32 && r != .Native { fail verify_err(line, "CK_LIST_LIT repr mismatch (Native)") }
+                if a == 1u32 && r != .DataElem { fail verify_err(line, "CK_LIST_LIT repr mismatch (DataElem)") }
+                let exp = cp.core_types.list_elem_ty(ty)
+                for k in 0..elems.len() {
+                    let ety = verify_node(mut cp, elems[k], mut in_scope)?
+                    if cp.nodes.view_of().kind[elems[k].to_u64()] != CK_FAIL && ety != exp {
+                        let es = cp.core_types.format_ty(exp, cp.nash_types)
+                        let gs = cp.core_types.format_ty(ety, cp.nash_types)
+                        fail verify_err(line, "CK_LIST_LIT element ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+                    }
+                }
+            }
+            _ => fail verify_err(line, "CK_LIST_LIT must have List type")
+        }
+        return ty
+    }
+    if kind == CK_PROJECT_SOP {
+        let tty = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] == CK_FAIL { return ty }
+        match cp.core_types.ty(tty) {
+            .Sop(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                match cp.def_field_core_ty(did, ac.view_of(), 0u64, b.to_u64(), false) {
+                    .Some(exp) => if exp != ty {
+                        let es = cp.core_types.format_ty(exp, cp.nash_types)
+                        let gs = cp.core_types.format_ty(ty, cp.nash_types)
+                        fail verify_err(line, "CK_PROJECT_SOP field type mismatch: expected ${es}, got ${gs}")
+                    }
+                    .None => fail verify_err(line, "CK_PROJECT_SOP field index out of bounds")
+                }
+            }
+            .Pair(.Sop, x, y) => {
+                if b >= 2u32 { fail verify_err(line, "CK_PROJECT_SOP pair field out of bounds") }
+                let exp = if b == 0u32 { x } else { y }
+                if exp != ty { fail verify_err(line, "CK_PROJECT_SOP pair field mismatch") }
+            }
+            .Pair(.DataPair, _, _) => {
+                if b >= 2u32 || ty != CTY_DATA { fail verify_err(line, "CK_PROJECT_SOP DataPair field mismatch") }
+            }
+            _ => {
+                let gs = cp.core_types.format_ty(tty, cp.nash_types)
+                fail verify_err(line, "CK_PROJECT_SOP on non-SOP target ${gs}")
+            }
+        }
+        return ty
+    }
+    if kind == CK_PROJECT_DATA {
+        let tty = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] == CK_FAIL { return ty }
+        match cp.core_types.ty(tty) {
+            .DataRepr(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                match cp.def_field_core_ty(did, ac.view_of(), 0u64, b.to_u64(), true) {
+                    .Some(exp) => if exp != ty {
+                        let es = cp.core_types.format_ty(exp, cp.nash_types)
+                        let gs = cp.core_types.format_ty(ty, cp.nash_types)
+                        fail verify_err(line, "CK_PROJECT_DATA field type mismatch: expected ${es}, got ${gs}")
+                    }
+                    .None => fail verify_err(line, "CK_PROJECT_DATA field index out of bounds")
+                }
+            }
+            .Pair(.Data, _, _) => {
+                if b >= 2u32 { fail verify_err(line, "CK_PROJECT_DATA pair field out of bounds") }
+            }
+            _ => {
+                let gs = cp.core_types.format_ty(tty, cp.nash_types)
+                fail verify_err(line, "CK_PROJECT_DATA on non-Data target ${gs}")
+            }
+        }
+        return ty
+    }
+    if kind == CK_ENCODE {
+        let sty = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && !cp.core_types.can_encode(sty, ty) {
+            let ss = cp.core_types.format_ty(sty, cp.nash_types)
+            let ds = cp.core_types.format_ty(ty, cp.nash_types)
+            fail verify_err(line, "invalid CK_ENCODE ${ss} -> ${ds}")
+        }
+        return ty
+    }
+    if kind == CK_DECODE {
+        let sty = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && !cp.core_types.can_decode(b, sty, ty) {
+            let ss = cp.core_types.format_ty(sty, cp.nash_types)
+            let ds = cp.core_types.format_ty(ty, cp.nash_types)
+            fail verify_err(line, "invalid CK_DECODE(kind=${std.text.show(b)}) ${ss} -> ${ds}")
+        }
+        return ty
+    }
+    if kind == CK_VALIDATE {
+        let sty = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && !cp.core_types.is_validatable_src(sty) {
+            let ss = cp.core_types.format_ty(sty, cp.nash_types)
+            fail verify_err(line, "CK_VALIDATE requires Data-like or List/Map source, got ${ss}")
+        }
+        reject_non_regular_nash_ty(mut cp.nash_types, c, line)?
+        return ty
+    }
+    if kind == CK_IF {
+        let ct = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && ct != CTY_BOOL {
+            fail verify_err(line, "CK_IF condition must be Bool")
+        }
+        let tt = verify_node(mut cp, b, mut in_scope)?
+        let et = verify_node(mut cp, c, mut in_scope)?
+        if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && tt != ty {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(tt, cp.nash_types)
+            fail verify_err(line, "CK_IF then-branch mismatch: expected ${es}, got ${gs}")
+        }
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && et != ty {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(et, cp.nash_types)
+            fail verify_err(line, "CK_IF else-branch mismatch: expected ${es}, got ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_MATCH {
+        let sty = verify_node(mut cp, a, mut in_scope)?
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let pat = cp.arms.view_of().pat[ai]
+            let body = cp.arms.view_of().body[ai]
+            let pushed = Vec.new<u32>()
+            verify_pat_bind(mut cp, pat, sty, mut in_scope, mut pushed, line)?
+            let bty = verify_node(mut cp, body, mut in_scope)?
+            for p in 0..pushed.len() { in_scope[pushed[p].to_u64()] = false }
+            if cp.nodes.view_of().kind[body.to_u64()] != CK_FAIL && bty != ty {
+                let es = cp.core_types.format_ty(ty, cp.nash_types)
+                let gs = cp.core_types.format_ty(bty, cp.nash_types)
+                fail verify_err(line, "CK_MATCH arm ${std.text.show(k)} mismatch: expected ${es}, got ${gs}")
+            }
+        }
+        return ty
+    }
+    if kind == CK_ASSERT {
+        let ct = verify_node(mut cp, a, mut in_scope)?
+        let ak = cp.nodes.view_of().kind[a.to_u64()]
+        if ak != CK_FAIL && ct != CTY_BOOL && ct != CTY_UNIT && !is_query_node_core(cp, a) {
+            let gs = cp.core_types.format_ty(ct, cp.nash_types)
+            fail verify_err(line, "CK_ASSERT condition must be Bool or Unit, got ${gs}")
+        }
+        if c != NO_NODE {
+            let rt = verify_node(mut cp, c, mut in_scope)?
+            if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && rt != ty {
+                fail verify_err(line, "CK_ASSERT continuation mismatch")
+            }
+        } else if ty != CTY_UNIT {
+            fail verify_err(line, "tail CK_ASSERT must have type Unit")
+        }
+        return ty
+    }
+    if kind == CK_ASSUME {
+        let ct = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && ct != CTY_BOOL {
+            fail verify_err(line, "CK_ASSUME condition must be Bool")
+        }
+        if c != NO_NODE {
+            let _ = verify_node(mut cp, c, mut in_scope)?
+        }
+        return ty
+    }
+    if kind == CK_HOLDS {
+        let _ = verify_node(mut cp, a, mut in_scope)?
+        if ty != CTY_BOOL { fail verify_err(line, "CK_HOLDS must return Bool") }
+        return ty
+    }
+    if kind == CK_OPT {
+        let inner_t = verify_node(mut cp, a, mut in_scope)?
+        match cp.core_types.ty(ty) {
+            .Option(r, _) => {
+                let exp_p = cp.core_types.option_payload_ty(ty)
+                if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && inner_t != exp_p {
+                    let es = cp.core_types.format_ty(exp_p, cp.nash_types)
+                    let gs = cp.core_types.format_ty(inner_t, cp.nash_types)
+                    let rs = if r == .Sop { "Sop" } else { "Data" }
+                    fail verify_err(line, "CK_OPT(${rs}) payload mismatch: expected ${es}, got ${gs}")
+                }
+            }
+            _ => fail verify_err(line, "CK_OPT must return Option")
+        }
+        return ty
+    }
+    if kind == CK_FALLBACK {
+        let lt = verify_node(mut cp, a, mut in_scope)?
+        let rt = verify_node(mut cp, b, mut in_scope)?
+        if (cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && lt != ty)
+            || (cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && rt != ty)
+        {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let ls = cp.core_types.format_ty(lt, cp.nash_types)
+            let rs = cp.core_types.format_ty(rt, cp.nash_types)
+            fail verify_err(line, "CK_FALLBACK branch mismatch: node=${es}, lhs=${ls}, rhs=${rs}")
+        }
+        return ty
+    }
+    if kind == CK_QUERY {
+        let qi = a.to_u64()
+        if qi >= cp.queries.len() { fail verify_err(line, "CK_QUERY index out of bounds") }
+        let q_src = cp.queries[qi].source
+        let q_by = cp.queries[qi].by_index
+        let q_pred = cp.queries[qi].predicate
+        let q_body = cp.queries[qi].body_expr
+        let q_init = cp.queries[qi].init_expr
+        let q_elem = cp.queries[qi].elem_var
+        let q_acc = cp.queries[qi].acc_var
+        let q_fused = cp.queries[qi].fused
+        let q_harr = cp.queries[qi].hoisted_arr_var
+        if q_harr != NO_NODE {
+            if q_harr.to_u64() >= cp.vars.len() || !in_scope[q_harr.to_u64()] {
+                fail verify_err(line, "CK_QUERY hoisted array var not in scope")
+            }
+        } else {
+            let _ = verify_node(mut cp, q_src, mut in_scope)?
+        }
+        if q_by != NO_NODE {
+            let it = verify_node(mut cp, q_by, mut in_scope)?
+            if cp.nodes.view_of().kind[q_by.to_u64()] != CK_FAIL && it != CTY_INT {
+                fail verify_err(line, "CK_QUERY by_index must be Int")
+            }
+        }
+        if q_init != NO_NODE {
+            let _ = verify_node(mut cp, q_init, mut in_scope)?
+        }
+        let prev_el = if q_elem != NO_NODE { in_scope[q_elem.to_u64()] } else { false }
+        let prev_ac = if q_acc != NO_NODE { in_scope[q_acc.to_u64()] } else { false }
+        if q_elem != NO_NODE { in_scope[q_elem.to_u64()] = true }
+        if q_acc != NO_NODE { in_scope[q_acc.to_u64()] = true }
+        if q_pred != NO_NODE {
+            let pt = verify_node(mut cp, q_pred, mut in_scope)?
+            if cp.nodes.view_of().kind[q_pred.to_u64()] != CK_FAIL && pt != CTY_BOOL {
+                fail verify_err(line, "CK_QUERY predicate must be Bool")
+            }
+        }
+        if q_body != NO_NODE {
+            let _ = verify_node(mut cp, q_body, mut in_scope)?
+        }
+        if q_elem != NO_NODE { in_scope[q_elem.to_u64()] = prev_el }
+        if q_acc != NO_NODE { in_scope[q_acc.to_u64()] = prev_ac }
+        if q_fused {
+            let q2v = cp.queries[qi].q2_var
+            let q2p = cp.queries[qi].q2_pred
+            let q2b = cp.queries[qi].q2_body
+            let ca = cp.queries[qi].cont_var_a
+            let cb = cp.queries[qi].cont_var_b
+            let cbody = cp.queries[qi].cont_body
+            let p2 = in_scope[q2v.to_u64()]
+            in_scope[q2v.to_u64()] = true
+            if q2p != NO_NODE {
+                let pt2 = verify_node(mut cp, q2p, mut in_scope)?
+                if cp.nodes.view_of().kind[q2p.to_u64()] != CK_FAIL && pt2 != CTY_BOOL {
+                    fail verify_err(line, "fused q2 predicate must be Bool")
+                }
+            }
+            if q2b != NO_NODE {
+                let _ = verify_node(mut cp, q2b, mut in_scope)?
+            }
+            in_scope[q2v.to_u64()] = p2
+            let pa = in_scope[ca.to_u64()]
+            let pb = in_scope[cb.to_u64()]
+            in_scope[ca.to_u64()] = true
+            in_scope[cb.to_u64()] = true
+            let cty = verify_node(mut cp, cbody, mut in_scope)?
+            in_scope[ca.to_u64()] = pa
+            in_scope[cb.to_u64()] = pb
+            if cp.nodes.view_of().kind[cbody.to_u64()] != CK_FAIL && cty != ty {
+                fail verify_err(line, "fused query continuation type mismatch")
+            }
+        }
+        return ty
+    }
+    if kind == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        if qi >= cp.queries.len() { fail verify_err(line, "CK_ASSERT_SOME_BY_IDX index out of bounds") }
+        let q_harr = cp.queries[qi].hoisted_arr_var
+        if q_harr != NO_NODE {
+            if q_harr.to_u64() >= cp.vars.len() || !in_scope[q_harr.to_u64()] {
+                fail verify_err(line, "CK_ASSERT_SOME_BY_IDX hoisted array var not in scope")
+            }
+        } else {
+            let _ = verify_node(mut cp, cp.queries[qi].source, mut in_scope)?
+        }
+        let it = verify_node(mut cp, cp.queries[qi].by_index, mut in_scope)?
+        if cp.nodes.view_of().kind[cp.queries[qi].by_index.to_u64()] != CK_FAIL && it != CTY_INT {
+            fail verify_err(line, "CK_ASSERT_SOME_BY_IDX index must be Int")
+        }
+        let q_elem = cp.queries[qi].elem_var
+        let prev_el = in_scope[q_elem.to_u64()]
+        in_scope[q_elem.to_u64()] = true
+        let q_pred = cp.queries[qi].predicate
+        if q_pred != NO_NODE {
+            let pt = verify_node(mut cp, q_pred, mut in_scope)?
+            if cp.nodes.view_of().kind[q_pred.to_u64()] != CK_FAIL && pt != CTY_BOOL {
+                fail verify_err(line, "CK_ASSERT_SOME_BY_IDX predicate must be Bool")
+            }
+        }
+        in_scope[q_elem.to_u64()] = prev_el
+        if c != NO_NODE {
+            let rt = verify_node(mut cp, c, mut in_scope)?
+            if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && rt != ty {
+                fail verify_err(line, "CK_ASSERT_SOME_BY_IDX continuation type mismatch")
+            }
+        }
+        return ty
+    }
+    if kind == CK_INDEX {
+        let _ = verify_node(mut cp, a, mut in_scope)?
+        let it = verify_node(mut cp, b, mut in_scope)?
+        if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && it != CTY_INT {
+            fail verify_err(line, "CK_INDEX index must be Int")
+        }
+        if c != NO_NODE {
+            let gt = verify_node(mut cp, c, mut in_scope)?
+            if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && gt != CTY_BOOL {
+                fail verify_err(line, "CK_INDEX guard must be Bool")
+            }
+        }
+        return ty
+    }
+    if kind == CK_VALUE_INDEX {
+        let vt = verify_node(mut cp, a, mut in_scope)?
+        let pt = verify_node(mut cp, b, mut in_scope)?
+        let kt = verify_node(mut cp, c, mut in_scope)?
+        if (cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && vt != CTY_VALUE)
+            || (cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && pt != CTY_BYTES)
+            || (cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && kt != CTY_BYTES)
+            || ty != CTY_INT
+        {
+            fail verify_err(line, "CK_VALUE_INDEX requires (Value, Bytes, Bytes) -> Int")
+        }
+        return ty
+    }
+    if kind == CK_HOIST_ARRAY {
+        let _ = verify_node(mut cp, b, mut in_scope)?
+        let prev_a = in_scope[a.to_u64()]
+        in_scope[a.to_u64()] = true
+        let prev_l = if off != NO_NODE { in_scope[off.to_u64()] } else { false }
+        if off != NO_NODE { in_scope[off.to_u64()] = true }
+        let bt = verify_node(mut cp, c, mut in_scope)?
+        in_scope[a.to_u64()] = prev_a
+        if off != NO_NODE { in_scope[off.to_u64()] = prev_l }
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && bt != ty {
+            fail verify_err(line, "CK_HOIST_ARRAY body type mismatch")
+        }
+        return ty
+    }
+    if kind == CK_INDEX_HOISTED {
+        if a.to_u64() >= cp.vars.len() || !in_scope[a.to_u64()] {
+            fail verify_err(line, "CK_INDEX_HOISTED array var not in scope")
+        }
+        let it = verify_node(mut cp, b, mut in_scope)?
+        if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && it != CTY_INT {
+            fail verify_err(line, "CK_INDEX_HOISTED index must be Int")
+        }
+        if c != NO_NODE {
+            let gt = verify_node(mut cp, c, mut in_scope)?
+            if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && gt != CTY_BOOL {
+                fail verify_err(line, "CK_INDEX_HOISTED guard must be Bool")
+            }
+        }
+        return ty
+    }
+    if kind == CK_PROF_SPAN {
+        let bt = verify_node(mut cp, a, mut in_scope)?
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && bt != ty {
+            fail verify_err(line, "CK_PROF_SPAN body type mismatch")
+        }
+        return ty
+    }
+    if kind == CK_RECORD_UPDATE {
+        let tty = verify_node(mut cp, a, mut in_scope)?
+        let pairs = cp.kids_vec(off, n)
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            let _ = verify_node(mut cp, pairs[k + 1u64], mut in_scope)?
+            k += 2u64
+        }
+        if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && tty != ty {
+            let es = cp.core_types.format_ty(ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(tty, cp.nash_types)
+            fail verify_err(line, "CK_RECORD_UPDATE target/result mismatch: expected ${es}, got ${gs}")
+        }
+        return ty
+    }
+    if kind == CK_SEQ {
+        let _ = verify_node(mut cp, a, mut in_scope)?
+        let bt = verify_node(mut cp, b, mut in_scope)?
+        if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && bt != ty {
+            fail verify_err(line, "CK_SEQ result type mismatch")
+        }
+        return ty
+    }
+    fail verify_err(line, "unknown CoreNode kind ${std.text.show(kind)}")
+}
+
+priv fn is_query_node_core(cp: CoreProgram, nid: u32) -> bool {
+    let cur = nid
+    let steps: u32 = 0u32
+    while cur != NO_NODE && cur.to_u64() < cp.nodes.len() && steps < 16u32 {
+        let nv = cp.nodes.view_of()
+        let k = nv.kind[cur.to_u64()]
+        if k == CK_QUERY { return true }
+        if k == CK_PROF_SPAN {
+            cur = nv.a[cur.to_u64()]
+            steps += 1u32
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn nash_ty_size(ntypes: TypeArena, ty: u32, depth: u32) -> u64 {
+    if depth > 64u32 { return 1000u64 }
+    match ntypes.ty(ntypes.resolve(ty)) {
+        .List(e) | .Option(e) | .Array(e) => 1u64 + nash_ty_size(ntypes, e, depth + 1u32)
+        .Pair(a, b) | .Map(a, b) => 1u64 + nash_ty_size(ntypes, a, depth + 1u32) + nash_ty_size(ntypes, b, depth + 1u32)
+        .Named(_, args) => {
+            let n: u64 = 1u64
+            for i in 0..args.len() { n += nash_ty_size(ntypes, ntypes.arg(args, i), depth + 1u32) }
+            n
+        }
+        _ => 1u64
+    }
+}
+
+priv fn seen_growing_nash_did(ntypes: TypeArena, seen: [u32], did: u32, u: u32) -> bool {
+    let sz = nash_ty_size(ntypes, u, 0u32)
+    let same: u64 = 0u64
+    for i in 0..seen.len() {
+        match ntypes.ty(seen[i]) {
+            .Named(d, _) if d == did => {
+                if sz > nash_ty_size(ntypes, seen[i], 0u32) { return true }
+                same += 1u64
+            }
+            _ => {}
+        }
+    }
+    same >= 8u64
+}
+
+priv fn nash_ty_has_non_regular(mut ntypes: TypeArena, ty: u32, mut seen: Vec<u32>) -> bool {
+    let u = ntypes.underlying_mut(ty)
+    match ntypes.ty(u) {
+        .List(e) | .Option(e) | .Array(e) => nash_ty_has_non_regular(mut ntypes, e, mut seen)
+        .Pair(a, b) | .Map(a, b) => {
+            nash_ty_has_non_regular(mut ntypes, a, mut seen) || nash_ty_has_non_regular(mut ntypes, b, mut seen)
+        }
+        .Named(did, args) => {
+            for i in 0..seen.len() {
+                if seen[i] == u { return false }
+            }
+            if seen_growing_nash_did(ntypes, seen.view_of(), did, u) { return true }
+            seen.push(u)
+            let targs = ntypes.args_vec(args)
+            let ftys = Vec.new<u32>()
+            match ntypes.defs[did.to_u64()].kind {
+                .Record(fields) => {
+                    for fi in 0..fields.len() { ftys.push(fields[fi].ty) }
+                }
+                .Enum(vars) => {
+                    for vi in 0..vars.len() {
+                        for fi in 0..vars[vi].fields.len() {
+                            ftys.push(vars[vi].fields[fi].ty)
+                        }
+                    }
+                }
+                .Distinct(base) => { ftys.push(base) }
+            }
+            let bad = for fi in 0..ftys.len() {
+                let sub = ntypes.subst_def_ty(did, targs.view_of(), ftys[fi])
+                if nash_ty_has_non_regular(mut ntypes, sub, mut seen) { break true }
+            } else { false }
+            seen.truncate(seen.len() - 1u64)
+            bad
+        }
+        _ => false
+    }
+}
+
+pub fn reject_non_regular_nash_ty(mut ntypes: TypeArena, ty: u32, line: u32) fails { CompileError } {
+    if ty == NO_NODE { return }
+    let seen = Vec.new<u32>()
+    if nash_ty_has_non_regular(mut ntypes, ty, mut seen) {
+        let sp = Span { file_id: 0u32, off: 0u32, len: 0u32, line, col: 0u32 }
+        fail diag_err(
+            sp,
+            "nash::codegen::non_regular_type",
+            "codegen: non-regular recursive type cannot cross a Data boundary",
+            "recursive generic types whose type arguments grow at each step cannot be encoded or decoded as CBOR Data",
+        )
+    }
+}
+
+/// Strictly verify every function body in `cp` before UPLC lowering.
+/// Rejects any unbound variable, arity error, invalid coercion, or `Sop` vs `Data` mismatch.
+pub fn verify_core(mut cp: CoreProgram) fails { CompileError } {
+    let nf = cp.fns.len()
+    let nv = cp.vars.len()
+    for fi in 0..nf {
+        let body = cp.fns[fi].body
+        let ret_ty = cp.fns[fi].ret_ty
+        let line = cp.fns[fi].line
+        if cp.fns[fi].is_script || cp.fns[fi].is_fuzz {
+            let pnt = cp.fns[fi].param_nash_tys.len()
+            for pi in 0..pnt {
+                let pty = cp.fns[fi].param_nash_tys[pi]
+                reject_non_regular_nash_ty(mut cp.nash_types, pty, line)?
+            }
+        }
+        let in_scope = Vec.filled<bool>(nv, false)
+        let np = cp.fns[fi].params.len()
+        for pi in 0..np {
+            let pvid = cp.fns[fi].params[pi]
+            if pvid.to_u64() >= nv {
+                fail verify_err(line, "fn param var out of bounds")
+            }
+            in_scope[pvid.to_u64()] = true
+        }
+        let bty = verify_node(mut cp, body, mut in_scope)?
+        if cp.nodes.view_of().kind[body.to_u64()] != CK_FAIL && bty != ret_ty {
+            let fname = cp.str_of(cp.fns[fi].name_id)
+            let es = cp.core_types.format_ty(ret_ty, cp.nash_types)
+            let gs = cp.core_types.format_ty(bty, cp.nash_types)
+            fail verify_err(line, "fn `${fname}` return repr/type mismatch: expected ${es}, got ${gs}")
+        }
+    }
+}

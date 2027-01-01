@@ -1,0 +1,2119 @@
+namespace nash
+
+// ---------------------------------------------------------------------------
+// AST -> Monomorphic Typed Core IR Lowering (`lower.blood`)
+// ---------------------------------------------------------------------------
+
+/// Active lexical binding while lowering a Nash AST module to `CoreProgram`.
+priv struct LowerBinding {
+    pub name: str,
+    pub var_id: u32,
+    pub ty: u32,
+    pub nash_ty: u32,
+}
+
+/// Shared lowering session across all scripts, tests, and fuzzes in a CLI invocation.
+pub struct CoreSession {
+    pub prog: CheckedProgram,
+    pub opts: CodegenOpts,
+    pub cost_model: uplc.CostModel,
+    pub script_stack: Vec<str>,
+    pub script_bytes_cache: Map<str, Vec<u8>>,
+    pub fuzz_mode: bool,
+}
+
+pub fn CoreSession.new(move prog: CheckedProgram, opts: CodegenOpts) -> CoreSession {
+    CoreSession {
+        prog,
+        opts,
+        cost_model: uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA),
+        script_stack: Vec.with_capacity<str>(8),
+        script_bytes_cache: Map.new<str, Vec<u8>>(),
+        fuzz_mode: false,
+    }
+}
+
+priv struct Lowerer {
+    pub prog: CheckedProgram,
+    pub opts: CodegenOpts,
+    pub cp: CoreProgram,
+    pub mod_idx: u64,
+    pub scope: Vec<LowerBinding>,
+    pub scope_base: u64,
+    pub mono_cache: Map<str, u32>,
+    pub script_cache: Map<u64, u32>,
+    pub fuzz_mode: bool,
+    pub prof_on: bool,
+    pub tmp_seq: u32,
+}
+
+priv fn Lowerer.fresh_name(mut l: Lowerer, prefix: str) -> str {
+    let id = l.tmp_seq
+    l.tmp_seq += 1u32
+    "${prefix}_${std.text.show(id)}"
+}
+
+priv fn Lowerer.push_bind(mut l: Lowerer, name: str, cty: u32, nash_ty: u32) -> u32 {
+    let vid = l.cp.push_var(name, cty, nash_ty)
+    l.scope.push(LowerBinding { name: name.clone(), var_id: vid, ty: cty, nash_ty })
+    vid
+}
+
+priv fn Lowerer.lookup_scope(l: Lowerer, name: str) -> Option<(u32, u32, u32)> {
+    let i = l.scope.len()
+    while i > l.scope_base {
+        i -= 1u64
+        if l.scope[i].name == name {
+            return .Some((l.scope[i].var_id, l.scope[i].ty, l.scope[i].nash_ty))
+        }
+    }
+    .None
+}
+
+priv fn Lowerer.cur_line(l: Lowerer, span: Span) -> u32 {
+    let _ = l
+    span.line
+}
+
+priv fn Lowerer.concrete_nash_ty(mut l: Lowerer, nty: u32) -> u32 {
+    let u = l.cp.nash_types.underlying_mut(nty)
+    if l.cp.nash_types.has_var(u) {
+        let empty = Map.new<u32, u32>()
+        l.cp.nash_types.instantiate_ty(u, empty)
+    } else {
+        u
+    }
+}
+
+priv fn Lowerer.canon_cty(mut l: Lowerer, nty: u32) -> u32 {
+    l.cp.core_types.from_nash_canon(mut l.cp.nash_types, nty)
+}
+
+priv fn Lowerer.data_slot_cty(mut l: Lowerer, nty: u32) -> u32 {
+    l.cp.core_types.from_nash_data_slot(mut l.cp.nash_types, nty)
+}
+
+priv fn Lowerer.outer_decoded_cty(mut l: Lowerer, nty: u32) -> u32 {
+    l.cp.core_types.after_decode_outer(mut l.cp.nash_types, nty)
+}
+
+priv fn Lowerer.is_non_canon_data(mut l: Lowerer, cty: u32, nty: u32) -> bool {
+    let canon = l.canon_cty(nty)
+    cty != canon
+}
+
+priv fn Lowerer.ty_has_non_regular_core(mut l: Lowerer, nty: u32, mut seen: Vec<u32>) -> bool {
+    let u = l.concrete_nash_ty(nty)
+    match l.cp.nash_types.ty(u) {
+        .List(e) | .Option(e) | .Array(e) => l.ty_has_non_regular_core(e, mut seen)
+        .Pair(a, b) | .Map(a, b) => l.ty_has_non_regular_core(a, mut seen) || l.ty_has_non_regular_core(b, mut seen)
+        .Named(did, args) => {
+            for k in 0..seen.len() {
+                if seen[k] == u { return false }
+            }
+            let sz = core_nash_ty_size(l.cp.nash_types, u)
+            let same: u64 = 0u64
+            for k in 0..seen.len() {
+                match l.cp.nash_types.ty(seen[k]) {
+                    .Named(d2, _) if d2 == did => {
+                        if sz > core_nash_ty_size(l.cp.nash_types, seen[k]) { return true }
+                        same += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            if same >= 8u64 { return true }
+            seen.push(u)
+            let targs = l.cp.nash_types.args_vec(args)
+            let ftys = l.def_all_inst_field_nash_tys(did, targs.view_of())
+            let bad = for i in 0..ftys.len() {
+                if l.ty_has_non_regular_core(ftys[i], mut seen) { break true }
+            } else { false }
+            seen.truncate(seen.len() - 1u64)
+            bad
+        }
+        _ => false
+    }
+}
+
+priv fn core_nash_ty_size(ntypes: TypeArena, ty: u32) -> u64 {
+    match ntypes.ty(ntypes.resolve(ty)) {
+        .List(e) | .Option(e) | .Array(e) => 1u64 + core_nash_ty_size(ntypes, e)
+        .Pair(a, b) | .Map(a, b) => 1u64 + core_nash_ty_size(ntypes, a) + core_nash_ty_size(ntypes, b)
+        .Named(_, args) => {
+            let n: u64 = 1u64
+            for i in 0..args.len() { n += core_nash_ty_size(ntypes, ntypes.arg(args, i)) }
+            n
+        }
+        _ => 1u64
+    }
+}
+
+priv fn Lowerer.def_all_inst_field_nash_tys(mut l: Lowerer, did: u32, targs: [u32]) -> Vec<u32> {
+    let raw = Vec.new<u32>()
+    match l.cp.nash_types.defs[did.to_u64()].kind {
+        .Distinct(base) => raw.push(base)
+        .Record(fields) => {
+            for i in 0..fields.len() { raw.push(fields[i].ty) }
+        }
+        .Enum(vars) => {
+            for vi in 0..vars.len() {
+                for fi in 0..vars[vi].fields.len() {
+                    raw.push(vars[vi].fields[fi].ty)
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<u32>(raw.len())
+    for i in 0..raw.len() {
+        out.push(l.cp.nash_types.subst_def_ty(did, targs, raw[i]))
+    }
+    out
+}
+
+priv fn Lowerer.ty_encodable_core(mut l: Lowerer, nty: u32, mut seen: Vec<u32>) -> bool {
+    let u = l.concrete_nash_ty(nty)
+    match l.cp.nash_types.ty(u) {
+        .Fn { params: _, ret: _, failable: _ } | .Array(_) | .BlsG1 | .BlsG2 | .BlsMl => false
+        .List(e) | .Option(e) => l.ty_encodable_core(e, mut seen)
+        .Pair(a, b) => l.ty_encodable_core(a, mut seen) && l.ty_encodable_core(b, mut seen)
+        .Named(did, args) => {
+            for k in 0..seen.len() {
+                if seen[k] == u { return true }
+            }
+            let sz = core_nash_ty_size(l.cp.nash_types, u)
+            let same: u64 = 0u64
+            for k in 0..seen.len() {
+                match l.cp.nash_types.ty(seen[k]) {
+                    .Named(d2, _) if d2 == did => {
+                        if sz > core_nash_ty_size(l.cp.nash_types, seen[k]) { return false }
+                        same += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            if same >= 8u64 { return false }
+            seen.push(u)
+            let targs = l.cp.nash_types.args_vec(args)
+            let ftys = l.def_all_inst_field_nash_tys(did, targs.view_of())
+            let ok = for i in 0..ftys.len() {
+                if !l.ty_encodable_core(ftys[i], mut seen) { break false }
+            } else { true }
+            seen.truncate(seen.len() - 1u64)
+            ok
+        }
+        _ => true
+    }
+}
+
+priv fn Lowerer.can_be_data_repr(mut l: Lowerer, nty: u32) -> bool {
+    let u = l.cp.nash_types.underlying(nty)
+    match l.cp.nash_types.ty(u) {
+        .Named(_, _) | .Option(_) | .Pair(_, _) | .List(_) => {
+            let seen = Vec.new<u32>()
+            l.ty_encodable_core(nty, mut seen)
+        }
+        _ => false
+    }
+}
+
+priv fn Lowerer.reject_non_regular(mut l: Lowerer, nty: u32, span: Span) fails { CompileError } {
+    let seen = Vec.new<u32>()
+    if l.ty_has_non_regular_core(nty, mut seen) {
+        fail diag_err(
+            span,
+            "nash::codegen::non_regular_type",
+            "codegen: non-regular recursive type cannot cross a Data boundary",
+            "recursive generic types whose type arguments grow at each step cannot be encoded or decoded as CBOR Data",
+        )
+    }
+}
+
+/// Emit `CK_ENCODE(nid -> dst_ty)` if `nid.ty != dst_ty`.
+priv fn Lowerer.emit_encode_to(mut l: Lowerer, nid: u32, dst_ty: u32, line: u32) -> u32 {
+    let src_ty = l.cp.node_ty(nid)
+    if src_ty == dst_ty { return nid }
+    if l.cp.nodes.view_of().kind[nid.to_u64()] == CK_FAIL { return nid }
+    l.cp.push_node(CoreNode { kind: CK_ENCODE, ty: dst_ty, a: nid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+/// Emit `CK_DECODE(DK_OUTER, nid -> dst_ty)` when unboxing a `CTY_DATA` scalar/list/map/array.
+priv fn Lowerer.emit_decode_outer_to(mut l: Lowerer, nid: u32, dst_ty: u32, line: u32) -> u32 {
+    let src_ty = l.cp.node_ty(nid)
+    if src_ty == dst_ty { return nid }
+    if src_ty != CTY_DATA { return nid }
+    if l.cp.nodes.view_of().kind[nid.to_u64()] == CK_FAIL { return nid }
+    l.cp.push_node(CoreNode { kind: CK_DECODE, ty: dst_ty, a: nid, b: DK_OUTER, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+/// Decode `nid` out of `CTY_DATA` for a primitive/list/map/array operator.
+priv fn Lowerer.expect_outer_cty(mut l: Lowerer, nid: u32, want_cty: u32, line: u32) -> u32 {
+    let src_ty = l.cp.node_ty(nid)
+    if src_ty == want_cty { return nid }
+    if src_ty == CTY_DATA {
+        return l.emit_decode_outer_to(nid, want_cty, line)
+    }
+    nid
+}
+
+/// Build a `CoreNode` for a `Data` slot value (encoding `Sop`/native to `dst_slot_ty`).
+priv fn Lowerer.coerce_to_data_slot(mut l: Lowerer, nid: u32, nash_ty: u32, line: u32) -> u32 {
+    let dst = l.data_slot_cty(nash_ty)
+    let src = l.cp.node_ty(nid)
+    if src == dst { return nid }
+    if l.cp.core_types.can_encode(src, dst) {
+        return l.emit_encode_to(nid, dst, line)
+    }
+    if l.cp.core_types.can_encode(src, CTY_DATA) && dst == CTY_DATA {
+        return l.emit_encode_to(nid, CTY_DATA, line)
+    }
+    nid
+}
+
+priv fn Lowerer.mk_unit(mut l: Lowerer, line: u32) -> u32 {
+    l.cp.push_node(CoreNode { kind: CK_UNIT, ty: CTY_UNIT, a: 0u32, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.mk_bool(mut l: Lowerer, val: bool, line: u32) -> u32 {
+    l.cp.push_node(CoreNode { kind: CK_BOOL, ty: CTY_BOOL, a: if val { 1u32 } else { 0u32 }, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.mk_int(mut l: Lowerer, val: i64, line: u32) -> u32 {
+    let id = l.cp.intern_int(val)
+    l.cp.push_node(CoreNode { kind: CK_INT, ty: CTY_INT, a: id, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.mk_fail(mut l: Lowerer, msg: str, ty: u32, line: u32) -> u32 {
+    let sid = l.cp.intern_str(msg)
+    l.cp.push_node(CoreNode { kind: CK_FAIL, ty, a: sid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.mk_var(mut l: Lowerer, vid: u32, line: u32) -> u32 {
+    let ty = l.cp.var_ty(vid)
+    l.cp.push_node(CoreNode { kind: CK_VAR, ty, a: vid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+// ---------------------------------------------------------------------------
+// Profile Label Helpers (moved from old `codegen.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn lower_prof_sanitize(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 124u8 || b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res: str = out.to_str() catch {
+        std.Malformed(_) => s.clone()
+    }
+    if res.len() > 64u64 {
+        let cut = res.floor_char_boundary(61u64)
+        "${res[0..cut]}..."
+    } else {
+        res
+    }
+}
+
+priv fn lower_prof_binop(op: BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Quot => "/"
+        .Rem => "%"
+        .Concat => "++"
+        .Eq => "=="
+        .Neq => "!="
+        .Lt => "<"
+        .LtEq => "<="
+        .Gt => ">"
+        .GtEq => ">="
+        .And => "and"
+        .Or => "or"
+        .In => "in"
+    }
+}
+
+priv fn lower_prof_query_kw(kind: QueryKind) -> str {
+    match kind {
+        .Some => "some"
+        .Only => "only"
+        .All => "all"
+        .None => "none"
+        .Sum => "sum"
+        .Count => "count"
+        .Fold => "fold"
+    }
+}
+
+priv fn Lowerer.prof_pat_short(l: Lowerer, pat_id: u32) -> str {
+    let m = l.mod_idx
+    match l.prog.modules[m].parsed.pats[pat_id.to_u64()] {
+        .Wildcard { span: _ } => "_"
+        .Bind { name, ty: _, span: _ } => name.clone()
+        .IntLit { value, span: _ } => std.text.show(value)
+        .BoolLit { value, span: _ } => if value { "true" } else { "false" }
+        .BytesLit { value: _, span: _ } => "#..."
+        .Ctor { path, args: _, span: _ } => {
+            if path.is_empty() { "Ctor(..)" } else { "${path[path.len() - 1u64]}(..)" }
+        }
+        .Pair { fst, snd, span: _ } => "(${l.prof_pat_short(fst)}, ${l.prof_pat_short(snd)})"
+        .List { elems: _, tail: _, span: _ } => "[..]"
+    }
+}
+
+priv fn Lowerer.prof_expr_short(l: Lowerer, expr_id: u32, depth: u32) -> str {
+    if expr_id == NO_NODE || depth > 2u32 {
+        return "..."
+    }
+    let m = l.mod_idx
+    match l.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .IntLit { value, span: _ } => std.text.show(value)
+        .BoolLit { value, span: _ } => if value { "true" } else { "false" }
+        .BytesLit { value: _, span: _ } => "#..."
+        .StrLit { value, span: _ } => lower_prof_sanitize("\"${value}\"")
+        .UnitLit { span: _ } => "()"
+        .Hole { span: _ } => "_"
+        .Var { name, span: _ } => name.clone()
+        .Path { segs, span: _ } => {
+            if segs.is_empty() { "" } else { segs[segs.len() - 1u64].clone() }
+        }
+        .Field { target, name, span: _ } => "${l.prof_expr_short(target, depth + 1u32)}.${name}"
+        .Call { callee, args: _, span: _ } => "${l.prof_expr_short(callee, depth + 1u32)}(..)"
+        .RecordLit { path, fields: _, span: _ } => {
+            if path.is_empty() { "{..}" } else { "${path[path.len() - 1u64]} {..}" }
+        }
+        .RecordUpdate { target, fields: _, span: _ } => "${l.prof_expr_short(target, depth + 1u32)} {..}"
+        .ListLit { elems: _, span: _ } => "[..]"
+        .PairLit { fst, snd, span: _ } => "(${l.prof_expr_short(fst, depth + 1u32)}, ${l.prof_expr_short(snd, depth + 1u32)})"
+        .Index { target, index, guard: _, span: _ } => {
+            "${l.prof_expr_short(target, depth + 1u32)}[${l.prof_expr_short(index, depth + 1u32)}]"
+        }
+        .ValueIndex { target, policy: _, token: _, span: _ } => "${l.prof_expr_short(target, depth + 1u32)}[..]"
+        .Unary { op, operand, span: _ } => {
+            let p = if op == .Neg { "-" } else { "not " }
+            "${p}${l.prof_expr_short(operand, depth + 1u32)}"
+        }
+        .Binary { op, lhs, rhs, span: _ } => {
+            "${l.prof_expr_short(lhs, depth + 1u32)} ${lower_prof_binop(op)} ${l.prof_expr_short(rhs, depth + 1u32)}"
+        }
+        .Pipe { lhs, rhs, span: _ } => "${l.prof_expr_short(lhs, depth + 1u32)} |> ${l.prof_expr_short(rhs, depth + 1u32)}"
+        .Fallback { lhs, rhs: _, span: _ } => "${l.prof_expr_short(lhs, depth + 1u32)} else .."
+        .If { cond: _, then_br: _, else_br: _, span: _ } => "if .."
+        .Match { scrut, arms: _, span: _ } => "match ${l.prof_expr_short(scrut, depth + 1u32)}"
+        .Lambda { params: _, body: _, span: _ } => "fn(..)"
+        .Block { stmts: _, span: _ } => "{..}"
+        .Query { kind, var_name: _, acc_name: _, init_expr: _, source, by_index, predicate: _, body_expr: _, span: _ } => {
+            let kw = lower_prof_query_kw(kind)
+            let suffix = if by_index != NO_NODE { " by idx" } else { "" }
+            "${kw} in ${l.prof_expr_short(source, depth + 1u32)}${suffix}"
+        }
+    }
+}
+
+priv fn Lowerer.wrap_prof(mut l: Lowerer, inner: u32, kind: str, label: str, mode: u32, line: u32) -> u32 {
+    if !l.prof_on { return inner }
+    let ty = l.cp.node_ty(inner)
+    let kid = l.cp.intern_str(kind)
+    let lid = l.cp.intern_str(lower_prof_sanitize(label))
+    l.cp.push_node(CoreNode { kind: CK_PROF_SPAN, ty, a: inner, b: kid, c: lid, off: mode, n: 0u32, line })
+}
+
+// ---------------------------------------------------------------------------
+// Type-Parameter Binding & Constructor Layout Helpers
+// ---------------------------------------------------------------------------
+
+priv fn Lowerer.bind_tp_links(
+    mut l: Lowerer,
+    pattern_ty: u32,
+    concrete_ty: u32,
+    tp_vars: [u32],
+    mut bound: Vec<u32>,
+) {
+    if tp_vars.is_empty() { return }
+    let pr = l.cp.nash_types.resolve(pattern_ty)
+    let cr = l.cp.nash_types.resolve(concrete_ty)
+    if pr == cr { return }
+    match l.cp.nash_types.ty(pr) {
+        .Var(vid) => {
+            let is_tp = for k in 0..tp_vars.len() {
+                if tp_vars[k] == vid { break true }
+            } else { false }
+            if is_tp && l.cp.nash_types.var_links[vid.to_u64()] == NO_NODE {
+                l.cp.nash_types.var_links[vid.to_u64()] = cr
+                bound.push(vid)
+            }
+        }
+        .List(pe) => match l.cp.nash_types.ty(cr) {
+            .List(ce) => l.bind_tp_links(pe, ce, tp_vars, mut bound)
+            _ => {}
+        }
+        .Array(pe) => match l.cp.nash_types.ty(cr) {
+            .Array(ce) => l.bind_tp_links(pe, ce, tp_vars, mut bound)
+            _ => {}
+        }
+        .Option(pe) => match l.cp.nash_types.ty(cr) {
+            .Option(ce) => l.bind_tp_links(pe, ce, tp_vars, mut bound)
+            _ => {}
+        }
+        .Pair(pa, pb) => match l.cp.nash_types.ty(cr) {
+            .Pair(ca, cb) => {
+                l.bind_tp_links(pa, ca, tp_vars, mut bound)
+                l.bind_tp_links(pb, cb, tp_vars, mut bound)
+            }
+            _ => {}
+        }
+        .Map(pk, pv) => match l.cp.nash_types.ty(cr) {
+            .Map(ck, cv) => {
+                l.bind_tp_links(pk, ck, tp_vars, mut bound)
+                l.bind_tp_links(pv, cv, tp_vars, mut bound)
+            }
+            _ => {}
+        }
+        .Named(pd, pargs) => {
+            let pc = l.cp.nash_types.args_vec(pargs)
+            let cc = match l.cp.nash_types.ty(cr) {
+                .Named(cd, cargs) if cd == pd && cargs.len() == pc.len() => l.cp.nash_types.args_vec(cargs)
+                _ => Vec.new<u32>()
+            }
+            for i in 0..cc.len() {
+                l.bind_tp_links(pc[i], cc[i], tp_vars, mut bound)
+            }
+        }
+        .Fn { params: pp, ret: pret, failable: _ } => {
+            let ppc = l.cp.nash_types.args_vec(pp)
+            let (cpc, cret_opt): (Vec<u32>, Option<u32>) = match l.cp.nash_types.ty(cr) {
+                .Fn { params: cp2, ret: cret, failable: _ } if cp2.len() == ppc.len() => {
+                    (l.cp.nash_types.args_vec(cp2), .Some(cret))
+                }
+                _ => (Vec.new<u32>(), .None)
+            }
+            for i in 0..cpc.len() {
+                l.bind_tp_links(ppc[i], cpc[i], tp_vars, mut bound)
+            }
+            match cret_opt {
+                .Some(cret) => l.bind_tp_links(pret, cret, tp_vars, mut bound)
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Lowerer.resolve_ctor_layout(mut l: Lowerer, path: [str], nty: u32) -> (u64, u64, Vec<u32>) {
+    if path.is_empty() {
+        return (0u64, 1u64, Vec.new<u32>())
+    }
+    let cname = path[path.len() - 1u64].clone()
+    let u = l.cp.nash_types.underlying_mut(nty)
+    match l.cp.nash_types.ty(u) {
+        .Option(inner) => {
+            if cname == "Some" {
+                let fs = Vec.new<u32>()
+                fs.push(inner)
+                return (0u64, 2u64, fs)
+            }
+            return (1u64, 2u64, Vec.new<u32>())
+        }
+        .Named(did, args) => {
+            let targs = l.cp.nash_types.args_vec(args)
+            let raw_res: Option<(u64, u64, Vec<u32>)> = match l.cp.nash_types.defs[did.to_u64()].kind {
+                .Enum(vars) => {
+                    let nv = vars.len()
+                    for vi in 0..nv {
+                        if vars[vi].name == cname {
+                            let fs = Vec.with_capacity<u32>(vars[vi].fields.len())
+                            for fi in 0..vars[vi].fields.len() { fs.push(vars[vi].fields[fi].ty) }
+                            break .Some((vi, nv, fs))
+                        }
+                    } else { .None }
+                }
+                .Record(fields) => {
+                    let fs = Vec.with_capacity<u32>(fields.len())
+                    for fi in 0..fields.len() { fs.push(fields[fi].ty) }
+                    .Some((0u64, 1u64, fs))
+                }
+                .Distinct(base) => {
+                    let fs = Vec.with_capacity<u32>(1)
+                    fs.push(base)
+                    .Some((0u64, 1u64, fs))
+                }
+            }
+            match raw_res {
+                .Some((tag, nv, raw_fs)) => {
+                    let sub_fs = Vec.with_capacity<u32>(raw_fs.len())
+                    for fi in 0..raw_fs.len() {
+                        sub_fs.push(l.cp.nash_types.subst_def_ty(did, targs.view_of(), raw_fs[fi]))
+                    }
+                    return (tag, nv, sub_fs)
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    (0u64, 1u64, Vec.new<u32>())
+}
+
+priv fn Lowerer.mono_key(l: Lowerer, tmod: u64, fidx: u32, conc_nash_params: [u32], conc_core_params: [u32]) -> str {
+    let _ = l
+    let s = "${std.text.show(tmod)}:${std.text.show(fidx)}"
+    for i in 0..conc_nash_params.len() {
+        s = "${s}|${std.text.show(conc_nash_params[i])}:${std.text.show(conc_core_params[i])}"
+    }
+    s
+}
+
+/// Lower (or fetch cached) monomorphic `CoreFn` for `(tmod, fidx)` given concrete call-site Nash param types & Core param types.
+priv fn Lowerer.ensure_fn(
+    mut l: Lowerer,
+    tmod: u64,
+    fidx: u32,
+    arg_nash_tys: [u32],
+    arg_core_tys: [u32],
+) -> u32 fails { CompileError } {
+    let np = l.prog.modules[tmod].fn_sigs[fidx.to_u64()].param_names.len()
+    let tp_vars = Vec.with_capacity<u32>(l.prog.modules[tmod].fn_sigs[fidx.to_u64()].type_param_vars.len())
+    for k in 0..l.prog.modules[tmod].fn_sigs[fidx.to_u64()].type_param_vars.len() {
+        tp_vars.push(l.prog.modules[tmod].fn_sigs[fidx.to_u64()].type_param_vars[k])
+    }
+    let ptys = Vec.with_capacity<u32>(np)
+    let pnames = Vec.with_capacity<str>(np)
+    for i in 0..np {
+        ptys.push(l.prog.modules[tmod].fn_sigs[fidx.to_u64()].param_tys[i])
+        pnames.push(l.prog.modules[tmod].fn_sigs[fidx.to_u64()].param_names[i].clone())
+    }
+    let ret_nash_raw = l.prog.modules[tmod].fn_sigs[fidx.to_u64()].ret_ty
+    let is_failable = l.prog.modules[tmod].fn_sigs[fidx.to_u64()].is_failable
+    let fname = l.prog.modules[tmod].parsed.fns[fidx.to_u64()].name.clone()
+    let body_id = l.prog.modules[tmod].parsed.fns[fidx.to_u64()].body
+    let fn_line = l.prog.modules[tmod].parsed.fns[fidx.to_u64()].span.line
+
+    // Temporarily bind generic type params to compute concrete monomorphization key
+    let bound = Vec.new<u32>()
+    let conc_nash_ps = Vec.with_capacity<u32>(np)
+    let conc_core_ps = Vec.with_capacity<u32>(np)
+    for i in 0..np {
+        if i < arg_nash_tys.len() {
+            l.bind_tp_links(ptys[i], arg_nash_tys[i], tp_vars.view_of(), mut bound)
+        }
+        let npt = if i < arg_nash_tys.len() {
+            l.concrete_nash_ty(arg_nash_tys[i])
+        } else {
+            l.concrete_nash_ty(ptys[i])
+        }
+        conc_nash_ps.push(npt)
+        let cpt = if i < arg_core_tys.len() {
+            arg_core_tys[i]
+        } else {
+            l.canon_cty(npt)
+        }
+        conc_core_ps.push(cpt)
+    }
+    let conc_ret_nash = l.concrete_nash_ty(ret_nash_raw)
+    let key = l.mono_key(tmod, fidx, conc_nash_ps.view_of(), conc_core_ps.view_of())
+
+    match l.mono_cache.get_cloned(key) {
+        .Some(existing) => {
+            for bi in 0..bound.len() {
+                l.cp.nash_types.var_links[bound[bi].to_u64()] = NO_NODE
+            }
+            return existing
+        }
+        .None => {}
+    }
+
+    let is_rec = fn_is_recursive(l.prog, tmod, fidx)
+    let fid = l.cp.fns.len().to_u32()
+    let name_id = l.cp.intern_str(fname)
+    let param_vids = Vec.with_capacity<u32>(np)
+    for i in 0..np {
+        param_vids.push(l.cp.push_var(pnames[i], conc_core_ps[i], conc_nash_ps[i]))
+    }
+    let init_ret_cty = l.canon_cty(conc_ret_nash)
+
+    l.cp.fns.push(CoreFn {
+        id: fid,
+        name_id,
+        params: param_vids,
+        ret_ty: init_ret_cty,
+        failable: is_failable,
+        is_recursive: is_rec,
+        is_script: false,
+        is_fuzz: false,
+        body: NO_NODE,
+        src_mod: tmod.to_u32(),
+        src_fn: fidx,
+        ret_nash_ty: conc_ret_nash,
+        line: fn_line,
+        n_script_params: 0u32,
+        param_nash_tys: conc_nash_ps,
+    })
+    l.mono_cache.insert(key, fid)
+
+    // Save caller scope & module, lower body in isolated scope
+    let saved_mod = l.mod_idx
+    let saved_base = l.scope_base
+    let saved_len = l.scope.len()
+    l.mod_idx = tmod
+    l.scope_base = saved_len
+    for i in 0..np {
+        let vid = l.cp.fns[fid.to_u64()].params[i]
+        l.scope.push(LowerBinding { name: pnames[i].clone(), var_id: vid, ty: conc_core_ps[i], nash_ty: l.cp.fns[fid.to_u64()].param_nash_tys[i] })
+    }
+    let body_node = l.lower_expr(body_id)?
+    let body_cty = l.cp.node_ty(body_node)
+    l.cp.fns[fid.to_u64()].body = body_node
+    if l.cp.nodes.view_of().kind[body_node.to_u64()] != CK_FAIL {
+        l.cp.fns[fid.to_u64()].ret_ty = body_cty
+    }
+
+    l.scope.truncate(saved_len)
+    l.scope_base = saved_base
+    l.mod_idx = saved_mod
+    for bi in 0..bound.len() {
+        l.cp.nash_types.var_links[bound[bi].to_u64()] = NO_NODE
+    }
+    fid
+}
+
+priv fn Lowerer.ensure_script(mut l: Lowerer, tmod: u64, sidx: u32) -> u32 fails { CompileError } {
+    let key = (tmod << 32u64) | sidx.to_u64()
+    match l.script_cache.get_cloned(key) {
+        .Some(fid) => return fid
+        .None => {}
+    }
+    let sname = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].name.clone()
+    let sspan = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].span
+    let nsp = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].script_params.len()
+    let ncp = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].ctx_params.len()
+    let total = nsp + ncp
+    let pnames = Vec.with_capacity<str>(total)
+    let p_nash = Vec.with_capacity<u32>(total)
+    let p_core = Vec.with_capacity<u32>(total)
+    for i in 0..nsp {
+        let pn = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].script_params[i].name.clone()
+        let pt = l.prog.modules[tmod].script_param_tys.get(sidx.to_u64(), i)
+        l.reject_non_regular(pt, sspan)?
+        pnames.push(pn)
+        p_nash.push(pt)
+        p_core.push(l.data_slot_cty(pt))
+    }
+    for i in 0..ncp {
+        let pn = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].ctx_params[i].name.clone()
+        let pt = l.prog.modules[tmod].script_ctx_tys.get(sidx.to_u64(), i)
+        pnames.push(pn)
+        p_nash.push(pt)
+        p_core.push(l.data_slot_cty(pt))
+    }
+
+    let fid = l.cp.fns.len().to_u32()
+    let name_id = l.cp.intern_str(sname)
+    let param_vids = Vec.with_capacity<u32>(total)
+    for i in 0..total {
+        param_vids.push(l.cp.push_var(pnames[i], p_core[i], p_nash[i]))
+    }
+    l.cp.fns.push(CoreFn {
+        id: fid,
+        name_id,
+        params: param_vids,
+        ret_ty: CTY_UNIT,
+        failable: true,
+        is_recursive: false,
+        is_script: true,
+        is_fuzz: false,
+        body: NO_NODE,
+        src_mod: tmod.to_u32(),
+        src_fn: sidx,
+        ret_nash_ty: TY_NASH_UNIT,
+        line: sspan.line,
+        n_script_params: nsp.to_u32(),
+        param_nash_tys: p_nash,
+    })
+    l.script_cache.insert(key, fid)
+
+    let saved_mod = l.mod_idx
+    let saved_base = l.scope_base
+    let saved_len = l.scope.len()
+    l.mod_idx = tmod
+    l.scope_base = saved_len
+    for i in 0..total {
+        let vid = l.cp.fns[fid.to_u64()].params[i]
+        l.scope.push(LowerBinding { name: pnames[i].clone(), var_id: vid, ty: p_core[i], nash_ty: l.cp.fns[fid.to_u64()].param_nash_tys[i] })
+    }
+    let body_id = l.prog.modules[tmod].parsed.scripts[sidx.to_u64()].body
+    let body_node = l.lower_expr(body_id)?
+    l.cp.fns[fid.to_u64()].body = body_node
+    l.scope.truncate(saved_len)
+    l.scope_base = saved_base
+    l.mod_idx = saved_mod
+    fid
+}
+
+// ---------------------------------------------------------------------------
+// Pattern Lowering
+// ---------------------------------------------------------------------------
+
+priv fn Lowerer.lower_pat(mut l: Lowerer, pat_id: u32, scrut_cty: u32, scrut_nash_ty_raw: u32, mut bound: Vec<LowerBinding>) -> u32 {
+    let m = l.mod_idx
+    let scrut_nash_ty = l.concrete_nash_ty(scrut_nash_ty_raw)
+    let is_data_scrut = l.cp.core_types.is_data_like(scrut_cty)
+    match l.prog.modules[m].parsed.pats[pat_id.to_u64()] {
+        .Wildcard { span: _ } => {
+            l.cp.push_pat(CorePat { kind: CP_WILDCARD, ty: scrut_cty, nash_ty: scrut_nash_ty, a: 0u32, b: 0u32, off: 0u32, n: 0u32 })
+        }
+        .Bind { name, ty: ann_te, span: _ } => {
+            let p_nash = l.concrete_nash_ty(l.prog.modules[m].pat_tys[pat_id.to_u64()])
+            let has_ann: u32 = if ann_te != NO_NODE { 1u32 } else { 0u32 }
+            let bind_cty = if has_ann == 1u32 && scrut_cty == CTY_DATA {
+                l.outer_decoded_cty(p_nash)
+            } else {
+                scrut_cty
+            }
+            let vid = l.cp.push_var(name.clone(), bind_cty, p_nash)
+            bound.push(LowerBinding { name: name.clone(), var_id: vid, ty: bind_cty, nash_ty: p_nash })
+            l.cp.push_pat(CorePat { kind: CP_BIND, ty: bind_cty, nash_ty: p_nash, a: vid, b: has_ann, off: 0u32, n: 0u32 })
+        }
+        .IntLit { value, span: _ } => {
+            let iid = l.cp.intern_int(value)
+            l.cp.push_pat(CorePat { kind: CP_INT_LIT, ty: scrut_cty, nash_ty: scrut_nash_ty, a: iid, b: 0u32, off: 0u32, n: 0u32 })
+        }
+        .BoolLit { value, span: _ } => {
+            l.cp.push_pat(CorePat { kind: CP_BOOL_LIT, ty: scrut_cty, nash_ty: scrut_nash_ty, a: if value { 1u32 } else { 0u32 }, b: 0u32, off: 0u32, n: 0u32 })
+        }
+        .BytesLit { value, span: _ } => {
+            let bcopy = Vec.with_capacity<u8>(value.len())
+            for i in 0..value.len() { bcopy.push(value[i]) }
+            let bid = l.cp.intern_bytes(bcopy.view_of())
+            l.cp.push_pat(CorePat { kind: CP_BYTES_LIT, ty: scrut_cty, nash_ty: scrut_nash_ty, a: bid, b: 0u32, off: 0u32, n: 0u32 })
+        }
+        .Pair { fst, snd, span: _ } => {
+            let (na, nb) = match l.cp.nash_types.ty(l.cp.nash_types.underlying(scrut_nash_ty)) {
+                .Pair(a, b) => (a, b)
+                _ => (TY_NASH_DATA, TY_NASH_DATA)
+            }
+            let (ca, cb) = l.cp.core_types.pair_payload_tys(scrut_cty)
+            let pf = l.lower_pat(fst, ca, na, mut bound)
+            let ps = l.lower_pat(snd, cb, nb, mut bound)
+            l.cp.push_pat(CorePat { kind: CP_PAIR, ty: scrut_cty, nash_ty: scrut_nash_ty, a: pf, b: ps, off: 0u32, n: 0u32 })
+        }
+        .List { elems, tail, span: _ } => {
+            let ecopy = Vec.with_capacity<u32>(elems.len())
+            for i in 0..elems.len() { ecopy.push(elems[i]) }
+            let elem_nash = match l.cp.nash_types.ty(l.cp.nash_types.underlying(scrut_nash_ty)) {
+                .List(e) => e
+                _ => TY_NASH_DATA
+            }
+            let (list_tail_cty, elem_cty) = match l.cp.core_types.ty(scrut_cty) {
+                .List(_, _) => (scrut_cty, l.cp.core_types.list_elem_ty(scrut_cty))
+                _ => {
+                    let ce = l.canon_cty(elem_nash)
+                    let lt = l.cp.core_types.mk_list(.DataElem, ce)
+                    (lt, CTY_DATA)
+                }
+            }
+            let cp_elems = Vec.with_capacity<u32>(ecopy.len())
+            for i in 0..ecopy.len() {
+                cp_elems.push(l.lower_pat(ecopy[i], elem_cty, elem_nash, mut bound))
+            }
+            let cp_tail = if tail != NO_NODE {
+                l.lower_pat(tail, list_tail_cty, scrut_nash_ty, mut bound)
+            } else {
+                NO_NODE
+            }
+            let (off, n) = l.cp.push_kids(cp_elems.view_of())
+            l.cp.push_pat(CorePat { kind: CP_LIST, ty: scrut_cty, nash_ty: scrut_nash_ty, a: cp_tail, b: 0u32, off, n })
+        }
+        .Ctor { path, args, span: _ } => {
+            let pcopy = Vec.with_capacity<str>(path.len())
+            for i in 0..path.len() { pcopy.push(path[i].clone()) }
+            let acopy = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { acopy.push(args[i]) }
+            let (tag, nv, ftys) = l.resolve_ctor_layout(pcopy.view_of(), scrut_nash_ty)
+            let cp_args = Vec.with_capacity<u32>(acopy.len())
+            for i in 0..acopy.len() {
+                let fnash = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                let fcty = if is_data_scrut {
+                    l.data_slot_cty(fnash)
+                } else {
+                    l.canon_cty(fnash)
+                }
+                cp_args.push(l.lower_pat(acopy[i], fcty, fnash, mut bound))
+            }
+            let (off, n) = l.cp.push_kids(cp_args.view_of())
+            l.cp.push_pat(CorePat { kind: CP_CTOR, ty: scrut_cty, nash_ty: scrut_nash_ty, a: tag.to_u32(), b: nv.to_u32(), off, n })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement Chain & Expression Lowering
+// ---------------------------------------------------------------------------
+
+priv fn Lowerer.lower_stmt_chain(mut l: Lowerer, stmts: [u32], idx: u64) -> u32 fails { CompileError } {
+    if idx >= stmts.len() {
+        return l.mk_unit(0u32)
+    }
+    let m = l.mod_idx
+    let is_last = idx + 1u64 == stmts.len()
+    let saved_len = l.scope.len()
+    match l.prog.modules[m].parsed.stmts[stmts[idx].to_u64()] {
+        .Let { pat, value, span } => {
+            let v_node = l.lower_expr(value)?
+            let v_cty = l.cp.node_ty(v_node)
+            let v_nash = l.prog.modules[m].expr_meta[value.to_u64()].ty
+            let res = l.lower_bind_pat(pat, v_node, v_cty, v_nash, .Checked, stmts, idx + 1u64, span, "pattern match failed")?
+            l.scope.truncate(saved_len)
+            res
+        }
+        .LetFail { pat, value, mode, span } => {
+            let kw = match mode {
+                .Checked => "let?"
+                .Trusted => "let!"
+                .Strict => "let*"
+            }
+            let msg = "line ${std.text.show(span.line)}: ${kw} failed"
+            let v_node = l.lower_expr(value)?
+            let v_cty = l.cp.node_ty(v_node)
+            let v_nash = l.prog.modules[m].expr_meta[value.to_u64()].ty
+            let bound = l.lower_bind_pat(pat, v_node, v_cty, v_nash, mode, stmts, idx + 1u64, span, msg)?
+            l.scope.truncate(saved_len)
+            l.wrap_prof(bound, kw, l.prof_pat_short(pat), 1u32, span.line)
+        }
+        .Assert { cond, msg, span } => {
+            let err_text = if msg != "" {
+                "line ${std.text.show(span.line)}: ${msg}"
+            } else {
+                "line ${std.text.show(span.line)}: assertion failed"
+            }
+            let c_nash = l.prog.modules[m].expr_meta[cond.to_u64()].ty
+            let c_u = l.cp.nash_types.underlying(c_nash)
+            let is_bool = match l.cp.nash_types.ty(c_u) { .Bool => true, _ => false }
+            let raw_c = l.lower_expr(cond)?
+            let c_node = if is_bool { l.expect_outer_cty(raw_c, CTY_BOOL, span.line) } else { raw_c }
+            let rest = if is_last { NO_NODE } else { l.lower_stmt_chain(stmts, idx + 1u64)? }
+            let out_ty = if rest == NO_NODE { CTY_UNIT } else { l.cp.node_ty(rest) }
+            let eid = l.cp.intern_str(err_text)
+            let a_node = l.cp.push_node(CoreNode { kind: CK_ASSERT, ty: out_ty, a: c_node, b: eid, c: rest, off: 0u32, n: 0u32, line: span.line })
+            let lbl = if msg != "" { msg.clone() } else { l.prof_expr_short(cond, 0u32) }
+            l.wrap_prof(a_node, "assert", lbl, 2u32, span.line)
+        }
+        .Assume { cond, span } => {
+            let raw_c = l.lower_expr(cond)?
+            let c_node = l.expect_outer_cty(raw_c, CTY_BOOL, span.line)
+            let rest = if is_last { NO_NODE } else { l.lower_stmt_chain(stmts, idx + 1u64)? }
+            let out_ty = if rest == NO_NODE { CTY_UNIT } else { l.cp.node_ty(rest) }
+            l.cp.push_node(CoreNode { kind: CK_ASSUME, ty: out_ty, a: c_node, b: 0u32, c: rest, off: 0u32, n: 0u32, line: span.line })
+        }
+        .Expr { expr, span } => {
+            if is_last {
+                return l.lower_expr(expr)?
+            }
+            let first = l.lower_expr(expr)?
+            let second = l.lower_stmt_chain(stmts, idx + 1u64)?
+            let sty = l.cp.node_ty(second)
+            l.cp.push_node(CoreNode { kind: CK_SEQ, ty: sty, a: first, b: second, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+    }
+}
+
+priv fn Lowerer.lower_bind_pat(
+    mut l: Lowerer,
+    pat_id: u32,
+    v_node: u32,
+    v_cty: u32,
+    v_nash: u32,
+    mode: DecodeMode,
+    stmts: [u32],
+    next_idx: u64,
+    span: Span,
+    err_msg: str,
+) -> u32 fails { CompileError } {
+    let m = l.mod_idx
+    match l.prog.modules[m].parsed.pats[pat_id.to_u64()] {
+        .Wildcard { span: _ } => {
+            let rest = l.lower_stmt_chain(stmts, next_idx)?
+            let rty = l.cp.node_ty(rest)
+            l.cp.push_node(CoreNode { kind: CK_SEQ, ty: rty, a: v_node, b: rest, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+        .Bind { name, ty: ann_te, span: _ } => {
+            let bname = name.clone()
+            let target_nash = l.prog.modules[m].pat_tys[pat_id.to_u64()]
+            let is_typed_data = (ann_te != NO_NODE && v_cty == CTY_DATA && is_data_nash_ty(l.cp.nash_types, v_nash))
+                || (mode == .Strict && l.cp.core_types.is_validatable_src(v_cty))
+            if is_typed_data {
+                l.reject_non_regular(target_nash, span)?
+                let out_cty = if mode == .Strict && (match l.cp.core_types.ty(v_cty) { .List(.DataElem, _) | .Map(_, _) => true, _ => false }) {
+                    v_cty
+                } else {
+                    l.outer_decoded_cty(target_nash)
+                }
+                let eid = l.cp.intern_str(err_msg)
+                let val_node = l.cp.push_node(CoreNode {
+                    kind: CK_VALIDATE,
+                    ty: out_cty,
+                    a: v_node,
+                    b: decode_mode_to_u32(mode),
+                    c: target_nash,
+                    off: eid,
+                    n: 0u32,
+                    line: span.line,
+                })
+                let is_record_peel: u32 = if mode == .Checked {
+                    match l.cp.nash_types.ty(l.cp.nash_types.underlying(target_nash)) {
+                        .Named(did, _) => match l.cp.nash_types.defs[did.to_u64()].kind {
+                            .Record(_) if l.cp.nash_types.defs[did.to_u64()].layout == .DefaultConstr => 1u32
+                            _ => 0u32
+                        }
+                        _ => 0u32
+                    }
+                } else { 0u32 }
+                let vid = l.push_bind(bname, out_cty, target_nash)
+                let rest = l.lower_stmt_chain(stmts, next_idx)?
+                let rty = l.cp.node_ty(rest)
+                return l.cp.push_node(CoreNode { kind: CK_LET, ty: rty, a: vid, b: val_node, c: rest, off: is_record_peel, n: 0u32, line: span.line })
+            }
+            let vid = l.push_bind(bname, v_cty, target_nash)
+            let rest = l.lower_stmt_chain(stmts, next_idx)?
+            let rty = l.cp.node_ty(rest)
+            l.cp.push_node(CoreNode { kind: CK_LET, ty: rty, a: vid, b: v_node, c: rest, off: 0u32, n: 0u32, line: span.line })
+        }
+        _ => {
+            let bound = Vec.new<LowerBinding>()
+            let cpat = l.lower_pat(pat_id, v_cty, v_nash, mut bound)
+            for k in 0..bound.len() {
+                l.scope.push(LowerBinding { name: bound[k].name.clone(), var_id: bound[k].var_id, ty: bound[k].ty, nash_ty: bound[k].nash_ty })
+            }
+            let rest = l.lower_stmt_chain(stmts, next_idx)?
+            let rty = l.cp.node_ty(rest)
+            let eid = l.cp.intern_str(err_msg)
+            l.cp.push_node(CoreNode {
+                kind: CK_LET_PAT,
+                ty: rty,
+                a: v_node,
+                b: eid,
+                c: rest,
+                off: cpat,
+                n: decode_mode_to_u32(mode),
+                line: span.line,
+            })
+        }
+    }
+}
+
+priv fn Lowerer.lower_const_in(mut l: Lowerer, tmod: u64, cidx: u32) -> u32 fails { CompileError } {
+    let saved_mod = l.mod_idx
+    l.mod_idx = tmod
+    let cval = l.prog.modules[tmod].parsed.consts[cidx.to_u64()].value
+    let res = l.lower_expr(cval)?
+    l.mod_idx = saved_mod
+    res
+}
+
+priv fn Lowerer.lower_stdlib_fn_ref(mut l: Lowerer, std_idx: u32, fn_nash_ty: u32, line: u32) -> u32 {
+    let cty = l.canon_cty(fn_nash_ty)
+    l.cp.push_node(CoreNode { kind: CK_STDLIB_REF, ty: cty, a: std_idx, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.lower_fn_ref(mut l: Lowerer, tmod: u64, fidx: u32, expr_nash_ty: u32, line: u32) -> u32 fails { CompileError } {
+    let arg_nash = match l.cp.nash_types.ty(l.cp.nash_types.resolve(expr_nash_ty)) {
+        .Fn { params, ret: _, failable: _ } => l.cp.nash_types.args_vec(params)
+        _ => Vec.new<u32>()
+    }
+    let arg_core = Vec.with_capacity<u32>(arg_nash.len())
+    for i in 0..arg_nash.len() {
+        arg_core.push(l.canon_cty(arg_nash[i]))
+    }
+    let fid = l.ensure_fn(tmod, fidx, arg_nash.view_of(), arg_core.view_of())?
+    let f_ps = Vec.with_capacity<u32>(l.cp.fns[fid.to_u64()].params.len())
+    for i in 0..l.cp.fns[fid.to_u64()].params.len() {
+        f_ps.push(l.cp.var_ty(l.cp.fns[fid.to_u64()].params[i]))
+    }
+    let fret = l.cp.fns[fid.to_u64()].ret_ty
+    let ff = l.cp.fns[fid.to_u64()].failable
+    let fn_cty = l.cp.core_types.mk_fn(f_ps.view_of(), fret, ff)
+    l.cp.push_node(CoreNode { kind: CK_FN_REF, ty: fn_cty, a: fid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+}
+
+priv fn Lowerer.lower_stdlib_ret_cty(mut l: Lowerer, std_idx: u32, arg_nodes: [u32], ret_nash_ty: u32) -> u32 {
+    let lower = l.cp.stdlib[std_idx.to_u64()].lower
+    match lower {
+        .Special(sid) => {
+            if sid == SP_DATA_TO_DATA || sid == SP_MAP_TO_DATA {
+                return CTY_DATA
+            }
+            if sid == SP_MAP_EMPTY || sid == SP_MAP_INSERT || sid == SP_MAP_FROM_DATA {
+                return l.canon_cty(ret_nash_ty)
+            }
+            if sid == SP_MAP_KEYS || sid == SP_MAP_VALUES {
+                return l.canon_cty(ret_nash_ty)
+            }
+            if sid == SP_MAP_GET {
+                return l.data_slot_cty(ret_nash_ty)
+            }
+            if sid == SP_LIST_HEAD || sid == SP_OPTION_UNWRAP || sid == SP_PAIR_FST || sid == SP_PAIR_SND {
+                if !arg_nodes.is_empty() {
+                    let st = l.cp.node_ty(arg_nodes[0])
+                    if l.cp.core_types.is_data_like(st) {
+                        return l.data_slot_cty(ret_nash_ty)
+                    }
+                    match l.cp.core_types.ty(st) {
+                        .List(.DataElem, _) => return l.data_slot_cty(ret_nash_ty)
+                        .List(.DataPair, _) => return l.cp.core_types.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+                        _ => {}
+                    }
+                }
+                return l.canon_cty(ret_nash_ty)
+            }
+            if sid == SP_OPTION_UNWRAP_OR || sid == SP_OPTION_OR_ELSE {
+                if arg_nodes.len() >= 2u64 {
+                    let a0 = l.cp.node_ty(arg_nodes[0])
+                    let a1 = l.cp.node_ty(arg_nodes[1])
+                    let alt = if sid == SP_OPTION_UNWRAP_OR {
+                        l.cp.core_types.option_payload_ty(a1)
+                    } else {
+                        a1
+                    }
+                    if a0 == CTY_DATA && l.cp.core_types.is_data_like(alt) && alt != CTY_DATA {
+                        return alt
+                    }
+                    if alt == CTY_DATA && l.cp.core_types.is_data_like(a0) && a0 != CTY_DATA {
+                        return a0
+                    }
+                    return l.cp.core_types.join(a0, alt)
+                }
+                return l.canon_cty(ret_nash_ty)
+            }
+            if sid == SP_OPTION_FILTER || sid == SP_LIST_TAIL || sid == SP_LIST_REVERSE || sid == SP_LIST_FILTER || sid == SP_LIST_TAKE || sid == SP_LIST_CONCAT {
+                let last = if arg_nodes.is_empty() { NO_NODE } else { arg_nodes[arg_nodes.len() - 1u64] }
+                if last != NO_NODE {
+                    let lt = l.cp.node_ty(last)
+                    if l.cp.core_types.is_data_like(lt) {
+                        return l.outer_decoded_cty(ret_nash_ty)
+                    }
+                    match l.cp.core_types.ty(lt) {
+                        .List(.DataElem, _) => return lt
+                        _ => {}
+                    }
+                }
+                return l.canon_cty(ret_nash_ty)
+            }
+            l.canon_cty(ret_nash_ty)
+        }
+        .Direct(btag) => {
+            if btag == uplc.BI_UN_LIST_DATA {
+                l.outer_decoded_cty(ret_nash_ty)
+            } else if btag == uplc.BI_UN_MAP_DATA {
+                l.canon_cty(ret_nash_ty)
+            } else if btag == uplc.BI_CONSTR_DATA || btag == uplc.BI_MAP_DATA || btag == uplc.BI_LIST_DATA || btag == uplc.BI_I_DATA || btag == uplc.BI_B_DATA || btag == uplc.BI_VALUE_DATA {
+                CTY_DATA
+            } else if (btag == uplc.BI_DROP_LIST || btag == uplc.BI_MK_CONS) && arg_nodes.len() >= 2u64 {
+                let lt = l.cp.node_ty(arg_nodes[1])
+                if lt == CTY_DATA { l.outer_decoded_cty(ret_nash_ty) } else { lt }
+            } else {
+                l.canon_cty(ret_nash_ty)
+            }
+        }
+        .Swap2(btag) => {
+            if btag == uplc.BI_INDEX_ARRAY && is_data_elem_nash_ty(l.cp.nash_types, ret_nash_ty) {
+                l.data_slot_cty(ret_nash_ty)
+            } else {
+                l.canon_cty(ret_nash_ty)
+            }
+        }
+        _ => l.canon_cty(ret_nash_ty)
+    }
+}
+
+priv fn Lowerer.lower_ctor(mut l: Lowerer, tag: u64, fields: [u32], res_nash_ty: u32, line: u32) -> u32 {
+    let u = l.cp.nash_types.underlying(res_nash_ty)
+    let is_data_pair = match l.cp.nash_types.ty(u) {
+        .Pair(a, b) => fields.len() == 2u64 && is_data_nash_ty(l.cp.nash_types, a) && is_data_nash_ty(l.cp.nash_types, b)
+        _ => false
+    }
+    if is_data_pair {
+        let (off, n) = l.cp.push_kids(fields)
+        let pty = l.cp.core_types.mk_pair(.DataPair, CTY_DATA, CTY_DATA)
+        return l.cp.push_node(CoreNode { kind: CK_CTOR, ty: pty, a: 0u32, b: 2u32, c: res_nash_ty, off, n, line })
+    }
+    let cty_canon = l.canon_cty(res_nash_ty)
+    let expected_field_tys = Vec.with_capacity<u32>(fields.len())
+    match l.cp.core_types.ty(cty_canon) {
+        .Sop(did, args) => {
+            let ac = l.cp.core_types.args_vec(args)
+            for i in 0..fields.len() {
+                match l.cp.def_field_core_ty(did, ac.view_of(), tag, i, false) {
+                    .Some(ft) => expected_field_tys.push(ft)
+                    .None => expected_field_tys.push(CTY_DATA)
+                }
+            }
+        }
+        .Option(.Sop, inner) => {
+            if tag == 0u64 && fields.len() == 1u64 { expected_field_tys.push(inner) }
+        }
+        .Pair(.Sop, x, y) => {
+            expected_field_tys.push(x)
+            expected_field_tys.push(y)
+        }
+        _ => {}
+    }
+    let needs_data = false
+    for i in 0..fields.len() {
+        if i < expected_field_tys.len() {
+            let got = l.cp.node_ty(fields[i])
+            if got != expected_field_tys[i] && (l.cp.core_types.is_data_like(got) || !l.cp.core_types.same_shape(got, expected_field_tys[i])) {
+                if l.cp.core_types.is_data_like(got) { needs_data = true }
+            }
+        }
+    }
+    if needs_data && l.can_be_data_repr(res_nash_ty) {
+        let fds = Vec.with_capacity<u32>(fields.len())
+        for i in 0..fields.len() {
+            let fnash = if i < expected_field_tys.len() {
+                l.cp.core_to_nash_ty(expected_field_tys[i])
+            } else {
+                TY_NASH_DATA
+            }
+            fds.push(l.coerce_to_data_slot(fields[i], fnash, line))
+        }
+        let d_cty = l.data_slot_cty(res_nash_ty)
+        let (off, n) = l.cp.push_kids(fds.view_of())
+        return l.cp.push_node(CoreNode { kind: CK_CTOR, ty: d_cty, a: tag.to_u32(), b: 1u32, c: res_nash_ty, off, n, line })
+    }
+    // Pure SOP constructor (keep mismatched raw fields as-is? No, if Data-encodable we already picked Data!)
+    let (off, n) = l.cp.push_kids(fields)
+    l.cp.push_node(CoreNode { kind: CK_CTOR, ty: cty_canon, a: tag.to_u32(), b: 0u32, c: res_nash_ty, off, n, line })
+}
+
+priv fn Lowerer.lower_call(
+    mut l: Lowerer,
+    callee: u32,
+    args: [u32],
+    target: CallTarget,
+    res_nash_ty: u32,
+    span: Span,
+) -> u32 fails { CompileError } {
+    let m = l.mod_idx
+    // Handle explicit `_` hole partial application -> wrap in `CK_LAM`!
+    let hole_idxs = Vec.new<u64>()
+    for i in 0..args.len() {
+        match l.prog.modules[m].parsed.exprs[args[i].to_u64()] {
+            .Hole { span: _ } => hole_idxs.push(i)
+            _ => {}
+        }
+    }
+    if !hole_idxs.is_empty() {
+        let cty_res = l.cp.nash_types.resolve(l.prog.modules[m].expr_meta[callee.to_u64()].ty)
+        let (param_nash_tys, ret_nash, failable) = match l.cp.nash_types.ty(cty_res) {
+            .Fn { params, ret, failable } => (l.cp.nash_types.args_vec(params), ret, failable)
+            _ => (Vec.new<u32>(), res_nash_ty, false)
+        }
+        let saved_len = l.scope.len()
+        let nh = hole_idxs.len()
+        let hole_vids = Vec.with_capacity<u32>(nh)
+        let hole_ctys = Vec.with_capacity<u32>(nh)
+        for hi in 0..nh {
+            let ai = hole_idxs[hi]
+            let h_nash = if ai < param_nash_tys.len() { param_nash_tys[ai] } else { TY_NASH_DATA }
+            let h_cty = l.canon_cty(h_nash)
+            let vid = l.cp.push_var(l.fresh_name("__h"), h_cty, h_nash)
+            hole_vids.push(vid)
+            hole_ctys.push(h_cty)
+        }
+        let call_args = Vec.with_capacity<u32>(args.len())
+        let hcur: u64 = 0u64
+        for i in 0..args.len() {
+            match l.prog.modules[m].parsed.exprs[args[i].to_u64()] {
+                .Hole { span: _ } => {
+                    call_args.push(l.mk_var(hole_vids[hcur], span.line))
+                    hcur += 1u64
+                }
+                _ => {
+                    call_args.push(l.lower_expr(args[i])?)
+                }
+            }
+        }
+        let body = match target {
+            .StdlibFn(si) => {
+                let rcty = l.lower_stdlib_ret_cty(si, call_args.view_of(), ret_nash)
+                let (off, n) = l.cp.push_kids(call_args.view_of())
+                l.cp.push_node(CoreNode { kind: CK_STDLIB, ty: rcty, a: si, b: ret_nash, c: 0u32, off, n, line: span.line })
+            }
+            _ => {
+                let c_node = l.lower_expr(callee)?
+                let rcty = l.canon_cty(ret_nash)
+                let (off, n) = l.cp.push_kids(call_args.view_of())
+                l.cp.push_node(CoreNode { kind: CK_CALL, ty: rcty, a: c_node, b: 0u32, c: 0u32, off, n, line: span.line })
+            }
+        }
+        l.scope.truncate(saved_len)
+        let body_ty = l.cp.node_ty(body)
+        let fn_cty = l.cp.core_types.mk_fn(hole_ctys.view_of(), body_ty, failable)
+        let (poff, pn) = l.cp.push_kids(hole_vids.view_of())
+        return l.cp.push_node(CoreNode { kind: CK_LAM, ty: fn_cty, a: body, b: if failable { 1u32 } else { 0u32 }, c: 0u32, off: poff, n: pn, line: span.line })
+    }
+
+    match target {
+        .StdlibFn(si) => {
+            let cty_res = l.cp.nash_types.resolve(l.prog.modules[m].expr_meta[callee.to_u64()].ty)
+            let ret_nash = match l.cp.nash_types.ty(cty_res) {
+                .Fn { params: _, ret, failable: _ } => ret
+                _ => res_nash_ty
+            }
+            let a_nodes = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() {
+                a_nodes.push(l.lower_expr(args[i])?)
+            }
+            let raw_ret: u32 = match l.cp.stdlib[si.to_u64()].lower {
+                .Special(sid) => if sid == SP_LIST_MAP || sid == SP_ARRAY_MAP { 1u32 } else { 0u32 }
+                _ => 0u32
+            }
+            let std_nash_meta = match l.cp.stdlib[si.to_u64()].lower {
+                .Special(sid) if (sid == SP_DATA_IS_VALID || sid == SP_MAP_HAS || sid == SP_MAP_GET) && !args.is_empty() => {
+                    l.prog.modules[m].expr_meta[args[0].to_u64()].ty
+                }
+                _ => ret_nash
+            }
+            let rcty = l.lower_stdlib_ret_cty(si, a_nodes.view_of(), ret_nash)
+            let (off, n) = l.cp.push_kids(a_nodes.view_of())
+            return l.cp.push_node(CoreNode { kind: CK_STDLIB, ty: rcty, a: si, b: std_nash_meta, c: raw_ret, off, n, line: span.line })
+        }
+        .Prelude(0u8) => {
+            let inner = l.lower_expr(args[0])?
+            return l.cp.push_node(CoreNode { kind: CK_HOLDS, ty: CTY_BOOL, a: inner, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+        .Prelude(1u8) => {
+            let inner = l.lower_expr(args[0])?
+            let inner_cty = l.cp.node_ty(inner)
+            let inner_nash = l.prog.modules[m].expr_meta[args[0].to_u64()].ty
+            let use_data_opt = l.is_non_canon_data(inner_cty, inner_nash) && l.can_be_data_repr(res_nash_ty)
+            let opt_cty = if use_data_opt {
+                l.data_slot_cty(res_nash_ty)
+            } else {
+                l.canon_cty(res_nash_ty)
+            }
+            return l.cp.push_node(CoreNode { kind: CK_OPT, ty: opt_cty, a: inner, b: 0u32, c: res_nash_ty, off: 0u32, n: 0u32, line: span.line })
+        }
+        .Prelude(2u8) => {
+            let out_cty = l.canon_cty(res_nash_ty)
+            return l.mk_fail("line ${std.text.show(span.line)}: explicit fail()", out_cty, span.line)
+        }
+        .Prelude(4u8) => {
+            let arg_target = l.prog.modules[m].expr_meta[args[0].to_u64()].target
+            match arg_target {
+                .Script(tmod, tsidx) => {
+                    return l.cp.push_node(CoreNode { kind: CK_SCRIPT_BYTES, ty: CTY_BYTES, a: tmod, b: tsidx, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+                _ => fail diag_err(span, "nash::codegen::invalid_script_bytes", "`script_bytes` argument must refer to a `script` declaration", "expected a `script` identifier").with_help("pass the name of a `script` declaration directly")
+            }
+        }
+        .DistinctWrap(_) => {
+            return l.lower_expr(args[0])?
+        }
+        .OptionCtor(tag) => {
+            let f_nodes = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { f_nodes.push(l.lower_expr(args[i])?) }
+            return l.lower_ctor(tag.to_u64(), f_nodes.view_of(), res_nash_ty, span.line)
+        }
+        .Ctor(_, tag) => {
+            let f_nodes = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { f_nodes.push(l.lower_expr(args[i])?) }
+            return l.lower_ctor(tag, f_nodes.view_of(), res_nash_ty, span.line)
+        }
+        .Script(tmod, sidx) => {
+            let sfid = l.ensure_script(tmod.to_u64(), sidx)?
+            let a_nodes = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { a_nodes.push(l.lower_expr(args[i])?) }
+            let (off, n) = l.cp.push_kids(a_nodes.view_of())
+            return l.cp.push_node(CoreNode { kind: CK_SCRIPT_CALL, ty: CTY_UNIT, a: sfid, b: 0u32, c: 0u32, off, n, line: span.line })
+        }
+        .ModuleFn(tmod, fidx) => {
+            let tm = tmod.to_u64()
+            let np = l.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys.len()
+            if args.len() == np {
+                let a_nodes = Vec.with_capacity<u32>(np)
+                let a_nash = Vec.with_capacity<u32>(np)
+                let a_core = Vec.with_capacity<u32>(np)
+                for i in 0..np {
+                    let an = l.lower_expr(args[i])?
+                    let nt = l.prog.modules[m].expr_meta[args[i].to_u64()].ty
+                    a_nodes.push(an)
+                    a_nash.push(nt)
+                    a_core.push(l.cp.node_ty(an))
+                }
+                let fid = l.ensure_fn(tm, fidx, a_nash.view_of(), a_core.view_of())?
+                let fret = l.cp.fns[fid.to_u64()].ret_ty
+                let (off, n) = l.cp.push_kids(a_nodes.view_of())
+                return l.cp.push_node(CoreNode { kind: CK_CALL_FN, ty: fret, a: fid, b: 0u32, c: 0u32, off, n, line: span.line })
+            }
+        }
+        _ => {}
+    }
+
+    let c_node = l.lower_expr(callee)?
+    let a_nodes = Vec.with_capacity<u32>(args.len())
+    for i in 0..args.len() {
+        a_nodes.push(l.lower_expr(args[i])?)
+    }
+    let rcty = match l.cp.core_types.ty(l.cp.node_ty(c_node)) {
+        .Fn { params: _, ret, failable: _ } => ret
+        _ => l.canon_cty(res_nash_ty)
+    }
+    let (off, n) = l.cp.push_kids(a_nodes.view_of())
+    l.cp.push_node(CoreNode { kind: CK_CALL, ty: rcty, a: c_node, b: 0u32, c: 0u32, off, n, line: span.line })
+}
+
+priv fn Lowerer.lower_expr(mut l: Lowerer, expr_id: u32) -> u32 fails { CompileError } {
+    let m = l.mod_idx
+    let meta = l.prog.modules[m].expr_meta[expr_id.to_u64()]
+    match l.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .IntLit { value, span } => l.mk_int(value, span.line)
+        .BoolLit { value, span } => l.mk_bool(value, span.line)
+        .BytesLit { value, span } => {
+            let bcopy = Vec.with_capacity<u8>(value.len())
+            for i in 0..value.len() { bcopy.push(value[i]) }
+            let bid = l.cp.intern_bytes(bcopy.view_of())
+            l.cp.push_node(CoreNode { kind: CK_BYTES, ty: CTY_BYTES, a: bid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+        .StrLit { value, span } => {
+            let sid = l.cp.intern_str(value.clone())
+            l.cp.push_node(CoreNode { kind: CK_STR, ty: CTY_STRING, a: sid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+        .UnitLit { span } => l.mk_unit(span.line)
+        .Hole { span } => fail diag_err(span, "nash::codegen::ice", "internal: unexpanded `_` hole", "unexpanded `_` placeholder reached lowering")
+
+        .Var { name, span } => {
+            let vname = name.clone()
+            match l.lookup_scope(vname) {
+                .Some((vid, vty, _)) => return l.cp.push_node(CoreNode { kind: CK_VAR, ty: vty, a: vid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                .None => {}
+            }
+            match meta.target {
+                .ModuleConst(tmod, cidx) => return l.lower_const_in(tmod.to_u64(), cidx)?
+                .ModuleFn(tmod, fidx) => return l.lower_fn_ref(tmod.to_u64(), fidx, meta.ty, span.line)?
+                .Script(tmod, sidx) => {
+                    let sfid = l.ensure_script(tmod.to_u64(), sidx)?
+                    let p_ctys = Vec.with_capacity<u32>(l.cp.fns[sfid.to_u64()].params.len())
+                    for i in 0..l.cp.fns[sfid.to_u64()].params.len() { p_ctys.push(CTY_DATA) }
+                    let fcty = l.cp.core_types.mk_fn(p_ctys.view_of(), CTY_UNIT, true)
+                    return l.cp.push_node(CoreNode { kind: CK_FN_REF, ty: fcty, a: sfid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+                .StdlibFn(si) => return l.lower_stdlib_fn_ref(si, meta.ty, span.line)
+                _ => {}
+            }
+            for ci in 0..l.prog.modules[m].parsed.consts.len() {
+                if l.prog.modules[m].parsed.consts[ci].name == vname {
+                    let cval = l.prog.modules[m].parsed.consts[ci].value
+                    return l.lower_expr(cval)?
+                }
+            }
+            fail diag_err(span, "nash::codegen::ice", "lowering: unbound variable `${vname}`", "unbound variable during Core lowering")
+        }
+
+        .Path { segs, span } => {
+            match meta.target {
+                .ModuleConst(tmod, cidx) => return l.lower_const_in(tmod.to_u64(), cidx)?
+                .OptionCtor(tag) => {
+                    if tag == 1u8 {
+                        return l.lower_ctor(1u64, Vec.new<u32>().view_of(), meta.ty, span.line)
+                    }
+                    let inner_nash = match l.cp.nash_types.ty(l.cp.nash_types.resolve(meta.ty)) {
+                        .Fn { params, ret: _, failable: _ } if params.len() == 1u64 => l.cp.nash_types.arg(params, 0u64)
+                        _ => TY_NASH_DATA
+                    }
+                    let opt_nash = match l.cp.nash_types.ty(l.cp.nash_types.resolve(meta.ty)) {
+                        .Fn { params: _, ret, failable: _ } => ret
+                        _ => meta.ty
+                    }
+                    let vid = l.cp.push_var(l.fresh_name("__some_x"), l.canon_cty(inner_nash), inner_nash)
+                    let vx = l.mk_var(vid, span.line)
+                    let body = l.lower_ctor(0u64, [vx], opt_nash, span.line)
+                    let fn_cty = l.cp.core_types.mk_fn([l.cp.var_ty(vid)], l.cp.node_ty(body), false)
+                    let (off, n) = l.cp.push_kids([vid])
+                    return l.cp.push_node(CoreNode { kind: CK_LAM, ty: fn_cty, a: body, b: 0u32, c: 0u32, off, n, line: span.line })
+                }
+                .Ctor(_, tag) => {
+                    return l.lower_ctor(tag, Vec.new<u32>().view_of(), meta.ty, span.line)
+                }
+                _ => {}
+            }
+            if segs.len() == 1u64 {
+                for ci in 0..l.prog.modules[m].parsed.consts.len() {
+                    if l.prog.modules[m].parsed.consts[ci].name == segs[0] {
+                        let cval = l.prog.modules[m].parsed.consts[ci].value
+                        return l.lower_expr(cval)?
+                    }
+                }
+            }
+            l.mk_unit(span.line)
+        }
+
+        .Field { target, name: _, span } => {
+            match meta.target {
+                .ModuleConst(tmod, cidx) => return l.lower_const_in(tmod.to_u64(), cidx)?
+                .ModuleFn(tmod, fidx) => return l.lower_fn_ref(tmod.to_u64(), fidx, meta.ty, span.line)?
+                .Script(tmod, sidx) => {
+                    let sfid = l.ensure_script(tmod.to_u64(), sidx)?
+                    let p_ctys = Vec.with_capacity<u32>(l.cp.fns[sfid.to_u64()].params.len())
+                    for i in 0..l.cp.fns[sfid.to_u64()].params.len() { p_ctys.push(CTY_DATA) }
+                    let fcty = l.cp.core_types.mk_fn(p_ctys.view_of(), CTY_UNIT, true)
+                    return l.cp.push_node(CoreNode { kind: CK_FN_REF, ty: fcty, a: sfid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+                .StdlibFn(si) => return l.lower_stdlib_fn_ref(si, meta.ty, span.line)
+                _ => {}
+            }
+            let fidx = meta.field_idx
+            if fidx == NO_NODE {
+                fail diag_err(span, "nash::codegen::ice", "lowering: unresolved field access", "unresolved field access during Core lowering")
+            }
+            let t_node = l.lower_expr(target)?
+            let t_cty = l.cp.node_ty(t_node)
+            if t_cty == CTY_DATA {
+                let tnash = l.prog.modules[m].expr_meta[target.to_u64()].ty
+                let d_cty = l.data_slot_cty(tnash)
+                t_node = l.cp.push_node(CoreNode { kind: CK_DECODE, ty: d_cty, a: t_node, b: DK_TRUST_TYPED, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                t_cty = d_cty
+            }
+            match l.cp.core_types.ty(t_cty) {
+                .DataRepr(did, args) => {
+                    let ac = l.cp.core_types.args_vec(args)
+                    let fty = match l.cp.def_field_core_ty(did, ac.view_of(), 0u64, fidx.to_u64(), true) {
+                        .Some(t) => t
+                        .None => CTY_DATA
+                    }
+                    l.cp.push_node(CoreNode { kind: CK_PROJECT_DATA, ty: fty, a: t_node, b: fidx, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+                .Sop(did, args) => {
+                    let ac = l.cp.core_types.args_vec(args)
+                    let fty = match l.cp.def_field_core_ty(did, ac.view_of(), 0u64, fidx.to_u64(), false) {
+                        .Some(t) => t
+                        .None => l.canon_cty(meta.ty)
+                    }
+                    l.cp.push_node(CoreNode { kind: CK_PROJECT_SOP, ty: fty, a: t_node, b: fidx, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+                _ => {
+                    let fty = l.canon_cty(meta.ty)
+                    l.cp.push_node(CoreNode { kind: CK_PROJECT_SOP, ty: fty, a: t_node, b: fidx, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                }
+            }
+        }
+
+        .RecordLit { path: _, fields, span } => {
+            let owner_def = meta.owner_def
+            let fnames = Vec.with_capacity<str>(fields.len())
+            let fvals = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() {
+                fnames.push(fields[i].name.clone())
+                fvals.push(fields[i].value)
+            }
+            let def_names = l.cp.record_field_names(owner_def)
+            let ordered = Vec.with_capacity<u32>(def_names.len())
+            for di in 0..def_names.len() {
+                for fi in 0..fnames.len() {
+                    if fnames[fi] == def_names[di] {
+                        ordered.push(l.lower_expr(fvals[fi])?)
+                        break
+                    }
+                }
+            }
+            l.lower_ctor(0u64, ordered.view_of(), meta.ty, span.line)
+        }
+
+        .RecordUpdate { target, fields, span } => {
+            let owner_def = meta.owner_def
+            let fnames = Vec.with_capacity<str>(fields.len())
+            let fvals = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() {
+                fnames.push(fields[i].name.clone())
+                fvals.push(fields[i].value)
+            }
+            let def_names = l.cp.record_field_names(owner_def)
+            let t_node = l.lower_expr(target)?
+            let t_cty = l.cp.node_ty(t_node)
+            let upd_pairs = Vec.with_capacity<u32>(fnames.len() * 2u64)
+            let any_raw = l.cp.core_types.is_data_like(t_cty)
+            for fi in 0..fnames.len() {
+                let fidx = for di in 0..def_names.len() {
+                    if def_names[di] == fnames[fi] { break di.to_u32() }
+                } else { 0u32 }
+                let vn = l.lower_expr(fvals[fi])?
+                let v_nash = l.prog.modules[m].expr_meta[fvals[fi].to_u64()].ty
+                if l.is_non_canon_data(l.cp.node_ty(vn), v_nash) {
+                    any_raw = true
+                }
+                upd_pairs.push(fidx)
+                upd_pairs.push(vn)
+            }
+            let out_cty = if any_raw && l.can_be_data_repr(meta.ty) {
+                l.data_slot_cty(meta.ty)
+            } else {
+                l.canon_cty(meta.ty)
+            }
+            let (off, n) = l.cp.push_kids(upd_pairs.view_of())
+            l.cp.push_node(CoreNode { kind: CK_RECORD_UPDATE, ty: out_cty, a: t_node, b: owner_def, c: meta.ty, off, n, line: span.line })
+        }
+
+        .ListLit { elems, span } => {
+            let ecopy = Vec.with_capacity<u32>(elems.len())
+            for i in 0..elems.len() { ecopy.push(elems[i]) }
+            let elem_nash = match l.cp.nash_types.ty(l.cp.nash_types.underlying(meta.ty)) {
+                .List(e) => e
+                _ => TY_NASH_DATA
+            }
+            let enodes = Vec.with_capacity<u32>(ecopy.len())
+            let any_raw = false
+            for i in 0..ecopy.len() {
+                let en = l.lower_expr(ecopy[i])?
+                if l.is_non_canon_data(l.cp.node_ty(en), elem_nash) { any_raw = true }
+                enodes.push(en)
+            }
+            let as_data = is_data_elem_nash_ty(l.cp.nash_types, elem_nash) || (any_raw && l.can_be_data_repr(meta.ty))
+            let elem_canon = l.canon_cty(elem_nash)
+            let (list_cty, repr_u32) = if as_data {
+                (l.cp.core_types.mk_list(.DataElem, elem_canon), 1u32)
+            } else {
+                (l.cp.core_types.mk_list(.Native, elem_canon), 0u32)
+            }
+            let final_elems = Vec.with_capacity<u32>(enodes.len())
+            for i in 0..enodes.len() {
+                if as_data {
+                    final_elems.push(l.coerce_to_data_slot(enodes[i], elem_nash, span.line))
+                } else {
+                    final_elems.push(enodes[i])
+                }
+            }
+            let (off, n) = l.cp.push_kids(final_elems.view_of())
+            l.cp.push_node(CoreNode { kind: CK_LIST_LIT, ty: list_cty, a: repr_u32, b: 0u32, c: meta.ty, off, n, line: span.line })
+        }
+
+        .PairLit { fst, snd, span } => {
+            let fn_ = l.lower_expr(fst)?
+            let sn = l.lower_expr(snd)?
+            l.lower_ctor(0u64, [fn_, sn], meta.ty, span.line)
+        }
+
+        .Call { callee, args, span } => {
+            let acopy = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { acopy.push(args[i]) }
+            l.lower_call(callee, acopy.view_of(), meta.target, meta.ty, span)?
+        }
+
+        .Pipe { lhs, rhs, span } => {
+            match l.prog.modules[m].parsed.exprs[rhs.to_u64()] {
+                .Call { callee, args, span: _ } => {
+                    let acopy = Vec.with_capacity<u32>(args.len() + 1u64)
+                    let has_hole = false
+                    for i in 0..args.len() {
+                        match l.prog.modules[m].parsed.exprs[args[i].to_u64()] {
+                            .Hole { span: _ } => {
+                                has_hole = true
+                                acopy.push(lhs)
+                            }
+                            _ => acopy.push(args[i])
+                        }
+                    }
+                    if !has_hole { acopy.push(lhs) }
+                    let tgt = l.prog.modules[m].expr_meta[callee.to_u64()].target
+                    l.lower_call(callee, acopy.view_of(), tgt, meta.ty, span)?
+                }
+                _ => {
+                    let tgt = l.prog.modules[m].expr_meta[rhs.to_u64()].target
+                    l.lower_call(rhs, [lhs], tgt, meta.ty, span)?
+                }
+            }
+        }
+
+        .Index { target, index, guard, span } => {
+            let tty = l.prog.modules[m].expr_meta[target.to_u64()].ty
+            let tu = l.cp.nash_types.underlying(tty)
+            let raw_t = l.lower_expr(target)?
+            let raw_i = l.lower_expr(index)?
+            let i_node = l.expect_outer_cty(raw_i, CTY_INT, span.line)
+            let t_node = match l.cp.nash_types.ty(tu) {
+                .Bytes => l.expect_outer_cty(raw_t, CTY_BYTES, span.line)
+                .Array(e) => {
+                    let ce = l.canon_cty(e)
+                    let ar: ArrayRepr = if is_data_elem_nash_ty(l.cp.nash_types, e) { .DataElem } else { .Native }
+                    l.expect_outer_cty(raw_t, l.cp.core_types.mk_array(ar, ce), span.line)
+                }
+                .List(_) => {
+                    if l.cp.node_ty(raw_t) == CTY_DATA {
+                        l.emit_decode_outer_to(raw_t, l.outer_decoded_cty(tty), span.line)
+                    } else { raw_t }
+                }
+                _ => fail diag_err(span, "nash::codegen::unsupported_index", "codegen: unsupported index target", "unsupported index target")
+            }
+            let g_node = if guard != NO_NODE {
+                l.expect_outer_cty(l.lower_expr(guard)?, CTY_BOOL, span.line)
+            } else { NO_NODE }
+            let out_cty = match l.cp.core_types.ty(l.cp.node_ty(t_node)) {
+                .Bytes => CTY_INT
+                .Array(_, _) => l.cp.core_types.array_elem_ty(l.cp.node_ty(t_node))
+                .List(_, _) => l.cp.core_types.list_elem_ty(l.cp.node_ty(t_node))
+                _ => l.canon_cty(meta.ty)
+            }
+            let idx_node = l.cp.push_node(CoreNode { kind: CK_INDEX, ty: out_cty, a: t_node, b: i_node, c: g_node, off: tty, n: 0u32, line: span.line })
+            l.wrap_prof(idx_node, "query", l.prof_expr_short(expr_id, 0u32), 0u32, span.line)
+        }
+
+        .ValueIndex { target, policy, token, span } => {
+            let vt = l.expect_outer_cty(l.lower_expr(target)?, CTY_VALUE, span.line)
+            let pt = l.expect_outer_cty(l.lower_expr(policy)?, CTY_BYTES, span.line)
+            let kt = l.expect_outer_cty(l.lower_expr(token)?, CTY_BYTES, span.line)
+            l.cp.push_node(CoreNode { kind: CK_VALUE_INDEX, ty: CTY_INT, a: vt, b: pt, c: kt, off: 0u32, n: 0u32, line: span.line })
+        }
+
+        .Unary { op, operand, span } => {
+            let raw = l.lower_expr(operand)?
+            if op == .Neg {
+                let on = l.expect_outer_cty(raw, CTY_INT, span.line)
+                l.cp.push_node(CoreNode { kind: CK_UNARY, ty: CTY_INT, a: 0u32, b: on, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+            } else {
+                let on = l.expect_outer_cty(raw, CTY_BOOL, span.line)
+                l.cp.push_node(CoreNode { kind: CK_UNARY, ty: CTY_BOOL, a: 1u32, b: on, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+            }
+        }
+
+        .Binary { op, lhs, rhs, span } => {
+            let lty = l.prog.modules[m].expr_meta[lhs.to_u64()].ty
+            let rty = l.prog.modules[m].expr_meta[rhs.to_u64()].ty
+            let lu = l.cp.nash_types.underlying(lty)
+            let ru = l.cp.nash_types.underlying(rty)
+            let raw_l = l.lower_expr(lhs)?
+            let raw_r = l.lower_expr(rhs)?
+            let (ln, rn, out_cty) = match op {
+                .And | .Or => (
+                    l.expect_outer_cty(raw_l, CTY_BOOL, span.line),
+                    l.expect_outer_cty(raw_r, CTY_BOOL, span.line),
+                    CTY_BOOL,
+                )
+                .Eq | .Neq => (raw_l, raw_r, CTY_BOOL)
+                .In => {
+                    let r_dec = if l.cp.node_ty(raw_r) == CTY_DATA {
+                        l.emit_decode_outer_to(raw_r, l.outer_decoded_cty(rty), span.line)
+                    } else { raw_r }
+                    (raw_l, r_dec, CTY_BOOL)
+                }
+                .Add | .Sub => match l.cp.nash_types.ty(lu) {
+                    .Value => (
+                        l.expect_outer_cty(raw_l, CTY_VALUE, span.line),
+                        l.expect_outer_cty(raw_r, CTY_VALUE, span.line),
+                        CTY_VALUE,
+                    )
+                    _ => (
+                        l.expect_outer_cty(raw_l, CTY_INT, span.line),
+                        l.expect_outer_cty(raw_r, CTY_INT, span.line),
+                        CTY_INT,
+                    )
+                }
+                .Mul => match l.cp.nash_types.ty(ru) {
+                    .Value => (
+                        l.expect_outer_cty(raw_l, CTY_INT, span.line),
+                        l.expect_outer_cty(raw_r, CTY_VALUE, span.line),
+                        CTY_VALUE,
+                    )
+                    _ => (
+                        l.expect_outer_cty(raw_l, CTY_INT, span.line),
+                        l.expect_outer_cty(raw_r, CTY_INT, span.line),
+                        CTY_INT,
+                    )
+                }
+                .Quot | .Rem => (
+                    l.expect_outer_cty(raw_l, CTY_INT, span.line),
+                    l.expect_outer_cty(raw_r, CTY_INT, span.line),
+                    CTY_INT,
+                )
+                .Concat => match l.cp.nash_types.ty(lu) {
+                    .Bytes => (
+                        l.expect_outer_cty(raw_l, CTY_BYTES, span.line),
+                        l.expect_outer_cty(raw_r, CTY_BYTES, span.line),
+                        CTY_BYTES,
+                    )
+                    .String => (
+                        l.expect_outer_cty(raw_l, CTY_STRING, span.line),
+                        l.expect_outer_cty(raw_r, CTY_STRING, span.line),
+                        CTY_STRING,
+                    )
+                    .List(_) => {
+                        let ld = if l.cp.node_ty(raw_l) == CTY_DATA {
+                            l.emit_decode_outer_to(raw_l, l.outer_decoded_cty(lty), span.line)
+                        } else { raw_l }
+                        let rd = if l.cp.node_ty(raw_r) == CTY_DATA {
+                            l.emit_decode_outer_to(raw_r, l.outer_decoded_cty(rty), span.line)
+                        } else { raw_r }
+                        let j = l.cp.core_types.join(l.cp.node_ty(ld), l.cp.node_ty(rd))
+                        (ld, rd, j)
+                    }
+                    _ => fail diag_err(span, "nash::codegen::unsupported_concat", "codegen: unsupported `++` type", "`++` is only supported on `Bytes`, `String`, and `List<T>`")
+                }
+                .Lt | .LtEq | .Gt | .GtEq => match l.cp.nash_types.ty(lu) {
+                    .Value => {
+                        if op == .Lt || op == .Gt {
+                            fail diag_err(span, "nash::type::value_containment_op", "use `>=` or `<=` for Value containment", "strict `<` / `>` is not defined for `Value`").with_help("use `a >= b` or `a <= b` to test Plutus `Value` containment")
+                        }
+                        (
+                            l.expect_outer_cty(raw_l, CTY_VALUE, span.line),
+                            l.expect_outer_cty(raw_r, CTY_VALUE, span.line),
+                            CTY_BOOL,
+                        )
+                    }
+                    .Bytes => (
+                        l.expect_outer_cty(raw_l, CTY_BYTES, span.line),
+                        l.expect_outer_cty(raw_r, CTY_BYTES, span.line),
+                        CTY_BOOL,
+                    )
+                    _ => (
+                        l.expect_outer_cty(raw_l, CTY_INT, span.line),
+                        l.expect_outer_cty(raw_r, CTY_INT, span.line),
+                        CTY_BOOL,
+                    )
+                }
+            }
+            l.cp.push_node(CoreNode { kind: CK_BINARY, ty: out_cty, a: binop_to_u32(op), b: ln, c: rn, off: lty, n: 0u32, line: span.line })
+        }
+
+        .If { cond, then_br, else_br, span } => {
+            let cn = l.expect_outer_cty(l.lower_expr(cond)?, CTY_BOOL, span.line)
+            let tn = l.lower_expr(then_br)?
+            let en = l.lower_expr(else_br)?
+            let res_cty = l.cp.core_types.join(l.cp.node_ty(tn), l.cp.node_ty(en))
+            l.cp.push_node(CoreNode { kind: CK_IF, ty: res_cty, a: cn, b: tn, c: en, off: 0u32, n: 0u32, line: span.line })
+        }
+
+        .Match { scrut, arms, span } => {
+            let na = arms.len()
+            let apats = Vec.with_capacity<u32>(na)
+            let abodies = Vec.with_capacity<u32>(na)
+            for i in 0..na {
+                apats.push(arms[i].pat)
+                abodies.push(arms[i].body)
+            }
+            let s_nash = l.prog.modules[m].expr_meta[scrut.to_u64()].ty
+            let s_node = l.lower_expr(scrut)?
+            let s_cty = l.cp.node_ty(s_node)
+            // Decode scalar Data scrutinee (Int/Bool) for literal matches
+            let s_u = l.cp.nash_types.underlying(s_nash)
+            match l.cp.nash_types.ty(s_u) {
+                .Int | .Bool => {
+                    if s_cty == CTY_DATA {
+                        let d_cty = l.outer_decoded_cty(s_nash)
+                        s_node = l.emit_decode_outer_to(s_node, d_cty, span.line)
+                        s_cty = d_cty
+                    }
+                }
+                .Option(_) => {
+                    if s_cty == CTY_DATA {
+                        let d_cty = l.data_slot_cty(s_nash)
+                        s_node = l.cp.push_node(CoreNode { kind: CK_DECODE, ty: d_cty, a: s_node, b: DK_TRUST_TYPED, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                        s_cty = d_cty
+                    }
+                }
+                .Named(_, _) => {
+                    if s_cty == CTY_DATA {
+                        let d_cty = l.data_slot_cty(s_nash)
+                        s_node = l.cp.push_node(CoreNode { kind: CK_DECODE, ty: d_cty, a: s_node, b: DK_TRUST_TYPED, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+                        s_cty = d_cty
+                    }
+                }
+                _ => {}
+            }
+            let c_arms = Vec.with_capacity<CoreArm>(na)
+            let out_cty: u32 = NO_NODE
+            for i in 0..na {
+                let saved_len = l.scope.len()
+                let bound = Vec.new<LowerBinding>()
+                let cpat = l.lower_pat(apats[i], s_cty, s_nash, mut bound)
+                for k in 0..bound.len() {
+                    l.scope.push(LowerBinding { name: bound[k].name.clone(), var_id: bound[k].var_id, ty: bound[k].ty, nash_ty: bound[k].nash_ty })
+                }
+                let bn = l.lower_expr(abodies[i])?
+                l.scope.truncate(saved_len)
+                let bty = l.cp.node_ty(bn)
+                let is_fail = l.cp.nodes.view_of().kind[bn.to_u64()] == CK_FAIL
+                if !is_fail {
+                    out_cty = if out_cty == NO_NODE { bty } else { l.cp.core_types.join(out_cty, bty) }
+                }
+                c_arms.push(CoreArm { pat: cpat, body: bn })
+            }
+            if out_cty == NO_NODE { out_cty = l.canon_cty(meta.ty) }
+            let (off, n) = l.cp.push_arms(c_arms.view_of())
+            let eid = l.cp.intern_str("line ${std.text.show(span.line)}: non-exhaustive match")
+            l.cp.push_node(CoreNode { kind: CK_MATCH, ty: out_cty, a: s_node, b: eid, c: s_nash, off, n, line: span.line })
+        }
+
+        .Lambda { params, body, span } => {
+            let np = params.len()
+            let pnames = Vec.with_capacity<str>(np)
+            for i in 0..np { pnames.push(params[i].name.clone()) }
+            let (ptys_nash, failable) = match l.cp.nash_types.ty(l.cp.nash_types.resolve(meta.ty)) {
+                .Fn { params: fp, ret: _, failable } => (l.cp.nash_types.args_vec(fp), failable)
+                _ => (Vec.new<u32>(), false)
+            }
+            let saved_len = l.scope.len()
+            let pvids = Vec.with_capacity<u32>(np)
+            let pctys = Vec.with_capacity<u32>(np)
+            for i in 0..np {
+                let p_nash = if i < ptys_nash.len() { ptys_nash[i] } else { TY_NASH_DATA }
+                let p_cty = l.canon_cty(p_nash)
+                let vid = l.push_bind(pnames[i], p_cty, p_nash)
+                pvids.push(vid)
+                pctys.push(p_cty)
+            }
+            let b_node = l.lower_expr(body)?
+            l.scope.truncate(saved_len)
+            let b_cty = l.cp.node_ty(b_node)
+            let fn_cty = l.cp.core_types.mk_fn(pctys.view_of(), b_cty, failable)
+            let (off, n) = l.cp.push_kids(pvids.view_of())
+            l.cp.push_node(CoreNode { kind: CK_LAM, ty: fn_cty, a: b_node, b: if failable { 1u32 } else { 0u32 }, c: 0u32, off, n, line: span.line })
+        }
+
+        .Block { stmts, span: _ } => {
+            let scopy = Vec.with_capacity<u32>(stmts.len())
+            for i in 0..stmts.len() { scopy.push(stmts[i]) }
+            l.lower_stmt_chain(scopy.view_of(), 0u64)?
+        }
+
+        .Fallback { lhs, rhs, span } => {
+            let ln = l.lower_expr(lhs)?
+            let rn = l.lower_expr(rhs)?
+            let out_cty = l.cp.core_types.join(l.cp.node_ty(ln), l.cp.node_ty(rn))
+            l.cp.push_node(CoreNode { kind: CK_FALLBACK, ty: out_cty, a: ln, b: rn, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+        }
+
+        .Query { kind, var_name, acc_name, init_expr, source, by_index, predicate, body_expr, span } => {
+            let src_nash = l.prog.modules[m].expr_meta[source.to_u64()].ty
+            let elem_nash = match l.cp.nash_types.ty(l.cp.nash_types.underlying(src_nash)) {
+                .List(e) => e
+                _ => meta.ty
+            }
+            let raw_src = l.lower_expr(source)?
+            let src_node = if l.cp.node_ty(raw_src) == CTY_DATA {
+                l.emit_decode_outer_to(raw_src, l.outer_decoded_cty(src_nash), span.line)
+            } else { raw_src }
+            let elem_cty = l.cp.core_types.list_elem_ty(l.cp.node_ty(src_node))
+            let by_node = if by_index != NO_NODE {
+                l.expect_outer_cty(l.lower_expr(by_index)?, CTY_INT, span.line)
+            } else { NO_NODE }
+            let init_node = if init_expr != NO_NODE {
+                l.lower_expr(init_expr)?
+            } else { NO_NODE }
+
+            let saved_len = l.scope.len()
+            let acc_vid: u32 = NO_NODE
+            let acc_cty: u32 = CTY_INT
+            if kind == .Fold && init_node != NO_NODE {
+                acc_cty = l.cp.node_ty(init_node)
+                acc_vid = l.push_bind(acc_name.clone(), acc_cty, meta.ty)
+            }
+            let elem_vid = l.push_bind(var_name.clone(), elem_cty, elem_nash)
+            let pred_node = if predicate != NO_NODE {
+                l.expect_outer_cty(l.lower_expr(predicate)?, CTY_BOOL, span.line)
+            } else { NO_NODE }
+            let body_node = if body_expr != NO_NODE {
+                let raw_b = l.lower_expr(body_expr)?
+                if kind == .Sum { l.expect_outer_cty(raw_b, CTY_INT, span.line) } else { raw_b }
+            } else { NO_NODE }
+            l.scope.truncate(saved_len)
+
+            let out_cty = match kind {
+                .Some | .Only => elem_cty
+                .All | .None => CTY_UNIT
+                .Sum | .Count => CTY_INT
+                .Fold => {
+                    let bty = if body_node != NO_NODE { l.cp.node_ty(body_node) } else { acc_cty }
+                    let jty = l.cp.core_types.join(acc_cty, bty)
+                    if acc_vid != NO_NODE { l.cp.set_var_ty(acc_vid, jty) }
+                    jty
+                }
+            }
+            let lbl_id = if l.prof_on {
+                l.cp.intern_str(lower_prof_sanitize(l.prof_expr_short(expr_id, 0u32)))
+            } else { NO_NODE }
+            let qi = l.cp.queries.len().to_u32()
+            l.cp.queries.push(CoreQuery {
+                kind,
+                elem_var: elem_vid,
+                acc_var: acc_vid,
+                init_expr: init_node,
+                source: src_node,
+                by_index: by_node,
+                predicate: pred_node,
+                body_expr: body_node,
+                elem_nash_ty: elem_nash,
+                src_nash_ty: src_nash,
+                hoisted_arr_var: NO_NODE,
+                hoisted_len_var: NO_NODE,
+                line: span.line,
+                prof_label_id: lbl_id,
+                fused: false,
+                q2_kind: .Count,
+                q2_var: NO_NODE,
+                q2_pred: NO_NODE,
+                q2_body: NO_NODE,
+                cont_var_a: NO_NODE,
+                cont_var_b: NO_NODE,
+                cont_body: NO_NODE,
+                fail_none_id: l.cp.intern_str("line ${std.text.show(span.line)}: `only` matched zero elements"),
+                fail_dup_id: l.cp.intern_str("line ${std.text.show(span.line)}: `only` matched more than once"),
+            })
+            let qnode = l.cp.push_node(CoreNode { kind: CK_QUERY, ty: out_cty, a: qi, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: span.line })
+            l.wrap_prof(qnode, "query", l.prof_expr_short(expr_id, 0u32), 0u32, span.line)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry Points: `lower_script`, `lower_test`, `lower_fuzz`
+// ---------------------------------------------------------------------------
+
+priv fn CoreSession.begin_lower(mut s: CoreSession, opts: CodegenOpts, mod_idx: u64, fuzz_mode: bool) -> Lowerer {
+    let ntypes = std.mem.replace(mut s.prog.types, TypeArena.new())
+    let stds = Vec.with_capacity<StdFnSpec>(s.prog.stdlib.len())
+    for i in 0..s.prog.stdlib.len() {
+        stds.push(StdFnSpec {
+            module: s.prog.stdlib[i].module.clone(),
+            name: s.prog.stdlib[i].name.clone(),
+            param_codes: s.prog.stdlib[i].param_codes.clone(),
+            ret_code: s.prog.stdlib[i].ret_code.clone(),
+            failable: s.prog.stdlib[i].failable,
+            lower: s.prog.stdlib[i].lower,
+        })
+    }
+    let cp = CoreProgram.new(move ntypes, move stds)
+    let p = std.mem.replace(mut s.prog, CheckedProgram {
+        modules: Vec.new<CheckedModule>(),
+        types: TypeArena.new(),
+        stdlib: Vec.new<StdFnSpec>(),
+    })
+    Lowerer {
+        prog: move p,
+        opts,
+        cp: move cp,
+        mod_idx,
+        scope: Vec.with_capacity<LowerBinding>(32),
+        scope_base: 0u64,
+        mono_cache: Map.new<str, u32>(),
+        script_cache: Map.new<u64, u32>(),
+        fuzz_mode,
+        prof_on: opts.profile_constraints,
+        tmp_seq: 0u32,
+    }
+}
+
+priv fn CoreSession.end_lower(mut s: CoreSession, move l: Lowerer) -> CoreProgram {
+    s.prog = move l.prog
+    move l.cp
+}
+
+priv fn CoreSession.restore_types(mut s: CoreSession, move ntypes: TypeArena) {
+    s.prog.types = move ntypes
+}
+
+/// Lower a `script` declaration `(tmod, script_idx)` into a self-contained monomorphic `CoreProgram`.
+pub fn CoreSession.lower_script(mut s: CoreSession, tmod: u64, script_idx: u32, opts: CodegenOpts) -> CoreProgram fails { CompileError } {
+    let l = s.begin_lower(opts, tmod, s.fuzz_mode)
+    let fid = l.ensure_script(tmod, script_idx) catch {
+        e => {
+            let cp = s.end_lower(move l)
+            s.restore_types(move cp.nash_types)
+            fail e
+        }
+    }
+    l.cp.entry_fn = fid
+    s.end_lower(move l)
+}
+
+/// Lower a `test` declaration `(m, ti)` into a self-contained monomorphic `CoreProgram`.
+pub fn CoreSession.lower_test(mut s: CoreSession, m: u64, ti: u64, opts: CodegenOpts) -> CoreProgram fails { CompileError } {
+    let l = s.begin_lower(opts, m, false)
+    let tname = l.prog.modules[m].parsed.tests[ti].name.clone()
+    let body_id = l.prog.modules[m].parsed.tests[ti].body
+    let line = l.prog.modules[m].parsed.tests[ti].span.line
+    let body_node = l.lower_expr(body_id) catch {
+        e => {
+            let cp = s.end_lower(move l)
+            s.restore_types(move cp.nash_types)
+            fail e
+        }
+    }
+    let body_ty = l.cp.node_ty(body_node)
+    let fid = l.cp.fns.len().to_u32()
+    let nid = l.cp.intern_str(tname)
+    l.cp.fns.push(CoreFn {
+        id: fid,
+        name_id: nid,
+        params: Vec.new<u32>(),
+        ret_ty: body_ty,
+        failable: true,
+        is_recursive: false,
+        is_script: false,
+        is_fuzz: false,
+        body: body_node,
+        src_mod: m.to_u32(),
+        src_fn: ti.to_u32(),
+        ret_nash_ty: TY_NASH_UNIT,
+        line,
+        n_script_params: 0u32,
+        param_nash_tys: Vec.new<u32>(),
+    })
+    l.cp.entry_fn = fid
+    s.end_lower(move l)
+}
+
+/// Lower a `fuzz` declaration `(m, fi)` into `(param_names, param_nash_tys, CoreProgram)`.
+pub fn CoreSession.lower_fuzz(mut s: CoreSession, m: u64, fi: u64, opts: CodegenOpts) -> (Vec<str>, Vec<u32>, CoreProgram) fails { CompileError } {
+    let l = s.begin_lower(opts, m, true)
+    let fname = l.prog.modules[m].parsed.fuzzes[fi].name.clone()
+    let body_id = l.prog.modules[m].parsed.fuzzes[fi].body
+    let line = l.prog.modules[m].parsed.fuzzes[fi].span.line
+    let np = l.prog.modules[m].parsed.fuzzes[fi].params.len()
+    let pnames = Vec.with_capacity<str>(np)
+    let p_nash = Vec.with_capacity<u32>(np)
+    let pvids = Vec.with_capacity<u32>(np)
+    for pi in 0..np {
+        let pn = l.prog.modules[m].parsed.fuzzes[fi].params[pi].name.clone()
+        let pt = l.prog.modules[m].fuzz_param_tys.get(fi, pi)
+        let pct = l.data_slot_cty(pt)
+        let vid = l.push_bind(pn, pct, pt)
+        pnames.push(pn)
+        p_nash.push(pt)
+        pvids.push(vid)
+    }
+    let body_node = l.lower_expr(body_id) catch {
+        e => {
+            let cp = s.end_lower(move l)
+            s.restore_types(move cp.nash_types)
+            fail e
+        }
+    }
+    let body_ty = l.cp.node_ty(body_node)
+    let fid = l.cp.fns.len().to_u32()
+    let nid = l.cp.intern_str(fname)
+    let p_nash_copy = Vec.with_capacity<u32>(np)
+    for pi in 0..np { p_nash_copy.push(p_nash[pi]) }
+    l.cp.fns.push(CoreFn {
+        id: fid,
+        name_id: nid,
+        params: pvids,
+        ret_ty: body_ty,
+        failable: true,
+        is_recursive: false,
+        is_script: false,
+        is_fuzz: true,
+        body: body_node,
+        src_mod: m.to_u32(),
+        src_fn: fi.to_u32(),
+        ret_nash_ty: TY_NASH_UNIT,
+        line,
+        n_script_params: 0u32,
+        param_nash_tys: p_nash_copy,
+    })
+    l.cp.entry_fn = fid
+    let cp = s.end_lower(move l)
+    (pnames, p_nash, cp)
+}

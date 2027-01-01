@@ -1,0 +1,2742 @@
+namespace nash
+
+// ---------------------------------------------------------------------------
+// Core IR Optimizer & Sound Representation Analysis (`core_opt.blood`)
+//
+// Pass order:
+//   1. `pass_inline_and_ho_spec`  — beta-reduction + small/HO function inlining
+//   2. `pass_repr_analysis`       — whole-program `Sop <= Data` fixed-point + materialization
+//   3. `pass_fuse_queries`        — horizontal `only + sum/count` query fusion
+//   4. `pass_assert_shortcuts`    — short-circuit `assert A and B` & `assert some ... by idx`
+//   5. `pass_hoist_lists`         — cost-driven `listToArray` / bare `unListData` hoisting
+//   6. `pass_cleanup`             — `Encode(Decode(x))` / `Encode(MakeSop)` cancellations
+// ---------------------------------------------------------------------------
+
+/// Optimize a lowered monomorphic `CoreProgram` in place before `verify_core` and UPLC emission.
+pub fn optimize_core(mut cp: CoreProgram, opts: CodegenOpts, cm: uplc.CostModel) {
+    pass_inline_and_ho_spec(mut cp, opts)
+    pass_repr_analysis(mut cp)
+    if !opts.profile_constraints {
+        pass_fuse_queries(mut cp)
+    }
+    pass_assert_shortcuts(mut cp)
+    if opts.enable_egraph {
+        pass_hoist_lists(mut cp, opts, cm)
+    }
+    pass_cleanup(mut cp)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Beta-Reduction, Small-Function Inlining, & HO Specialization
+// ---------------------------------------------------------------------------
+
+priv fn core_node_size(cp: CoreProgram, nid: u32, budget: u32) -> u32 {
+    if nid == NO_NODE || budget == 0u32 {
+        return 0u32
+    }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let sz: u32 = 1u32
+    if kind == CK_UNIT || kind == CK_BOOL || kind == CK_INT || kind == CK_BYTES || kind == CK_STR || kind == CK_VAR || kind == CK_FN_REF || kind == CK_STDLIB_REF || kind == CK_SCRIPT_BYTES || kind == CK_FAIL {
+        return 1u32
+    }
+    if kind == CK_LET {
+        return 1u32 + core_node_size(cp, b, budget - 1u32) + core_node_size(cp, c, budget - 1u32)
+    }
+    if kind == CK_LET_PAT {
+        return 1u32 + core_node_size(cp, a, budget - 1u32) + core_node_size(cp, c, budget - 1u32)
+    }
+    if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN {
+        return 1u32 + core_node_size(cp, a, budget - 1u32)
+    }
+    if kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        return 1u32 + core_node_size(cp, a, budget - 1u32)
+    }
+    if kind == CK_UNARY {
+        return 1u32 + core_node_size(cp, b, budget - 1u32)
+    }
+    if kind == CK_FALLBACK || kind == CK_SEQ {
+        return 1u32 + core_node_size(cp, a, budget - 1u32) + core_node_size(cp, b, budget - 1u32)
+    }
+    if kind == CK_IF || kind == CK_BINARY || kind == CK_VALUE_INDEX || kind == CK_INDEX || kind == CK_INDEX_HOISTED || kind == CK_HOIST_ARRAY {
+        let s1 = if kind == CK_BINARY { b } else { a }
+        let s2 = if kind == CK_BINARY { c } else { b }
+        let s3 = if kind == CK_BINARY { NO_NODE } else { c }
+        return 1u32 + core_node_size(cp, s1, budget - 1u32) + core_node_size(cp, s2, budget - 1u32) + core_node_size(cp, s3, budget - 1u32)
+    }
+    if kind == CK_ASSERT || kind == CK_ASSUME {
+        return 1u32 + core_node_size(cp, a, budget - 1u32) + core_node_size(cp, c, budget - 1u32)
+    }
+    if kind == CK_CALL || kind == CK_CALL_FN || kind == CK_STDLIB || kind == CK_SCRIPT_CALL || kind == CK_CTOR || kind == CK_LIST_LIT {
+        if kind == CK_CALL { sz += core_node_size(cp, a, budget - 1u32) }
+        for k in 0..n.to_u64() {
+            if sz >= budget { return budget }
+            sz += core_node_size(cp, cp.kids[off.to_u64() + k], budget - sz)
+        }
+        return sz
+    }
+    if kind == CK_RECORD_UPDATE {
+        sz += core_node_size(cp, a, budget - 1u32)
+        let k: u64 = 0u64
+        while k + 1u64 < n.to_u64() && sz < budget {
+            sz += core_node_size(cp, cp.kids[off.to_u64() + k + 1u64], budget - sz)
+            k += 2u64
+        }
+        return sz
+    }
+    if kind == CK_MATCH {
+        sz += core_node_size(cp, a, budget - 1u32)
+        for k in 0..n.to_u64() {
+            if sz >= budget { return budget }
+            sz += core_node_size(cp, cp.arms.view_of().body[off.to_u64() + k], budget - sz)
+        }
+        return sz
+    }
+    if kind == CK_QUERY || kind == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        let qs = cp.queries[qi].source
+        let qp = cp.queries[qi].predicate
+        let qb = cp.queries[qi].body_expr
+        let qinit = cp.queries[qi].init_expr
+        let qby = cp.queries[qi].by_index
+        sz += core_node_size(cp, qs, budget) + core_node_size(cp, qp, budget) + core_node_size(cp, qb, budget)
+        sz += core_node_size(cp, qinit, budget) + core_node_size(cp, qby, budget)
+        if cp.queries[qi].fused {
+            sz += core_node_size(cp, cp.queries[qi].q2_pred, budget) + core_node_size(cp, cp.queries[qi].q2_body, budget) + core_node_size(cp, cp.queries[qi].cont_body, budget)
+        }
+        if kind == CK_ASSERT_SOME_BY_IDX {
+            sz += core_node_size(cp, c, budget)
+        }
+        return sz
+    }
+    sz
+}
+
+priv fn clone_var_fresh(mut cp: CoreProgram, vid: u32, mut vmap: Map<u32, u32>) -> u32 {
+    if vid == NO_NODE { return NO_NODE }
+    let vv = cp.vars.view_of()
+    let name_id = vv.name_id[vid.to_u64()]
+    let ty = vv.ty[vid.to_u64()]
+    let nty = vv.nash_ty[vid.to_u64()]
+    let new_vid = cp.vars.len().to_u32()
+    cp.vars.push(CoreVar { name_id, ty, nash_ty: nty })
+    vmap.insert(vid, new_vid)
+    new_vid
+}
+
+priv fn clone_pat_fresh(mut cp: CoreProgram, pat_id: u32, mut vmap: Map<u32, u32>) -> u32 {
+    if pat_id == NO_NODE { return NO_NODE }
+    let pv = cp.pats.view_of()
+    let i = pat_id.to_u64()
+    let pk = pv.kind[i]
+    let pty = pv.ty[i]
+    let pnty = pv.nash_ty[i]
+    let pa = pv.a[i]
+    let pb = pv.b[i]
+    let poff = pv.off[i]
+    let pn = pv.n[i]
+    if pk == CP_BIND {
+        let nv = clone_var_fresh(mut cp, pa, mut vmap)
+        return cp.push_pat(CorePat { kind: pk, ty: pty, nash_ty: pnty, a: nv, b: pb, off: 0u32, n: 0u32 })
+    }
+    if pk == CP_PAIR {
+        let nf = clone_pat_fresh(mut cp, pa, mut vmap)
+        let ns = clone_pat_fresh(mut cp, pb, mut vmap)
+        return cp.push_pat(CorePat { kind: pk, ty: pty, nash_ty: pnty, a: nf, b: ns, off: 0u32, n: 0u32 })
+    }
+    if pk == CP_LIST {
+        let kids = cp.kids_vec(poff, pn)
+        let nkids = Vec.with_capacity<u32>(kids.len())
+        for k in 0..kids.len() { nkids.push(clone_pat_fresh(mut cp, kids[k], mut vmap)) }
+        let nt = clone_pat_fresh(mut cp, pa, mut vmap)
+        let (no, nn) = cp.push_kids(nkids.view_of())
+        return cp.push_pat(CorePat { kind: pk, ty: pty, nash_ty: pnty, a: nt, b: pb, off: no, n: nn })
+    }
+    if pk == CP_CTOR {
+        let kids = cp.kids_vec(poff, pn)
+        let nkids = Vec.with_capacity<u32>(kids.len())
+        for k in 0..kids.len() { nkids.push(clone_pat_fresh(mut cp, kids[k], mut vmap)) }
+        let (no, nn) = cp.push_kids(nkids.view_of())
+        return cp.push_pat(CorePat { kind: pk, ty: pty, nash_ty: pnty, a: pa, b: pb, off: no, n: nn })
+    }
+    cp.push_pat(CorePat { kind: pk, ty: pty, nash_ty: pnty, a: pa, b: pb, off: 0u32, n: 0u32 })
+}
+
+priv fn clone_node_fresh(
+    mut cp: CoreProgram,
+    nid: u32,
+    mut vmap: Map<u32, u32>,
+    subst_nodes: Map<u32, u32>,
+) -> u32 {
+    if nid == NO_NODE { return NO_NODE }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_VAR {
+        match subst_nodes.get_cloned(a) {
+            .Some(rep) => return clone_node_fresh(mut cp, rep, mut vmap, Map.new<u32, u32>())
+            .None => {}
+        }
+        let na = match vmap.get_cloned(a) {
+            .Some(mv) => mv
+            .None => a
+        }
+        return cp.push_node(CoreNode { kind, ty, a: na, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+    }
+    if kind == CK_UNIT || kind == CK_BOOL || kind == CK_INT || kind == CK_BYTES || kind == CK_STR || kind == CK_FN_REF || kind == CK_STDLIB_REF || kind == CK_SCRIPT_BYTES || kind == CK_FAIL {
+        return cp.push_node(CoreNode { kind, ty, a, b, c, off, n, line })
+    }
+    if kind == CK_LET {
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        let nvid = clone_var_fresh(mut cp, a, mut vmap)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: nvid, b: nb, c: nc, off, n, line })
+    }
+    if kind == CK_LET_PAT {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let npat = clone_pat_fresh(mut cp, off, mut vmap)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c: nc, off: npat, n, line })
+    }
+    if kind == CK_LAM {
+        let pvs = cp.kids_vec(off, n)
+        let npvs = Vec.with_capacity<u32>(pvs.len())
+        for k in 0..pvs.len() { npvs.push(clone_var_fresh(mut cp, pvs[k], mut vmap)) }
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let (no, nn) = cp.push_kids(npvs.view_of())
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c, off: no, n: nn, line })
+    }
+    if kind == CK_CALL {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let args = cp.kids_vec(off, n)
+        let nargs = Vec.with_capacity<u32>(args.len())
+        for k in 0..args.len() { nargs.push(clone_node_fresh(mut cp, args[k], mut vmap, subst_nodes)) }
+        let (no, nn) = cp.push_kids(nargs.view_of())
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c, off: no, n: nn, line })
+    }
+    if kind == CK_CALL_FN || kind == CK_STDLIB || kind == CK_SCRIPT_CALL || kind == CK_CTOR || kind == CK_LIST_LIT {
+        let kids = cp.kids_vec(off, n)
+        let nkids = Vec.with_capacity<u32>(kids.len())
+        for k in 0..kids.len() { nkids.push(clone_node_fresh(mut cp, kids[k], mut vmap, subst_nodes)) }
+        let (no, nn) = cp.push_kids(nkids.view_of())
+        return cp.push_node(CoreNode { kind, ty, a, b, c, off: no, n: nn, line })
+    }
+    if kind == CK_RECORD_UPDATE {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let pairs = cp.kids_vec(off, n)
+        let npairs = Vec.with_capacity<u32>(pairs.len())
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            npairs.push(pairs[k])
+            npairs.push(clone_node_fresh(mut cp, pairs[k + 1u64], mut vmap, subst_nodes))
+            k += 2u64
+        }
+        let (no, nn) = cp.push_kids(npairs.view_of())
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c, off: no, n: nn, line })
+    }
+    if kind == CK_MATCH {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let narms = Vec.with_capacity<CoreArm>(n.to_u64())
+        for k in 0..n.to_u64() {
+            let pat0 = cp.arms.view_of().pat[off.to_u64() + k]
+            let body0 = cp.arms.view_of().body[off.to_u64() + k]
+            let npat = clone_pat_fresh(mut cp, pat0, mut vmap)
+            let nbody = clone_node_fresh(mut cp, body0, mut vmap, subst_nodes)
+            narms.push(CoreArm { pat: npat, body: nbody })
+        }
+        let (no, nn) = cp.push_arms(narms.view_of())
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c, off: no, n: nn, line })
+    }
+    if kind == CK_QUERY || kind == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        let q_kind = cp.queries[qi].kind
+        let q_src = clone_node_fresh(mut cp, cp.queries[qi].source, mut vmap, subst_nodes)
+        let q_by = clone_node_fresh(mut cp, cp.queries[qi].by_index, mut vmap, subst_nodes)
+        let q_init = clone_node_fresh(mut cp, cp.queries[qi].init_expr, mut vmap, subst_nodes)
+        let q_acc = clone_var_fresh(mut cp, cp.queries[qi].acc_var, mut vmap)
+        let q_el = clone_var_fresh(mut cp, cp.queries[qi].elem_var, mut vmap)
+        let q_pred = clone_node_fresh(mut cp, cp.queries[qi].predicate, mut vmap, subst_nodes)
+        let q_body = clone_node_fresh(mut cp, cp.queries[qi].body_expr, mut vmap, subst_nodes)
+        let q_elem_nt = cp.queries[qi].elem_nash_ty
+        let q_src_nt = cp.queries[qi].src_nash_ty
+        let q_harr = match vmap.get_cloned(cp.queries[qi].hoisted_arr_var) { .Some(mv) => mv, .None => cp.queries[qi].hoisted_arr_var }
+        let q_hlen = match vmap.get_cloned(cp.queries[qi].hoisted_len_var) { .Some(mv) => mv, .None => cp.queries[qi].hoisted_len_var }
+        let q_line = cp.queries[qi].line
+        let q_lbl = cp.queries[qi].prof_label_id
+        let q_fused = cp.queries[qi].fused
+        let q2_kind = cp.queries[qi].q2_kind
+        let q2_v = if q_fused { clone_var_fresh(mut cp, cp.queries[qi].q2_var, mut vmap) } else { NO_NODE }
+        let q2_p = if q_fused { clone_node_fresh(mut cp, cp.queries[qi].q2_pred, mut vmap, subst_nodes) } else { NO_NODE }
+        let q2_b = if q_fused { clone_node_fresh(mut cp, cp.queries[qi].q2_body, mut vmap, subst_nodes) } else { NO_NODE }
+        let ca = if q_fused { clone_var_fresh(mut cp, cp.queries[qi].cont_var_a, mut vmap) } else { NO_NODE }
+        let cb = if q_fused { clone_var_fresh(mut cp, cp.queries[qi].cont_var_b, mut vmap) } else { NO_NODE }
+        let cbody = if q_fused { clone_node_fresh(mut cp, cp.queries[qi].cont_body, mut vmap, subst_nodes) } else { NO_NODE }
+        let fn_id = cp.queries[qi].fail_none_id
+        let fd_id = cp.queries[qi].fail_dup_id
+        let nqi = cp.queries.len().to_u32()
+        cp.queries.push(CoreQuery {
+            kind: q_kind,
+            elem_var: q_el,
+            acc_var: q_acc,
+            init_expr: q_init,
+            source: q_src,
+            by_index: q_by,
+            predicate: q_pred,
+            body_expr: q_body,
+            elem_nash_ty: q_elem_nt,
+            src_nash_ty: q_src_nt,
+            hoisted_arr_var: q_harr,
+            hoisted_len_var: q_hlen,
+            line: q_line,
+            prof_label_id: q_lbl,
+            fused: q_fused,
+            q2_kind,
+            q2_var: q2_v,
+            q2_pred: q2_p,
+            q2_body: q2_b,
+            cont_var_a: ca,
+            cont_var_b: cb,
+            cont_body: cbody,
+            fail_none_id: fn_id,
+            fail_dup_id: fd_id,
+        })
+        let nc = if kind == CK_ASSERT_SOME_BY_IDX { clone_node_fresh(mut cp, c, mut vmap, subst_nodes) } else { NO_NODE }
+        return cp.push_node(CoreNode { kind, ty, a: nqi, b, c: nc, off: 0u32, n: 0u32, line })
+    }
+    if kind == CK_HOIST_ARRAY {
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        let na = clone_var_fresh(mut cp, a, mut vmap)
+        let noff = if off != NO_NODE { clone_var_fresh(mut cp, off, mut vmap) } else { NO_NODE }
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b: nb, c: nc, off: noff, n, line })
+    }
+    if kind == CK_INDEX_HOISTED {
+        let na = match vmap.get_cloned(a) { .Some(mv) => mv, .None => a }
+        let noff = match vmap.get_cloned(off) { .Some(mv) => mv, .None => off }
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b: nb, c: nc, off: noff, n, line })
+    }
+    // Simple 1/2/3-child nodes
+    if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c, off, n, line })
+    }
+    if kind == CK_UNARY {
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a, b: nb, c, off, n, line })
+    }
+    if kind == CK_BINARY {
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a, b: nb, c: nc, off, n, line })
+    }
+    if kind == CK_FALLBACK || kind == CK_SEQ {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b: nb, c, off, n, line })
+    }
+    if kind == CK_ASSERT || kind == CK_ASSUME {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b, c: nc, off, n, line })
+    }
+    if kind == CK_IF || kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        let na = clone_node_fresh(mut cp, a, mut vmap, subst_nodes)
+        let nb = clone_node_fresh(mut cp, b, mut vmap, subst_nodes)
+        let nc = clone_node_fresh(mut cp, c, mut vmap, subst_nodes)
+        return cp.push_node(CoreNode { kind, ty, a: na, b: nb, c: nc, off, n, line })
+    }
+    cp.push_node(CoreNode { kind, ty, a, b, c, off, n, line })
+}
+
+priv fn is_subst_trivial(cp: CoreProgram, nid: u32) -> bool {
+    let k = cp.nodes.view_of().kind[nid.to_u64()]
+    k == CK_VAR || k == CK_LAM || k == CK_FN_REF || k == CK_STDLIB_REF || k == CK_INT || k == CK_BOOL || k == CK_UNIT
+}
+
+priv fn inline_wrap_lets(mut cp: CoreProgram, pvars: [u32], args: [u32], body: u32, line: u32) -> u32 {
+    let vmap = Map.new<u32, u32>()
+    let subst = Map.new<u32, u32>()
+    let let_vids = Vec.new<u32>()
+    let let_vals = Vec.new<u32>()
+    for i in 0..pvars.len() {
+        if i < args.len() {
+            if is_subst_trivial(cp, args[i]) {
+                subst.insert(pvars[i], args[i])
+            } else {
+                let nvid = clone_var_fresh(mut cp, pvars[i], mut vmap)
+                let_vids.push(nvid)
+                let_vals.push(args[i])
+            }
+        }
+    }
+    let cur = clone_node_fresh(mut cp, body, mut vmap, subst)
+    let i = let_vids.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cty = cp.node_ty(cur)
+        cur = cp.push_node(CoreNode { kind: CK_LET, ty: cty, a: let_vids[i], b: let_vals[i], c: cur, off: 0u32, n: 0u32, line })
+    }
+    cur
+}
+
+priv fn inline_node(mut cp: CoreProgram, nid: u32, depth: u32, fn_sizes: [u32], small_thresh: u32, mut changed: bool) -> u32 {
+    if nid == NO_NODE || depth > 4u32 { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_CALL_FN {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            args[k] = inline_node(mut cp, args[k], depth, fn_sizes, small_thresh, mut changed)
+        }
+        let (no, nn) = cp.push_kids(args.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+
+        let fi = a.to_u64()
+        if fi < cp.fns.len() && !cp.fns[fi].is_recursive && !cp.fns[fi].is_script && !cp.fns[fi].is_fuzz {
+            let has_ho_arg = for k in 0..args.len() {
+                let ak = cp.nodes.view_of().kind[args[k].to_u64()]
+                if ak == CK_LAM || ak == CK_FN_REF || ak == CK_STDLIB_REF { break true }
+            } else { false }
+            let sz = fn_sizes[fi]
+            if (has_ho_arg && sz <= 64u32) || sz <= small_thresh {
+                let pvs = Vec.with_capacity<u32>(cp.fns[fi].params.len())
+                for k in 0..cp.fns[fi].params.len() { pvs.push(cp.fns[fi].params[k]) }
+                let fbody = cp.fns[fi].body
+                if pvs.len() == args.len() && fbody != NO_NODE {
+                    changed = true
+                    let inlined = inline_wrap_lets(mut cp, pvs.view_of(), args.view_of(), fbody, line)
+                    return inline_node(mut cp, inlined, depth + 1u32, fn_sizes, small_thresh, mut changed)
+                }
+            }
+        }
+        return nid
+    }
+    if kind == CK_CALL {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            args[k] = inline_node(mut cp, args[k], depth, fn_sizes, small_thresh, mut changed)
+        }
+        let (no, nn) = cp.push_kids(args.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.off[i] = no
+        vm.n[i] = nn
+        if cp.nodes.view_of().kind[na.to_u64()] == CK_LAM {
+            let loff = cp.nodes.view_of().off[na.to_u64()]
+            let ln = cp.nodes.view_of().n[na.to_u64()]
+            let lbody = cp.nodes.view_of().a[na.to_u64()]
+            let lpvs = cp.kids_vec(loff, ln)
+            if lpvs.len() == args.len() {
+                changed = true
+                let reduced = inline_wrap_lets(mut cp, lpvs.view_of(), args.view_of(), lbody, line)
+                return inline_node(mut cp, reduced, depth + 1u32, fn_sizes, small_thresh, mut changed)
+            }
+        }
+        return nid
+    }
+    // Recurse into children for all remaining kinds
+    if kind == CK_LET {
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let nc = inline_node(mut cp, c, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_LET_PAT || kind == CK_ASSERT || kind == CK_ASSUME || kind == CK_ASSERT_SOME_BY_IDX {
+        let na = if kind == CK_ASSERT_SOME_BY_IDX { a } else { inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed) }
+        let nc = inline_node(mut cp, c, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    } else if kind == CK_UNARY {
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+    } else if kind == CK_BINARY || kind == CK_HOIST_ARRAY {
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let nc = inline_node(mut cp, c, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_FALLBACK || kind == CK_SEQ {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+    } else if kind == CK_IF || kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let nc = inline_node(mut cp, c, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_INDEX_HOISTED {
+        let nb = inline_node(mut cp, b, depth, fn_sizes, small_thresh, mut changed)
+        let nc = inline_node(mut cp, c, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_STDLIB || kind == CK_SCRIPT_CALL || kind == CK_CTOR || kind == CK_LIST_LIT {
+        let kids = cp.kids_vec(off, n)
+        for k in 0..kids.len() {
+            kids[k] = inline_node(mut cp, kids[k], depth, fn_sizes, small_thresh, mut changed)
+        }
+        let (no, nn) = cp.push_kids(kids.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+    } else if kind == CK_RECORD_UPDATE {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let pairs = cp.kids_vec(off, n)
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            pairs[k + 1u64] = inline_node(mut cp, pairs[k + 1u64], depth, fn_sizes, small_thresh, mut changed)
+            k += 2u64
+        }
+        let (no, nn) = cp.push_kids(pairs.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.off[i] = no
+        vm.n[i] = nn
+    } else if kind == CK_MATCH {
+        let na = inline_node(mut cp, a, depth, fn_sizes, small_thresh, mut changed)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let b0 = cp.arms.view_of().body[ai]
+            let nb = inline_node(mut cp, b0, depth, fn_sizes, small_thresh, mut changed)
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+    } else if kind == CK_QUERY {
+        let qi = a.to_u64()
+        let q_src = inline_node(mut cp, cp.queries[qi].source, depth, fn_sizes, small_thresh, mut changed)
+        let q_by = inline_node(mut cp, cp.queries[qi].by_index, depth, fn_sizes, small_thresh, mut changed)
+        let q_init = inline_node(mut cp, cp.queries[qi].init_expr, depth, fn_sizes, small_thresh, mut changed)
+        let q_pred = inline_node(mut cp, cp.queries[qi].predicate, depth, fn_sizes, small_thresh, mut changed)
+        let q_body = inline_node(mut cp, cp.queries[qi].body_expr, depth, fn_sizes, small_thresh, mut changed)
+        cp.queries[qi].source = q_src
+        cp.queries[qi].by_index = q_by
+        cp.queries[qi].init_expr = q_init
+        cp.queries[qi].predicate = q_pred
+        cp.queries[qi].body_expr = q_body
+    }
+    nid
+}
+
+priv fn pass_inline_and_ho_spec(mut cp: CoreProgram, opts: CodegenOpts) {
+    let small_thresh: u32 = match opts.profile {
+        .Budget => 24u32
+        .Balanced => 16u32
+        .Size => 12u32
+    }
+    let nf = cp.fns.len()
+    for _ in 0..3u64 {
+        let fn_sizes = Vec.with_capacity<u32>(nf)
+        for fi in 0..nf {
+            fn_sizes.push(core_node_size(cp, cp.fns[fi].body, 80u32))
+        }
+        let changed = false
+        for fi in 0..nf {
+            let b0 = cp.fns[fi].body
+            if b0 != NO_NODE {
+                let nb = inline_node(mut cp, b0, 0u32, fn_sizes.view_of(), small_thresh, mut changed)
+                cp.fns[fi].body = nb
+            }
+        }
+        if !changed { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Whole-Program Sound `Sop <= Data` Lattice & Materialization
+// ---------------------------------------------------------------------------
+
+priv fn join_var_ty(mut cp: CoreProgram, vid: u32, other: u32) -> bool {
+    if vid == NO_NODE || vid.to_u64() >= cp.vars.len() { return false }
+    let cur = cp.var_ty(vid)
+    let j = cp.core_types.join(cur, other)
+    if j != cur {
+        cp.set_var_ty(vid, j)
+        return true
+    }
+    false
+}
+
+priv fn join_node_ty(mut cp: CoreProgram, nid: u32, other: u32) -> bool {
+    if nid == NO_NODE || nid.to_u64() >= cp.nodes.len() { return false }
+    let cur = cp.node_ty(nid)
+    let j = cp.core_types.join(cur, other)
+    if j != cur {
+        cp.set_node_ty(nid, j)
+        return true
+    }
+    false
+}
+
+priv fn is_fn_cty(cp: CoreProgram, cid: u32) -> bool {
+    match cp.core_types.ty(cid) {
+        .Fn { params: _, ret: _, failable: _ } => true
+        _ => false
+    }
+}
+
+/// Symmetrically join two `Fn` `CoreTy`s in `Sop <= Data` (updates params and ret of both).
+priv fn join_fn_pair_cty(mut cp: CoreProgram, t1: u32, t2: u32) -> u32 {
+    match cp.core_types.ty(t1) {
+        .Fn { params: p1, ret: r1, failable: f1 } => match cp.core_types.ty(t2) {
+            .Fn { params: p2, ret: r2, failable: f2 } if p1.len() == p2.len() => {
+                let np = p1.len()
+                let c1 = cp.core_types.args_vec(p1)
+                let c2 = cp.core_types.args_vec(p2)
+                let out = Vec.with_capacity<u32>(np)
+                for i in 0..np {
+                    out.push(cp.core_types.join(c1[i], c2[i]))
+                }
+                let jr = cp.core_types.join(r1, r2)
+                cp.core_types.mk_fn(out.view_of(), jr, f1 || f2)
+            }
+            _ => t1
+        }
+        _ => t1
+    }
+}
+
+priv fn join_fn_var_and_node(mut cp: CoreProgram, vid: u32, nid: u32) -> bool {
+    let vt = cp.var_ty(vid)
+    let nt = cp.node_ty(nid)
+    if vt == nt || !is_fn_cty(cp, vt) || !is_fn_cty(cp, nt) { return false }
+    let j = join_fn_pair_cty(mut cp, vt, nt)
+    let ch = false
+    if j != vt { cp.set_var_ty(vid, j); ch = true }
+    if j != nt { cp.set_node_ty(nid, j); ch = true }
+    ch
+}
+
+priv fn join_fn_nodes(mut cp: CoreProgram, n1: u32, n2: u32) -> bool {
+    let t1 = cp.node_ty(n1)
+    let t2 = cp.node_ty(n2)
+    if t1 == t2 || !is_fn_cty(cp, t1) || !is_fn_cty(cp, t2) { return false }
+    let j = join_fn_pair_cty(mut cp, t1, t2)
+    let ch = false
+    if j != t1 { cp.set_node_ty(n1, j); ch = true }
+    if j != t2 { cp.set_node_ty(n2, j); ch = true }
+    ch
+}
+
+priv fn fn_cty_of_core_fn(mut cp: CoreProgram, fid: u32) -> u32 {
+    let f = fid.to_u64()
+    let np = cp.fns[f].params.len()
+    let ps = Vec.with_capacity<u32>(np)
+    for i in 0..np {
+        ps.push(cp.var_ty(cp.fns[f].params[i]))
+    }
+    let ret = cp.fns[f].ret_ty
+    let ff = cp.fns[f].failable
+    cp.core_types.mk_fn(ps.view_of(), ret, ff)
+}
+
+priv fn propagate_pat_repr(mut cp: CoreProgram, pat_id: u32, scrut_cty: u32) -> bool {
+    if pat_id == NO_NODE { return false }
+    let pv = cp.pats.view_of()
+    let i = pat_id.to_u64()
+    let pk = pv.kind[i]
+    let pa = pv.a[i]
+    let pb = pv.b[i]
+    let poff = pv.off[i]
+    let pn = pv.n[i]
+    let p_nty = pv.nash_ty[i]
+    let ch = false
+    if pv.ty[i] != scrut_cty {
+        let j = cp.core_types.join(pv.ty[i], scrut_cty)
+        if j != pv.ty[i] {
+            let pvm = cp.pats.view_of_mut()
+            pvm.ty[i] = j
+            ch = true
+        }
+    }
+    if pk == CP_BIND {
+        if pb == 0u32 {
+            let cur_v = cp.var_ty(pa)
+            // When a scrutinee promotes from Sop -> Data, a primitive bind becomes CTY_DATA (later decoded at use sites).
+            let target_v = if scrut_cty == CTY_DATA { CTY_DATA } else { cp.core_types.join(cur_v, scrut_cty) }
+            if target_v != cur_v {
+                cp.set_var_ty(pa, target_v)
+                ch = true
+            }
+        }
+        return ch
+    }
+    if pk == CP_PAIR {
+        let (ca, cb) = cp.core_types.pair_payload_tys(scrut_cty)
+        if propagate_pat_repr(mut cp, pa, ca) { ch = true }
+        if propagate_pat_repr(mut cp, pb, cb) { ch = true }
+        return ch
+    }
+    if pk == CP_LIST {
+        let elem_cty = match cp.core_types.ty(scrut_cty) {
+            .List(_, _) => cp.core_types.list_elem_ty(scrut_cty)
+            _ => CTY_DATA
+        }
+        let kids = cp.kids_vec(poff, pn)
+        for k in 0..kids.len() {
+            if propagate_pat_repr(mut cp, kids[k], elem_cty) { ch = true }
+        }
+        if pa != NO_NODE {
+            match cp.core_types.ty(scrut_cty) {
+                .List(_, _) => {
+                    if propagate_pat_repr(mut cp, pa, scrut_cty) { ch = true }
+                }
+                _ => {
+                    let cur_tail = cp.pats.view_of().ty[pa.to_u64()]
+                    let tail_cty = match cp.core_types.ty(cur_tail) {
+                        .List(_, _) => cur_tail
+                        _ => {
+                            let ce = cp.core_types.from_nash_canon(mut cp.nash_types, p_nty)
+                            match cp.core_types.ty(ce) {
+                                .List(_, inner) => cp.core_types.mk_list(.DataElem, inner)
+                                _ => CTY_DATA
+                            }
+                        }
+                    }
+                    if tail_cty != CTY_DATA {
+                        if propagate_pat_repr(mut cp, pa, tail_cty) { ch = true }
+                    }
+                }
+            }
+        }
+        return ch
+    }
+    if pk == CP_CTOR {
+        let tag = pa.to_u64()
+        let is_data = cp.core_types.is_data_like(scrut_cty)
+        let kids = cp.kids_vec(poff, pn)
+        for k in 0..kids.len() {
+            let fcty = match cp.core_types.ty(scrut_cty) {
+                .Option(_, _) => cp.core_types.option_payload_ty(scrut_cty)
+                .Sop(did, args) => {
+                    let ac = cp.core_types.args_vec(args)
+                    match cp.def_field_core_ty(did, ac.view_of(), tag, k, false) {
+                        .Some(t) => t
+                        .None => CTY_DATA
+                    }
+                }
+                .DataRepr(did, args) => {
+                    let ac = cp.core_types.args_vec(args)
+                    match cp.def_field_core_ty(did, ac.view_of(), tag, k, true) {
+                        .Some(t) => t
+                        .None => CTY_DATA
+                    }
+                }
+                _ => if is_data { CTY_DATA } else { cp.core_types.from_nash_canon(mut cp.nash_types, p_nty) }
+            }
+            if propagate_pat_repr(mut cp, kids[k], fcty) { ch = true }
+        }
+    }
+    ch
+}
+
+priv fn cb_outer_cty(mut cp: CoreProgram, elem_cty: u32, elem_nash_ty: u32) -> u32 {
+    if elem_cty == CTY_DATA {
+        cp.core_types.after_decode_outer(mut cp.nash_types, elem_nash_ty)
+    } else {
+        elem_cty
+    }
+}
+
+priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
+    if nid == NO_NODE || nid.to_u64() >= cp.nodes.len() { return false }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let ch = false
+
+    if kind == CK_VAR {
+        let vt = cp.var_ty(a)
+        if is_fn_cty(cp, vt) && is_fn_cty(cp, ty) {
+            return join_fn_var_and_node(mut cp, a, nid)
+        }
+        return join_node_ty(mut cp, nid, vt)
+    }
+    if kind == CK_LET {
+        if propagate_node_repr(mut cp, b) { ch = true }
+        let bt = cp.node_ty(b)
+        let b_is_fail = cp.nodes.view_of().kind[b.to_u64()] == CK_FAIL
+        if !b_is_fail {
+            if is_fn_cty(cp, bt) && is_fn_cty(cp, cp.var_ty(a)) {
+                if join_fn_var_and_node(mut cp, a, b) { ch = true }
+            } else {
+                // Only promote `var` upward when `val` is non-primitive or already promoted (never break `let x: Int = ...`).
+                let vt = cp.var_ty(a)
+                if cp.core_types.same_shape(vt, bt) {
+                    if join_var_ty(mut cp, a, bt) { ch = true }
+                }
+            }
+        }
+        if propagate_node_repr(mut cp, c) { ch = true }
+        let ct = cp.node_ty(c)
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL {
+            if is_fn_cty(cp, ct) && is_fn_cty(cp, cp.node_ty(nid)) {
+                if join_fn_nodes(mut cp, nid, c) { ch = true }
+            } else if join_node_ty(mut cp, nid, ct) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_LET_PAT {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if propagate_pat_repr(mut cp, off, cp.node_ty(a)) { ch = true }
+        if propagate_node_repr(mut cp, c) { ch = true }
+        if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL {
+            if join_node_ty(mut cp, nid, cp.node_ty(c)) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_LAM {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let pvs = cp.kids_vec(off, n)
+        // Synchronize node's Fn type with parameter vars & body type symmetrically!
+        let (cur_ps, cur_r, cur_f) = match cp.core_types.ty(cp.node_ty(nid)) {
+            .Fn { params, ret, failable } => (cp.core_types.args_vec(params), ret, failable)
+            _ => return ch
+        }
+        let new_ps = Vec.with_capacity<u32>(pvs.len())
+        for k in 0..pvs.len() {
+            let vp = cp.var_ty(pvs[k])
+            let np_ty = if k < cur_ps.len() { cp.core_types.join(vp, cur_ps[k]) } else { vp }
+            if np_ty != vp { cp.set_var_ty(pvs[k], np_ty); ch = true }
+            new_ps.push(np_ty)
+        }
+        let bt = cp.node_ty(a)
+        let nr = if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL {
+            cp.core_types.join(cur_r, bt)
+        } else { cur_r }
+        let nf_ty = cp.core_types.mk_fn(new_ps.view_of(), nr, cur_f)
+        if nf_ty != cp.node_ty(nid) { cp.set_node_ty(nid, nf_ty); ch = true }
+        return ch
+    }
+    if kind == CK_CALL {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            if propagate_node_repr(mut cp, args[k]) { ch = true }
+        }
+        let (cur_ps, cur_r, cur_f) = match cp.core_types.ty(cp.node_ty(a)) {
+            .Fn { params, ret, failable } => (cp.core_types.args_vec(params), ret, failable)
+            _ => return ch
+        }
+        if cur_ps.len() != args.len() { return ch }
+        let new_ps = Vec.with_capacity<u32>(cur_ps.len())
+        for k in 0..args.len() {
+            let at = cp.node_ty(args[k])
+            let af = cp.nodes.view_of().kind[args[k].to_u64()] == CK_FAIL
+            let jp = if !af && cp.core_types.same_shape(cur_ps[k], at) {
+                cp.core_types.join(cur_ps[k], at)
+            } else { cur_ps[k] }
+            if !af && is_fn_cty(cp, jp) && is_fn_cty(cp, at) && jp != at {
+                cp.set_node_ty(args[k], jp)
+                ch = true
+            }
+            new_ps.push(jp)
+        }
+        let nr = if is_fn_cty(cp, cur_r) && is_fn_cty(cp, cp.node_ty(nid)) {
+            cp.core_types.join(cur_r, cp.node_ty(nid))
+        } else { cur_r }
+        let nf_ty = cp.core_types.mk_fn(new_ps.view_of(), nr, cur_f)
+        if nf_ty != cp.node_ty(a) { cp.set_node_ty(a, nf_ty); ch = true }
+        if join_node_ty(mut cp, nid, nr) { ch = true }
+        return ch
+    }
+    if kind == CK_CALL_FN {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            if propagate_node_repr(mut cp, args[k]) { ch = true }
+        }
+        let fi = a.to_u64()
+        let np = cp.fns[fi].params.len()
+        if np == args.len() {
+            for k in 0..np {
+                let pvid = cp.fns[fi].params[k]
+                let pt = cp.var_ty(pvid)
+                let at = cp.node_ty(args[k])
+                let af = cp.nodes.view_of().kind[args[k].to_u64()] == CK_FAIL
+                if !af && cp.core_types.same_shape(pt, at) {
+                    if is_fn_cty(cp, pt) && is_fn_cty(cp, at) {
+                        if join_fn_var_and_node(mut cp, pvid, args[k]) { ch = true }
+                    } else if join_var_ty(mut cp, pvid, at) { ch = true }
+                }
+            }
+        }
+        let fret = cp.fns[fi].ret_ty
+        if is_fn_cty(cp, fret) && is_fn_cty(cp, cp.node_ty(nid)) {
+            let jr = cp.core_types.join(fret, cp.node_ty(nid))
+            if jr != fret { cp.fns[fi].ret_ty = jr; ch = true }
+            if jr != cp.node_ty(nid) { cp.set_node_ty(nid, jr); ch = true }
+        } else if join_node_ty(mut cp, nid, fret) { ch = true }
+        return ch
+    }
+    if kind == CK_FN_REF {
+        let fi = a.to_u64()
+        let ft = fn_cty_of_core_fn(mut cp, a)
+        let nt = cp.node_ty(nid)
+        if ft != nt && is_fn_cty(cp, ft) && is_fn_cty(cp, nt) {
+            let j = join_fn_pair_cty(mut cp, ft, nt)
+            match cp.core_types.ty(j) {
+                .Fn { params, ret, failable: _ } => {
+                    let pv = cp.core_types.args_vec(params)
+                    for k in 0..cp.fns[fi].params.len() {
+                        if k < pv.len() && pv[k] != cp.var_ty(cp.fns[fi].params[k]) {
+                            cp.set_var_ty(cp.fns[fi].params[k], pv[k])
+                            ch = true
+                        }
+                    }
+                    if ret != cp.fns[fi].ret_ty {
+                        cp.fns[fi].ret_ty = ret
+                        ch = true
+                    }
+                }
+                _ => {}
+            }
+            if j != nt { cp.set_node_ty(nid, j); ch = true }
+        }
+        return ch
+    }
+    if kind == CK_PROJECT_SOP {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let tty = cp.node_ty(a)
+        match cp.core_types.ty(tty) {
+            .DataRepr(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                match cp.def_field_core_ty(did, ac.view_of(), 0u64, b.to_u64(), true) {
+                    .Some(slot_ty) => {
+                        if slot_ty != CTY_DATA && slot_ty != cp.node_ty(nid) {
+                            cp.set_node_ty(nid, slot_ty)
+                            ch = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Pair(.Data, x, y) => {
+                let slot_ty = cp.core_types.to_data_slot(if b == 0u32 { x } else { y })
+                if slot_ty != CTY_DATA && slot_ty != cp.node_ty(nid) {
+                    cp.set_node_ty(nid, slot_ty)
+                    ch = true
+                }
+            }
+            _ => {}
+        }
+        return ch
+    }
+    if kind == CK_PROJECT_DATA {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        return ch
+    }
+    if kind == CK_CTOR {
+        let fields = cp.kids_vec(off, n)
+        for k in 0..fields.len() {
+            if propagate_node_repr(mut cp, fields[k]) { ch = true }
+        }
+        if b == 0u32 && cp.cty_is_encodable(cp.node_ty(nid)) {
+            // If any field promoted to non-canonical Data or raw container repr, promote the ctor result to DataRepr/Option(Data)/Pair(Data)!
+            let any_data = for k in 0..fields.len() {
+                let ft = cp.node_ty(fields[k])
+                let is_raw_c = match cp.core_types.ty(ft) {
+                    .List(.DataElem, _) | .List(.DataPair, _) | .Array(.DataElem, _) | .Pair(.DataPair, _, _) => true
+                    _ => false
+                }
+                if cp.core_types.is_data_like(ft) || is_raw_c {
+                    let exp_opt: Option<u32> = match cp.core_types.ty(cp.node_ty(nid)) {
+                        .Sop(did, args) => {
+                            let ac = cp.core_types.args_vec(args)
+                            cp.def_field_core_ty(did, ac.view_of(), a.to_u64(), k, false)
+                        }
+                        .Option(.Sop, inner) => if a == 0u32 { .Some(inner) } else { .None }
+                        .Pair(.Sop, x, y) => .Some(if k == 0u64 { x } else { y })
+                        _ => .None
+                    }
+                    match exp_opt {
+                        .Some(exp) => {
+                            if ft != exp { break true }
+                        }
+                        .None => if cp.core_types.is_data_like(ft) { break true }
+                    }
+                }
+            } else { false }
+            if any_data {
+                let dt = cp.core_types.to_data_slot(cp.node_ty(nid))
+                if dt != CTY_DATA && dt != cp.node_ty(nid) {
+                    cp.set_node_ty(nid, dt)
+                    ch = true
+                }
+            }
+        }
+        return ch
+    }
+    if kind == CK_LIST_LIT {
+        let elems = cp.kids_vec(off, n)
+        for k in 0..elems.len() {
+            if propagate_node_repr(mut cp, elems[k]) { ch = true }
+        }
+        match cp.core_types.ty(cp.node_ty(nid)) {
+            .List(.Native, e) => {
+                let any_raw = for k in 0..elems.len() {
+                    if cp.node_ty(elems[k]) != e && cp.core_types.is_data_like(cp.node_ty(elems[k])) { break true }
+                } else { false }
+                if any_raw {
+                    let lt = cp.core_types.mk_list(.DataElem, e)
+                    cp.set_node_ty(nid, lt)
+                    ch = true
+                }
+            }
+            _ => {}
+        }
+        return ch
+    }
+    if kind == CK_RECORD_UPDATE {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let pairs = cp.kids_vec(off, n)
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            if propagate_node_repr(mut cp, pairs[k + 1u64]) { ch = true }
+            k += 2u64
+        }
+        if cp.core_types.is_data_like(cp.node_ty(a)) {
+            let dt = cp.core_types.to_data_slot(cp.node_ty(nid))
+            if dt != CTY_DATA && dt != cp.node_ty(nid) {
+                cp.set_node_ty(nid, dt)
+                ch = true
+            }
+        }
+        return ch
+    }
+    if kind == CK_IF {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if propagate_node_repr(mut cp, b) { ch = true }
+        if propagate_node_repr(mut cp, c) { ch = true }
+        let bf = cp.nodes.view_of().kind[b.to_u64()] == CK_FAIL
+        let cf = cp.nodes.view_of().kind[c.to_u64()] == CK_FAIL
+        if !bf && !cf && is_fn_cty(cp, cp.node_ty(b)) && is_fn_cty(cp, cp.node_ty(c)) {
+            if join_fn_nodes(mut cp, b, c) { ch = true }
+            if join_fn_nodes(mut cp, nid, b) { ch = true }
+            if join_fn_nodes(mut cp, nid, c) { ch = true }
+        } else {
+            if !bf && join_node_ty(mut cp, nid, cp.node_ty(b)) { ch = true }
+            if !cf && join_node_ty(mut cp, nid, cp.node_ty(c)) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_FALLBACK {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if propagate_node_repr(mut cp, b) { ch = true }
+        let af = cp.nodes.view_of().kind[a.to_u64()] == CK_FAIL
+        let bf = cp.nodes.view_of().kind[b.to_u64()] == CK_FAIL
+        if !af && !bf && is_fn_cty(cp, cp.node_ty(a)) && is_fn_cty(cp, cp.node_ty(b)) {
+            if join_fn_nodes(mut cp, a, b) { ch = true }
+            if join_fn_nodes(mut cp, nid, a) { ch = true }
+        } else {
+            if !af && join_node_ty(mut cp, nid, cp.node_ty(a)) { ch = true }
+            if !bf && join_node_ty(mut cp, nid, cp.node_ty(b)) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_MATCH {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let sty = cp.node_ty(a)
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let pat = cp.arms.view_of().pat[ai]
+            let body = cp.arms.view_of().body[ai]
+            if propagate_pat_repr(mut cp, pat, sty) { ch = true }
+            if propagate_node_repr(mut cp, body) { ch = true }
+            if cp.nodes.view_of().kind[body.to_u64()] != CK_FAIL {
+                if is_fn_cty(cp, cp.node_ty(nid)) && is_fn_cty(cp, cp.node_ty(body)) {
+                    if join_fn_nodes(mut cp, nid, body) { ch = true }
+                } else if join_node_ty(mut cp, nid, cp.node_ty(body)) { ch = true }
+            }
+        }
+        return ch
+    }
+    if kind == CK_OPT {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        let it = cp.node_ty(a)
+        if cp.core_types.is_data_like(it) {
+            match cp.core_types.ty(cp.node_ty(nid)) {
+                .Option(.Sop, inner) => {
+                    let is_decl_data = inner == CTY_DATA && it == CTY_DATA
+                    if !is_decl_data {
+                        let dopt = cp.core_types.mk_option(.Data, inner)
+                        cp.set_node_ty(nid, dopt)
+                        ch = true
+                    }
+                }
+                .Option(.Data, inner) => {
+                    if it == CTY_DATA && inner != CTY_DATA {
+                        let dopt = cp.core_types.mk_option(.Data, CTY_DATA)
+                        cp.set_node_ty(nid, dopt)
+                        ch = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        return ch
+    }
+    if kind == CK_STDLIB {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            if propagate_node_repr(mut cp, args[k]) { ch = true }
+        }
+        let lower = cp.stdlib[a.to_u64()].lower
+        match lower {
+            .Special(sid) => {
+                // Propagate container element reprs into higher-order stdlib callbacks!
+                if (sid == SP_LIST_MAP || sid == SP_LIST_FILTER) && args.len() >= 2u64 {
+                    let elem_cty = cp.core_types.list_elem_ty(cp.node_ty(args[1]))
+                    let elem_nash = match cp.core_types.ty(cp.node_ty(args[1])) {
+                        .List(_, e) => cp.core_to_nash_ty(e)
+                        _ => TY_NASH_DATA
+                    }
+                    let cb_p = cb_outer_cty(mut cp, elem_cty, elem_nash)
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .Fn { params, ret, failable } if params.len() == 1u64 => {
+                            let p0 = cp.core_types.arg(params, 0u64)
+                            let jp = if cp.core_types.same_shape(p0, cb_p) { cp.core_types.join(p0, cb_p) } else { p0 }
+                            let nf = cp.core_types.mk_fn([jp], ret, failable)
+                            if nf != cp.node_ty(args[0]) { cp.set_node_ty(args[0], nf); ch = true }
+                        }
+                        _ => {}
+                    }
+                    if sid == SP_LIST_FILTER {
+                        if join_node_ty(mut cp, nid, cp.node_ty(args[1])) { ch = true }
+                    }
+                } else if (sid == SP_LIST_FOLDL || sid == SP_LIST_FOLDR) && args.len() >= 3u64 {
+                    let elem_cty = cp.core_types.list_elem_ty(cp.node_ty(args[2]))
+                    let elem_nash = match cp.core_types.ty(cp.node_ty(args[2])) {
+                        .List(_, e) => cp.core_to_nash_ty(e)
+                        _ => TY_NASH_DATA
+                    }
+                    let cb_p = cb_outer_cty(mut cp, elem_cty, elem_nash)
+                    match cp.core_types.ty(cp.node_ty(args[1])) {
+                        .Fn { params, ret, failable } if params.len() == 2u64 => {
+                            let p0 = cp.core_types.arg(params, 0u64)
+                            let p1 = cp.core_types.arg(params, 1u64)
+                            let np0 = if sid == SP_LIST_FOLDR && cp.core_types.same_shape(p0, cb_p) { cp.core_types.join(p0, cb_p) } else { p0 }
+                            let np1 = if sid == SP_LIST_FOLDL && cp.core_types.same_shape(p1, cb_p) { cp.core_types.join(p1, cb_p) } else { p1 }
+                            let nf = cp.core_types.mk_fn([np0, np1], ret, failable)
+                            if nf != cp.node_ty(args[1]) { cp.set_node_ty(args[1], nf); ch = true }
+                        }
+                        _ => {}
+                    }
+                } else if (sid == SP_OPTION_MAP || sid == SP_OPTION_AND_THEN || sid == SP_OPTION_FILTER) && args.len() >= 2u64 {
+                    let inner_cty = cp.core_types.option_payload_ty(cp.node_ty(args[1]))
+                    let inner_nash = match cp.core_types.ty(cp.node_ty(args[1])) {
+                        .Option(_, e) => cp.core_to_nash_ty(e)
+                        _ => TY_NASH_DATA
+                    }
+                    let cb_p = cb_outer_cty(mut cp, inner_cty, inner_nash)
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .Fn { params, ret, failable } if params.len() == 1u64 => {
+                            let p0 = cp.core_types.arg(params, 0u64)
+                            let jp = if cp.core_types.same_shape(p0, cb_p) { cp.core_types.join(p0, cb_p) } else { p0 }
+                            let nf = cp.core_types.mk_fn([jp], ret, failable)
+                            if nf != cp.node_ty(args[0]) { cp.set_node_ty(args[0], nf); ch = true }
+                        }
+                        _ => {}
+                    }
+                    if sid == SP_OPTION_FILTER {
+                        if join_node_ty(mut cp, nid, cp.node_ty(args[1])) { ch = true }
+                    }
+                } else if (sid == SP_ARRAY_MAP || sid == SP_ARRAY_FOLDL) && args.len() >= 2u64 {
+                    let arr_i: u64 = if sid == SP_ARRAY_MAP { 1u64 } else { 2u64 }
+                    let cb_i: u64 = if sid == SP_ARRAY_MAP { 0u64 } else { 1u64 }
+                    if args.len() > arr_i {
+                        let elem_cty = cp.core_types.array_elem_ty(cp.node_ty(args[arr_i]))
+                        let elem_nash = match cp.core_types.ty(cp.node_ty(args[arr_i])) {
+                            .Array(_, e) => cp.core_to_nash_ty(e)
+                            _ => TY_NASH_DATA
+                        }
+                        let cb_p = cb_outer_cty(mut cp, elem_cty, elem_nash)
+                        match cp.core_types.ty(cp.node_ty(args[cb_i])) {
+                            .Fn { params, ret, failable } => {
+                                let ps = cp.core_types.args_vec(params)
+                                let target_k: u64 = if sid == SP_ARRAY_MAP { 0u64 } else { 1u64 }
+                                if target_k < ps.len() && cp.core_types.same_shape(ps[target_k], cb_p) {
+                                    ps[target_k] = cp.core_types.join(ps[target_k], cb_p)
+                                    let nf = cp.core_types.mk_fn(ps.view_of(), ret, failable)
+                                    if nf != cp.node_ty(args[cb_i]) { cp.set_node_ty(args[cb_i], nf); ch = true }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if (sid == SP_PAIR_FST || sid == SP_PAIR_SND) && args.len() >= 1u64 {
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .Pair(_, _, _) => {
+                            let (px, py) = cp.core_types.pair_payload_tys(cp.node_ty(args[0]))
+                            let el = if sid == SP_PAIR_FST { px } else { py }
+                            if cp.core_types.same_shape(cp.node_ty(nid), el) && join_node_ty(mut cp, nid, el) { ch = true }
+                        }
+                        _ => {}
+                    }
+                } else if sid == SP_LIST_HEAD && args.len() >= 1u64 {
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .List(_, _) => {
+                            let el = cp.core_types.list_elem_ty(cp.node_ty(args[0]))
+                            if cp.core_types.same_shape(cp.node_ty(nid), el) && join_node_ty(mut cp, nid, el) { ch = true }
+                        }
+                        _ => {}
+                    }
+                } else if sid == SP_OPTION_UNWRAP && args.len() >= 1u64 {
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .Option(_, _) => {
+                            let el = cp.core_types.option_payload_ty(cp.node_ty(args[0]))
+                            if cp.core_types.same_shape(cp.node_ty(nid), el) && join_node_ty(mut cp, nid, el) { ch = true }
+                        }
+                        _ => {}
+                    }
+                } else if sid == SP_OPTION_UNWRAP_OR && args.len() >= 2u64 {
+                    let a0t = cp.node_ty(args[0])
+                    if cp.core_types.same_shape(cp.node_ty(nid), a0t) && join_node_ty(mut cp, nid, a0t) { ch = true }
+                    match cp.core_types.ty(cp.node_ty(args[1])) {
+                        .Option(_, _) => {
+                            let el = cp.core_types.option_payload_ty(cp.node_ty(args[1]))
+                            if cp.core_types.same_shape(cp.node_ty(nid), el) && join_node_ty(mut cp, nid, el) { ch = true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return ch
+    }
+    if kind == CK_QUERY {
+        let qi = a.to_u64()
+        if propagate_node_repr(mut cp, cp.queries[qi].source) { ch = true }
+        if propagate_node_repr(mut cp, cp.queries[qi].by_index) { ch = true }
+        if propagate_node_repr(mut cp, cp.queries[qi].init_expr) { ch = true }
+        let elem_cty = cp.core_types.list_elem_ty(cp.node_ty(cp.queries[qi].source))
+        let q_el = cp.queries[qi].elem_var
+        if q_el != NO_NODE && join_var_ty(mut cp, q_el, elem_cty) { ch = true }
+        if propagate_node_repr(mut cp, cp.queries[qi].predicate) { ch = true }
+        if propagate_node_repr(mut cp, cp.queries[qi].body_expr) { ch = true }
+        if cp.queries[qi].kind == .Some || cp.queries[qi].kind == .Only {
+            if join_node_ty(mut cp, nid, elem_cty) { ch = true }
+        } else if cp.queries[qi].kind == .Fold {
+            let qa = cp.queries[qi].acc_var
+            if qa != NO_NODE && cp.queries[qi].init_expr != NO_NODE {
+                if join_var_ty(mut cp, qa, cp.node_ty(cp.queries[qi].init_expr)) { ch = true }
+            }
+            if qa != NO_NODE && cp.queries[qi].body_expr != NO_NODE {
+                if join_var_ty(mut cp, qa, cp.node_ty(cp.queries[qi].body_expr)) { ch = true }
+            }
+            if qa != NO_NODE && join_node_ty(mut cp, nid, cp.var_ty(qa)) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_ASSERT || kind == CK_ASSUME || kind == CK_ASSERT_SOME_BY_IDX {
+        if kind != CK_ASSERT_SOME_BY_IDX {
+            if propagate_node_repr(mut cp, a) { ch = true }
+        }
+        if c != NO_NODE {
+            if propagate_node_repr(mut cp, c) { ch = true }
+            if cp.nodes.view_of().kind[c.to_u64()] != CK_FAIL && join_node_ty(mut cp, nid, cp.node_ty(c)) { ch = true }
+        }
+        return ch
+    }
+    if kind == CK_SEQ {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if propagate_node_repr(mut cp, b) { ch = true }
+        if cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && join_node_ty(mut cp, nid, cp.node_ty(b)) { ch = true }
+        return ch
+    }
+    if kind == CK_PROF_SPAN || kind == CK_HOLDS || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if kind == CK_PROF_SPAN && join_node_ty(mut cp, nid, cp.node_ty(a)) { ch = true }
+        return ch
+    }
+    if kind == CK_UNARY {
+        if propagate_node_repr(mut cp, b) { ch = true }
+        return ch
+    }
+    if kind == CK_BINARY {
+        if propagate_node_repr(mut cp, b) { ch = true }
+        if propagate_node_repr(mut cp, c) { ch = true }
+        if binop_from_u32(a) == .Concat {
+            let lb = cp.node_ty(b)
+            let rc = cp.node_ty(c)
+            let is_ll = match cp.core_types.ty(lb) {
+                .List(_, _) => match cp.core_types.ty(rc) { .List(_, _) => true, _ => false }
+                _ => false
+            }
+            if is_ll {
+                let j = cp.core_types.join(lb, rc)
+                if join_node_ty(mut cp, nid, j) { ch = true }
+            }
+        }
+        return ch
+    }
+    if kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        if propagate_node_repr(mut cp, a) { ch = true }
+        if propagate_node_repr(mut cp, b) { ch = true }
+        if propagate_node_repr(mut cp, c) { ch = true }
+        if kind == CK_INDEX {
+            let tty = cp.node_ty(a)
+            match cp.core_types.ty(tty) {
+                .List(_, _) => {
+                    let el = cp.core_types.list_elem_ty(tty)
+                    if join_node_ty(mut cp, nid, el) { ch = true }
+                }
+                _ => {}
+            }
+        }
+        return ch
+    }
+    if kind == CK_SCRIPT_CALL {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            if propagate_node_repr(mut cp, args[k]) { ch = true }
+        }
+    }
+    ch
+}
+
+/// Coerce `nid` to `want_ty` using ONLY sound total `CK_ENCODE` (for `Sop -> Data`) or
+/// scalar `CK_DECODE(DK_OUTER)` (for `CTY_DATA -> Int/Bytes/Bool/String/Unit/Value/List/Map/Array`).
+/// NEVER emits `CK_DECODE(DK_FULL)` (`DataRepr -> Sop`)!
+priv fn coerce_sound(mut cp: CoreProgram, nid: u32, want_ty: u32, line: u32) -> u32 {
+    if nid == NO_NODE { return nid }
+    let kind = cp.nodes.view_of().kind[nid.to_u64()]
+    if kind == CK_FAIL {
+        cp.set_node_ty(nid, want_ty)
+        return nid
+    }
+    let got_ty = cp.node_ty(nid)
+    if got_ty == want_ty { return nid }
+    if cp.core_types.can_encode(got_ty, want_ty) {
+        return cp.push_node(CoreNode { kind: CK_ENCODE, ty: want_ty, a: nid, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+    }
+    if got_ty == CTY_DATA && cp.core_types.can_decode(DK_OUTER, CTY_DATA, want_ty) {
+        return cp.push_node(CoreNode { kind: CK_DECODE, ty: want_ty, a: nid, b: DK_OUTER, c: 0u32, off: 0u32, n: 0u32, line })
+    }
+    nid
+}
+
+priv fn coerce_to_data_slot_mat(mut cp: CoreProgram, nid: u32, line: u32) -> u32 {
+    let got = cp.node_ty(nid)
+    if cp.core_types.is_data_like(got) { return nid }
+    let dst = cp.core_types.to_data_slot(got)
+    coerce_sound(mut cp, nid, dst, line)
+}
+
+priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
+    if nid == NO_NODE || nid.to_u64() >= cp.nodes.len() { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_PROJECT_SOP {
+        let na = materialize_node(mut cp, a)
+        let tty = cp.node_ty(na)
+        match cp.core_types.ty(tty) {
+            .DataRepr(did, args) => {
+                let ac = cp.core_types.args_vec(args)
+                let slot_ty = match cp.def_field_core_ty(did, ac.view_of(), 0u64, b.to_u64(), true) {
+                    .Some(t) => t
+                    .None => CTY_DATA
+                }
+                let pd = cp.push_node(CoreNode { kind: CK_PROJECT_DATA, ty: slot_ty, a: na, b, c: 0u32, off: 0u32, n: 0u32, line })
+                return coerce_sound(mut cp, pd, ty, line)
+            }
+            .Pair(.Data, x, y) => {
+                let slot_ty = cp.core_types.to_data_slot(if b == 0u32 { x } else { y })
+                let pd = cp.push_node(CoreNode { kind: CK_PROJECT_DATA, ty: slot_ty, a: na, b, c: 0u32, off: 0u32, n: 0u32, line })
+                return coerce_sound(mut cp, pd, ty, line)
+            }
+            _ => {
+                let vm = cp.nodes.view_of_mut()
+                vm.a[i] = na
+                return nid
+            }
+        }
+    }
+    if kind == CK_CTOR {
+        let fields = cp.kids_vec(off, n)
+        for k in 0..fields.len() {
+            fields[k] = materialize_node(mut cp, fields[k])
+        }
+        let want_data = match cp.core_types.ty(ty) {
+            .DataRepr(_, _) | .Option(.Data, _) | .Pair(.Data, _, _) | .Data => true
+            _ => false
+        }
+        if want_data && b != 2u32 {
+            for k in 0..fields.len() {
+                fields[k] = coerce_to_data_slot_mat(mut cp, fields[k], line)
+            }
+            let (no, nn) = cp.push_kids(fields.view_of())
+            let vm = cp.nodes.view_of_mut()
+            vm.b[i] = 1u32
+            vm.off[i] = no
+            vm.n[i] = nn
+            return nid
+        }
+        if b == 0u32 {
+            for k in 0..fields.len() {
+                let exp: Option<u32> = match cp.core_types.ty(ty) {
+                    .Sop(did, args) => {
+                        let ac = cp.core_types.args_vec(args)
+                        cp.def_field_core_ty(did, ac.view_of(), a.to_u64(), k, false)
+                    }
+                    .Option(.Sop, inner) => if a == 0u32 { .Some(inner) } else { .None }
+                    .Pair(.Sop, x, y) => .Some(if k == 0u64 { x } else { y })
+                    _ => .None
+                }
+                match exp {
+                    .Some(et) => {
+                        let ft = cp.node_ty(fields[k])
+                        if !cp.cty_is_encodable(ty) && cp.core_types.is_data_like(ft) && !cp.core_types.is_data_like(et) && cp.core_types.can_decode(DK_FULL, ft, et) {
+                            fields[k] = cp.push_node(CoreNode { kind: CK_DECODE, ty: et, a: fields[k], b: DK_FULL, c: 0u32, off: 0u32, n: 0u32, line })
+                        } else {
+                            fields[k] = coerce_sound(mut cp, fields[k], et, line)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let (no, nn) = cp.push_kids(fields.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+        return nid
+    }
+    if kind == CK_LIST_LIT {
+        let elems = cp.kids_vec(off, n)
+        for k in 0..elems.len() {
+            elems[k] = materialize_node(mut cp, elems[k])
+        }
+        let is_data_list = match cp.core_types.ty(ty) {
+            .List(.DataElem, _) => true
+            _ => false
+        }
+        let exp = cp.core_types.list_elem_ty(ty)
+        for k in 0..elems.len() {
+            elems[k] = if is_data_list {
+                coerce_to_data_slot_mat(mut cp, elems[k], line)
+            } else {
+                coerce_sound(mut cp, elems[k], exp, line)
+            }
+        }
+        let (no, nn) = cp.push_kids(elems.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = if is_data_list { 1u32 } else { 0u32 }
+        vm.off[i] = no
+        vm.n[i] = nn
+        return nid
+    }
+    if kind == CK_VAR {
+        let vt = cp.var_ty(a)
+        if vt != ty {
+            let vnode = cp.push_node(CoreNode { kind: CK_VAR, ty: vt, a, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+            return coerce_sound(mut cp, vnode, ty, line)
+        }
+        return nid
+    }
+    if kind == CK_LET {
+        let nb = materialize_node(mut cp, b)
+        let nb_c = coerce_sound(mut cp, nb, cp.var_ty(a), line)
+        let nc = materialize_node(mut cp, c)
+        let nc_c = coerce_sound(mut cp, nc, ty, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb_c
+        vm.c[i] = nc_c
+        return nid
+    }
+    if kind == CK_LET_PAT {
+        let na = materialize_node(mut cp, a)
+        let nc = materialize_node(mut cp, c)
+        let nc_c = coerce_sound(mut cp, nc, ty, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc_c
+        return nid
+    }
+    if kind == CK_LAM {
+        let na = materialize_node(mut cp, a)
+        let want_ret = match cp.core_types.ty(ty) {
+            .Fn { params: _, ret, failable: _ } => ret
+            _ => cp.node_ty(na)
+        }
+        let na_c = coerce_sound(mut cp, na, want_ret, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na_c
+        return nid
+    }
+    if kind == CK_CALL {
+        let na = materialize_node(mut cp, a)
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            args[k] = materialize_node(mut cp, args[k])
+        }
+        match cp.core_types.ty(cp.node_ty(na)) {
+            .Fn { params, ret, failable: _ } => {
+                let pv = cp.core_types.args_vec(params)
+                for k in 0..args.len() {
+                    if k < pv.len() {
+                        args[k] = coerce_sound(mut cp, args[k], pv[k], line)
+                    }
+                }
+                let (no, nn) = cp.push_kids(args.view_of())
+                let vm = cp.nodes.view_of_mut()
+                vm.a[i] = na
+                vm.off[i] = no
+                vm.n[i] = nn
+                return coerce_sound(mut cp, nid, ret, line)
+            }
+            _ => {}
+        }
+        let (no, nn) = cp.push_kids(args.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.off[i] = no
+        vm.n[i] = nn
+        return nid
+    }
+    if kind == CK_CALL_FN {
+        let args = cp.kids_vec(off, n)
+        let fi = a.to_u64()
+        let pvs = Vec.with_capacity<u32>(cp.fns[fi].params.len())
+        for k in 0..cp.fns[fi].params.len() { pvs.push(cp.var_ty(cp.fns[fi].params[k])) }
+        for k in 0..args.len() {
+            args[k] = materialize_node(mut cp, args[k])
+            if k < pvs.len() {
+                args[k] = coerce_sound(mut cp, args[k], pvs[k], line)
+            }
+        }
+        let (no, nn) = cp.push_kids(args.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+        let fret = cp.fns[fi].ret_ty
+        if fret != ty {
+            let vm2 = cp.nodes.view_of_mut()
+            vm2.ty[i] = fret
+            return coerce_sound(mut cp, nid, ty, line)
+        }
+        return nid
+    }
+    if kind == CK_IF {
+        let na = coerce_sound(mut cp, materialize_node(mut cp, a), CTY_BOOL, line)
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), ty, line)
+        let nc = coerce_sound(mut cp, materialize_node(mut cp, c), ty, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_FALLBACK {
+        let na = coerce_sound(mut cp, materialize_node(mut cp, a), ty, line)
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), ty, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        return nid
+    }
+    if kind == CK_MATCH {
+        let na = materialize_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let b0 = cp.arms.view_of().body[ai]
+            let nb = coerce_sound(mut cp, materialize_node(mut cp, b0), ty, line)
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+        return nid
+    }
+    if kind == CK_OPT {
+        let na = materialize_node(mut cp, a)
+        let want_p = cp.core_types.option_payload_ty(ty)
+        let na_c = coerce_sound(mut cp, na, want_p, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na_c
+        return nid
+    }
+    if kind == CK_UNARY {
+        let want = if a == 0u32 { CTY_INT } else { CTY_BOOL }
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), want, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        return nid
+    }
+    if kind == CK_BINARY {
+        let op = binop_from_u32(a)
+        let nb = materialize_node(mut cp, b)
+        let nc = materialize_node(mut cp, c)
+        if op == .And || op == .Or {
+            nb = coerce_sound(mut cp, nb, CTY_BOOL, line)
+            nc = coerce_sound(mut cp, nc, CTY_BOOL, line)
+        } else if op == .Quot || op == .Rem {
+            nb = coerce_sound(mut cp, nb, CTY_INT, line)
+            nc = coerce_sound(mut cp, nc, CTY_INT, line)
+        } else if op == .Add || op == .Sub {
+            if ty == CTY_INT {
+                nb = coerce_sound(mut cp, nb, CTY_INT, line)
+                nc = coerce_sound(mut cp, nc, CTY_INT, line)
+            } else if ty == CTY_VALUE {
+                nb = coerce_sound(mut cp, nb, CTY_VALUE, line)
+                nc = coerce_sound(mut cp, nc, CTY_VALUE, line)
+            }
+        } else if op == .Mul {
+            nb = coerce_sound(mut cp, nb, CTY_INT, line)
+            nc = coerce_sound(mut cp, nc, if ty == CTY_VALUE { CTY_VALUE } else { CTY_INT }, line)
+        } else if op == .Lt || op == .LtEq || op == .Gt || op == .GtEq {
+            let lu = cp.nash_types.underlying(off)
+            let want = match cp.nash_types.ty(lu) {
+                .Bytes => CTY_BYTES
+                .Value => CTY_VALUE
+                _ => CTY_INT
+            }
+            nb = coerce_sound(mut cp, nb, want, line)
+            nc = coerce_sound(mut cp, nc, want, line)
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_ASSERT || kind == CK_ASSUME {
+        let na = materialize_node(mut cp, a)
+        if kind == CK_ASSUME || cp.node_ty(na) == CTY_DATA {
+            na = coerce_sound(mut cp, na, CTY_BOOL, line)
+        }
+        let nc = if c != NO_NODE { coerce_sound(mut cp, materialize_node(mut cp, c), ty, line) } else { NO_NODE }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_SEQ {
+        let na = materialize_node(mut cp, a)
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), ty, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        return nid
+    }
+    if kind == CK_STDLIB || kind == CK_SCRIPT_CALL {
+        let args = cp.kids_vec(off, n)
+        for k in 0..args.len() {
+            args[k] = materialize_node(mut cp, args[k])
+        }
+        if kind == CK_STDLIB {
+            let pbytes = std.bytes.of_str(cp.stdlib[a.to_u64()].param_codes)
+            for k in 0..args.len() {
+                if k < pbytes.len() {
+                    let ch = pbytes[k]
+                    let want: u32 = if ch == 73u8 { // 'I'
+                        CTY_INT
+                    } else if ch == 66u8 { // 'B'
+                        CTY_BYTES
+                    } else if ch == 83u8 { // 'S'
+                        CTY_STRING
+                    } else if ch == 98u8 { // 'b'
+                        CTY_BOOL
+                    } else if ch == 86u8 { // 'V'
+                        CTY_VALUE
+                    } else if ch == 68u8 { // 'D'
+                        CTY_DATA
+                    } else if ch == 85u8 { // 'U'
+                        CTY_UNIT
+                    } else {
+                        NO_NODE
+                    }
+                    if want != NO_NODE {
+                        args[k] = coerce_sound(mut cp, args[k], want, line)
+                    } else if ch == 105u8 && cp.node_ty(args[k]) == CTY_DATA { // 'i' = List<Int>
+                        let lt = cp.core_types.mk_list(.DataElem, CTY_INT)
+                        args[k] = coerce_sound(mut cp, args[k], lt, line)
+                    } else if ch == 100u8 && cp.node_ty(args[k]) == CTY_DATA { // 'd' = List<Data>
+                        let lt = cp.core_types.mk_list(.DataElem, CTY_DATA)
+                        args[k] = coerce_sound(mut cp, args[k], lt, line)
+                    } else if ch == 120u8 && cp.node_ty(args[k]) == CTY_DATA { // 'x' = Map
+                        let mt = cp.core_types.mk_map(CTY_DATA, CTY_DATA)
+                        args[k] = coerce_sound(mut cp, args[k], mt, line)
+                    } else if ch == 109u8 && cp.node_ty(args[k]) == CTY_DATA { // 'm' = Map<A,B>
+                        let mt = cp.core_types.mk_map(CTY_DATA, CTY_DATA)
+                        args[k] = coerce_sound(mut cp, args[k], mt, line)
+                    } else if (ch == 76u8 || ch == 113u8) && cp.node_ty(args[k]) == CTY_DATA { // 'L'/'q' = List<A>/List<B>
+                        let lt = cp.core_types.mk_list(.DataElem, CTY_DATA)
+                        args[k] = coerce_sound(mut cp, args[k], lt, line)
+                    } else if ch == 107u8 && cp.node_ty(args[k]) == CTY_DATA { // 'k' = List<Bytes>
+                        let lt = cp.core_types.mk_list(.DataElem, CTY_BYTES)
+                        args[k] = coerce_sound(mut cp, args[k], lt, line)
+                    }
+                }
+            }
+        }
+        let (no, nn) = cp.push_kids(args.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+        return nid
+    }
+    if kind == CK_RECORD_UPDATE {
+        let na = coerce_sound(mut cp, materialize_node(mut cp, a), ty, line)
+        let pairs = cp.kids_vec(off, n)
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            pairs[k + 1u64] = materialize_node(mut cp, pairs[k + 1u64])
+            k += 2u64
+        }
+        let (no, nn) = cp.push_kids(pairs.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.off[i] = no
+        vm.n[i] = nn
+        return nid
+    }
+    if kind == CK_INDEX {
+        let na = materialize_node(mut cp, a)
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), CTY_INT, line)
+        let nc = if c != NO_NODE { coerce_sound(mut cp, materialize_node(mut cp, c), CTY_BOOL, line) } else { NO_NODE }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_VALUE_INDEX {
+        let na = coerce_sound(mut cp, materialize_node(mut cp, a), CTY_VALUE, line)
+        let nb = coerce_sound(mut cp, materialize_node(mut cp, b), CTY_BYTES, line)
+        let nc = coerce_sound(mut cp, materialize_node(mut cp, c), CTY_BYTES, line)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_QUERY {
+        let qi = a.to_u64()
+        let qs = materialize_node(mut cp, cp.queries[qi].source)
+        let qby = if cp.queries[qi].by_index != NO_NODE { coerce_sound(mut cp, materialize_node(mut cp, cp.queries[qi].by_index), CTY_INT, line) } else { NO_NODE }
+        let qinit = materialize_node(mut cp, cp.queries[qi].init_expr)
+        let qp = if cp.queries[qi].predicate != NO_NODE { coerce_sound(mut cp, materialize_node(mut cp, cp.queries[qi].predicate), CTY_BOOL, line) } else { NO_NODE }
+        let qb = materialize_node(mut cp, cp.queries[qi].body_expr)
+        cp.queries[qi].source = qs
+        cp.queries[qi].by_index = qby
+        cp.queries[qi].init_expr = qinit
+        cp.queries[qi].predicate = qp
+        cp.queries[qi].body_expr = qb
+        if cp.queries[qi].kind == .Fold && cp.queries[qi].acc_var != NO_NODE {
+            let acc_ty = cp.var_ty(cp.queries[qi].acc_var)
+            if cp.queries[qi].init_expr != NO_NODE {
+                cp.queries[qi].init_expr = coerce_sound(mut cp, cp.queries[qi].init_expr, acc_ty, line)
+            }
+            if cp.queries[qi].body_expr != NO_NODE {
+                cp.queries[qi].body_expr = coerce_sound(mut cp, cp.queries[qi].body_expr, acc_ty, line)
+            }
+        }
+        return nid
+    }
+    if kind == CK_PROF_SPAN || kind == CK_HOLDS || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_DATA {
+        let na = materialize_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        return nid
+    }
+    nid
+}
+
+priv fn pass_repr_analysis(mut cp: CoreProgram) {
+    let nf = cp.fns.len()
+    // 1. Fixed-point monotone upward propagation (`Sop <= Data`).
+    for _ in 0..32u64 {
+        let changed = false
+        for fi in 0..nf {
+            let b0 = cp.fns[fi].body
+            if b0 != NO_NODE {
+                if propagate_node_repr(mut cp, b0) { changed = true }
+                if cp.nodes.view_of().kind[b0.to_u64()] != CK_FAIL {
+                    let bty = cp.node_ty(b0)
+                    let rt = cp.fns[fi].ret_ty
+                    if cp.core_types.same_shape(rt, bty) {
+                        let jr = cp.core_types.join(rt, bty)
+                        if jr != rt { cp.fns[fi].ret_ty = jr; changed = true }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    // 2. Materialize solved representations (rewriting `CK_PROJECT_SOP` -> `CK_PROJECT_DATA` and inserting total `CK_ENCODE`).
+    for fi in 0..nf {
+        let b0 = cp.fns[fi].body
+        if b0 != NO_NODE {
+            let nb = materialize_node(mut cp, b0)
+            let nb_c = coerce_sound(mut cp, nb, cp.fns[fi].ret_ty, cp.fns[fi].line)
+            cp.fns[fi].body = nb_c
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Horizontal Multi-Query Fusion (`only + sum/count`)
+// ---------------------------------------------------------------------------
+
+priv fn same_core_source_path(cp: CoreProgram, a: u32, b: u32) -> bool {
+    if a == NO_NODE || b == NO_NODE { return false }
+    let na = cp.nodes.view_of()
+    let ka = na.kind[a.to_u64()]
+    let kb = na.kind[b.to_u64()]
+    // Strip zero-semantics-change `CK_DECODE(DK_OUTER)` wrapper around `unListData`.
+    if ka == CK_DECODE && na.b[a.to_u64()] == DK_OUTER {
+        return same_core_source_path(cp, na.a[a.to_u64()], b)
+    }
+    if kb == CK_DECODE && na.b[b.to_u64()] == DK_OUTER {
+        return same_core_source_path(cp, a, na.a[b.to_u64()])
+    }
+    if ka == CK_VAR && kb == CK_VAR {
+        return na.a[a.to_u64()] == na.a[b.to_u64()]
+    }
+    if (ka == CK_PROJECT_DATA || ka == CK_PROJECT_SOP) && ka == kb {
+        return na.b[a.to_u64()] == na.b[b.to_u64()] && same_core_source_path(cp, na.a[a.to_u64()], na.a[b.to_u64()])
+    }
+    false
+}
+
+priv fn core_node_mentions_var(cp: CoreProgram, nid: u32, target_vid: u32) -> bool {
+    if nid == NO_NODE { return false }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let k = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    if k == CK_VAR { return a == target_vid }
+    if k == CK_UNIT || k == CK_BOOL || k == CK_INT || k == CK_BYTES || k == CK_STR || k == CK_FN_REF || k == CK_STDLIB_REF || k == CK_SCRIPT_BYTES || k == CK_FAIL {
+        return false
+    }
+    if k == CK_LET { return core_node_mentions_var(cp, b, target_vid) || core_node_mentions_var(cp, c, target_vid) }
+    if k == CK_LET_PAT || k == CK_ASSERT || k == CK_ASSUME { return core_node_mentions_var(cp, a, target_vid) || core_node_mentions_var(cp, c, target_vid) }
+    if k == CK_LAM || k == CK_HOLDS || k == CK_OPT || k == CK_PROF_SPAN || k == CK_ENCODE || k == CK_DECODE || k == CK_VALIDATE || k == CK_PROJECT_SOP || k == CK_PROJECT_DATA {
+        return core_node_mentions_var(cp, a, target_vid)
+    }
+    if k == CK_UNARY { return core_node_mentions_var(cp, b, target_vid) }
+    if k == CK_BINARY { return core_node_mentions_var(cp, b, target_vid) || core_node_mentions_var(cp, c, target_vid) }
+    if k == CK_FALLBACK || k == CK_SEQ { return core_node_mentions_var(cp, a, target_vid) || core_node_mentions_var(cp, b, target_vid) }
+    if k == CK_IF || k == CK_INDEX || k == CK_VALUE_INDEX {
+        return core_node_mentions_var(cp, a, target_vid) || core_node_mentions_var(cp, b, target_vid) || core_node_mentions_var(cp, c, target_vid)
+    }
+    if k == CK_CALL || k == CK_CALL_FN || k == CK_STDLIB || k == CK_SCRIPT_CALL || k == CK_CTOR || k == CK_LIST_LIT {
+        if k == CK_CALL && core_node_mentions_var(cp, a, target_vid) { return true }
+        for j in 0..n.to_u64() {
+            if core_node_mentions_var(cp, cp.kids[off.to_u64() + j], target_vid) { return true }
+        }
+        return false
+    }
+    if k == CK_QUERY || k == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        if core_node_mentions_var(cp, cp.queries[qi].source, target_vid)
+            || core_node_mentions_var(cp, cp.queries[qi].by_index, target_vid)
+            || core_node_mentions_var(cp, cp.queries[qi].init_expr, target_vid)
+            || core_node_mentions_var(cp, cp.queries[qi].predicate, target_vid)
+            || core_node_mentions_var(cp, cp.queries[qi].body_expr, target_vid)
+        { return true }
+        if k == CK_ASSERT_SOME_BY_IDX && core_node_mentions_var(cp, c, target_vid) { return true }
+        return false
+    }
+    if k == CK_MATCH {
+        if core_node_mentions_var(cp, a, target_vid) { return true }
+        for j in 0..n.to_u64() {
+            if core_node_mentions_var(cp, cp.arms.view_of().body[off.to_u64() + j], target_vid) { return true }
+        }
+        return false
+    }
+    if k == CK_RECORD_UPDATE {
+        if core_node_mentions_var(cp, a, target_vid) { return true }
+        let j: u64 = 0u64
+        while j + 1u64 < n.to_u64() {
+            if core_node_mentions_var(cp, cp.kids[off.to_u64() + j + 1u64], target_vid) { return true }
+            j += 2u64
+        }
+        return false
+    }
+    false
+}
+
+priv fn unwrap_prof_query(cp: CoreProgram, nid: u32) -> Option<u32> {
+    let nv = cp.nodes.view_of()
+    let k = nv.kind[nid.to_u64()]
+    if k == CK_QUERY {
+        return .Some(nv.a[nid.to_u64()])
+    }
+    if k == CK_PROF_SPAN {
+        return unwrap_prof_query(cp, nv.a[nid.to_u64()])
+    }
+    .None
+}
+
+priv fn fuse_node(mut cp: CoreProgram, nid: u32) -> u32 {
+    if nid == NO_NODE { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_LET {
+        let maybe_q1 = unwrap_prof_query(cp, b)
+        let inner_let = c
+        let c_kind = cp.nodes.view_of().kind[inner_let.to_u64()]
+        if c_kind == CK_LET {
+            let b_var = cp.nodes.view_of().a[inner_let.to_u64()]
+            let q2_node = cp.nodes.view_of().b[inner_let.to_u64()]
+            let rest = cp.nodes.view_of().c[inner_let.to_u64()]
+            let maybe_q2 = unwrap_prof_query(cp, q2_node)
+            match maybe_q1 {
+                .Some(q1i) => match maybe_q2 {
+                    .Some(q2i) => {
+                        let q1 = q1i.to_u64()
+                        let q2 = q2i.to_u64()
+                        if !cp.queries[q1].fused
+                            && !cp.queries[q2].fused
+                            && cp.queries[q1].kind == .Only
+                            && cp.queries[q1].by_index == NO_NODE
+                            && (cp.queries[q2].kind == .Sum || cp.queries[q2].kind == .Count)
+                            && same_core_source_path(cp, cp.queries[q1].source, cp.queries[q2].source)
+                            && !core_node_mentions_var(cp, cp.queries[q2].predicate, a)
+                            && !core_node_mentions_var(cp, cp.queries[q2].body_expr, a)
+                        {
+                            let fused_rest = fuse_node(mut cp, rest)
+                            cp.queries[q1].fused = true
+                            cp.queries[q1].q2_kind = cp.queries[q2].kind
+                            cp.queries[q1].q2_var = cp.queries[q2].elem_var
+                            cp.queries[q1].q2_pred = cp.queries[q2].predicate
+                            cp.queries[q1].q2_body = cp.queries[q2].body_expr
+                            cp.queries[q1].cont_var_a = a
+                            cp.queries[q1].cont_var_b = b_var
+                            cp.queries[q1].cont_body = fused_rest
+                            cp.fused_query_count += 1u32
+                            return cp.push_node(CoreNode { kind: CK_QUERY, ty, a: q1i, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line })
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+        let nb = fuse_node(mut cp, b)
+        let nc = fuse_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_LET_PAT || kind == CK_ASSERT || kind == CK_ASSUME {
+        let na = fuse_node(mut cp, a)
+        let nc = fuse_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        let na = fuse_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    } else if kind == CK_IF || kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        let na = fuse_node(mut cp, a)
+        let nb = fuse_node(mut cp, b)
+        let nc = fuse_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_FALLBACK || kind == CK_SEQ {
+        let na = fuse_node(mut cp, a)
+        let nb = fuse_node(mut cp, b)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+    } else if kind == CK_MATCH {
+        let na = fuse_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let nb = fuse_node(mut cp, cp.arms.view_of().body[ai])
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+    }
+    nid
+}
+
+priv fn pass_fuse_queries(mut cp: CoreProgram) {
+    for fi in 0..cp.fns.len() {
+        let b0 = cp.fns[fi].body
+        if b0 != NO_NODE {
+            cp.fns[fi].body = fuse_node(mut cp, b0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Direct Short-Circuit `assert A and B` & `assert some ... by idx`
+// ---------------------------------------------------------------------------
+
+priv fn shortcut_node(mut cp: CoreProgram, nid: u32) -> u32 {
+    if nid == NO_NODE { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_ASSERT {
+        let na = shortcut_node(mut cp, a)
+        let nc = shortcut_node(mut cp, c)
+        // `assert A and B` -> nested `assert A; assert B; rest` (short-circuit without Bool join!)
+        if cp.nodes.view_of().kind[na.to_u64()] == CK_BINARY && binop_from_u32(cp.nodes.view_of().a[na.to_u64()]) == .And {
+            let lhs = cp.nodes.view_of().b[na.to_u64()]
+            let rhs = cp.nodes.view_of().c[na.to_u64()]
+            let r_assert = cp.push_node(CoreNode { kind: CK_ASSERT, ty, a: rhs, b, c: nc, off: 0u32, n: 0u32, line })
+            let l_assert = cp.push_node(CoreNode { kind: CK_ASSERT, ty, a: lhs, b, c: r_assert, off: 0u32, n: 0u32, line })
+            return shortcut_node(mut cp, l_assert)
+        }
+        // `assert some x in xs by idx where P` -> `CK_ASSERT_SOME_BY_IDX`!
+        if cp.nodes.view_of().kind[na.to_u64()] == CK_QUERY {
+            let qi = cp.nodes.view_of().a[na.to_u64()]
+            if cp.queries[qi.to_u64()].kind == .Some && cp.queries[qi.to_u64()].by_index != NO_NODE && !cp.queries[qi.to_u64()].fused {
+                return cp.push_node(CoreNode { kind: CK_ASSERT_SOME_BY_IDX, ty, a: qi, b, c: nc, off: 0u32, n: 0u32, line })
+            }
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_LET {
+        let nb = shortcut_node(mut cp, b)
+        let nc = shortcut_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_LET_PAT || kind == CK_ASSUME {
+        let na = shortcut_node(mut cp, a)
+        let nc = shortcut_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN || kind == CK_ENCODE || kind == CK_DECODE || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        let na = shortcut_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    } else if kind == CK_IF || kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        let na = shortcut_node(mut cp, a)
+        let nb = shortcut_node(mut cp, b)
+        let nc = shortcut_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_FALLBACK || kind == CK_SEQ {
+        let na = shortcut_node(mut cp, a)
+        let nb = shortcut_node(mut cp, b)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+    } else if kind == CK_MATCH {
+        let na = shortcut_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let nb = shortcut_node(mut cp, cp.arms.view_of().body[ai])
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+    }
+    nid
+}
+
+priv fn pass_assert_shortcuts(mut cp: CoreProgram) {
+    for fi in 0..cp.fns.len() {
+        let b0 = cp.fns[fi].body
+        if b0 != NO_NODE {
+            cp.fns[fi].body = shortcut_node(mut cp, b0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5: Cost-Driven `listToArray` & Bare `unListData` Hoisting
+// ---------------------------------------------------------------------------
+
+/// Parameters describing an immutable list hoisting candidate for Plutus V4 `CostModel` evaluation.
+@derive(Copy, Eq, Show)
+pub struct HoistCostQuery {
+    pub lookup_count: u32,
+    pub list_len_est: i64,
+    pub is_field_proj: bool,
+    pub is_cps: bool,
+}
+
+/// Estimate `(hoist_cpu, hoist_mem, droplist_cpu, droplist_mem)` from the live Plutus V4
+/// `CostModel` for `q.lookup_count` dynamic indexed lookups over an immutable list of estimated
+/// length `q.list_len_est` (assuming bare `unListData` + any field projection is already hoisted
+/// once for both strategies when `k >= 2`).
+pub fn estimate_hoist_vs_droplist(
+    cm: uplc.CostModel,
+    q: HoistCostQuery,
+) -> (i64, i64, i64, i64) {
+    let k = q.lookup_count.to_i64()
+    let step_cpu = cm.machine.var_cost.cpu
+    let step_mem = cm.machine.var_cost.mem
+    let avg_idx = if q.list_len_est > 1i64 { q.list_len_est / 2i64 } else { 1i64 }
+
+    let l2a_cpu = cm.builtins[uplc.BI_LIST_TO_ARRAY.to_u64()].cpu.eval(q.list_len_est, 0i64, 0i64, 0i64)
+    let l2a_mem = cm.builtins[uplc.BI_LIST_TO_ARRAY.to_u64()].mem.eval(q.list_len_est, 0i64, 0i64, 0i64)
+    let idx_cpu = cm.builtins[uplc.BI_INDEX_ARRAY.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
+    let idx_mem = cm.builtins[uplc.BI_INDEX_ARRAY.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
+    let len_cpu = cm.builtins[uplc.BI_LENGTH_OF_ARRAY.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
+    let len_mem = cm.builtins[uplc.BI_LENGTH_OF_ARRAY.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
+    let drop_cpu = cm.builtins[uplc.BI_DROP_LIST.to_u64()].cpu.eval(avg_idx, 0i64, 0i64, 0i64)
+    let drop_mem = cm.builtins[uplc.BI_DROP_LIST.to_u64()].mem.eval(avg_idx, 0i64, 0i64, 0i64)
+    let lt_cpu = cm.builtins[uplc.BI_LESS_THAN_INTEGER.to_u64()].cpu.eval(1i64, 1i64, 0i64, 0i64)
+    let lt_mem = cm.builtins[uplc.BI_LESS_THAN_INTEGER.to_u64()].mem.eval(1i64, 1i64, 0i64, 0i64)
+
+    // Both strategies hoist field projection + `unListData(xs)` once for `k >= 2`,
+    // so only the marginal `listToArray + indexArray` vs guarded `dropList` cost differs!
+    let _ = q.is_field_proj
+
+    // Guarded `dropList` + `case_list` (negative-index check `idx < 0` in both direct & CPS; ~12 CEK steps vs ~6 for `indexArray`, delta ≈ 6 steps)
+    let droplist_cpu = k * (drop_cpu + lt_cpu + 12i64 * step_cpu)
+    let droplist_mem = k * (drop_mem + lt_mem + 12i64 * step_mem)
+
+    // Hoisted `listToArray(xs)` + `indexArray` (in CPS, also needs one-time `lengthOfArray` + 2-sided bounds check per lookup)
+    let cps_once_cpu = if q.is_cps { len_cpu + 4i64 * step_cpu } else { 0i64 }
+    let cps_once_mem = if q.is_cps { len_mem + 4i64 * step_mem } else { 0i64 }
+    let cps_per_cpu = if q.is_cps { 2i64 * lt_cpu + 8i64 * step_cpu } else { 0i64 }
+    let cps_per_mem = if q.is_cps { 2i64 * lt_mem + 8i64 * step_mem } else { 0i64 }
+    let hoist_cpu = l2a_cpu + 4i64 * step_cpu + cps_once_cpu + k * (idx_cpu + 6i64 * step_cpu + cps_per_cpu)
+    let hoist_mem = l2a_mem + 4i64 * step_mem + cps_once_mem + k * (idx_mem + 6i64 * step_mem + cps_per_mem)
+
+    (hoist_cpu, hoist_mem, droplist_cpu, droplist_mem)
+}
+
+/// Decide whether hoisting `listToArray(xs)` beats bare `unListData`-hoisted guarded `dropList`
+/// under the active Plutus V4 `CostModel` and `OptimizeProfile` (`Budget`, `Balanced`, `Size`).
+pub fn should_hoist_list_to_array(
+    cm: uplc.CostModel,
+    profile: OptimizeProfile,
+    q: HoistCostQuery,
+) -> bool {
+    if q.lookup_count < 2u32 {
+        return false
+    }
+    let (h_cpu, h_mem, d_cpu, d_mem) = estimate_hoist_vs_droplist(cm, q)
+    // Cardano mainnet ExUnits fee weighting: priceMem / priceStep ≈ 800 CPU per Mem word
+    let mem_weight: i64 = 800i64
+    let h_score = h_cpu + h_mem * mem_weight
+    let d_score = d_cpu + d_mem * mem_weight
+    match profile {
+        .Budget => {
+            // Under `-O budget`, avoid paying `listToArray` CPU penalty unless CPU wins or fee-weighted win is decisive
+            h_cpu < d_cpu || (h_score + 800_000i64 < d_score && h_cpu < d_cpu + 250_000i64)
+        }
+        .Balanced => {
+            // Require clear fee-weighted savings over bare `unListData` + guarded `dropList` (typically k >= 3 direct)
+            h_score + 350_000i64 < d_score
+        }
+        .Size => {
+            // Under `-O size`, `indexArray` avoids duplicating `< 0` guard + `dropList` + `case_list` at k >= 2 direct
+            if q.is_cps {
+                return false
+            }
+            h_score < d_score
+        }
+    }
+}
+
+priv fn is_const_zero_core(cp: CoreProgram, nid: u32) -> bool {
+    if nid == NO_NODE { return false }
+    let nv = cp.nodes.view_of()
+    nv.kind[nid.to_u64()] == CK_INT && cp.ints[nv.a[nid.to_u64()].to_u64()] == 0i64
+}
+
+priv fn core_pure_path_root(cp: CoreProgram, nid: u32) -> Option<(u32, bool)> {
+    if nid == NO_NODE { return .None }
+    let nv = cp.nodes.view_of()
+    let k = nv.kind[nid.to_u64()]
+    if k == CK_DECODE && nv.b[nid.to_u64()] == DK_OUTER {
+        return core_pure_path_root(cp, nv.a[nid.to_u64()])
+    }
+    if k == CK_VAR { return .Some((nv.a[nid.to_u64()], false)) }
+    if k == CK_PROJECT_DATA || k == CK_PROJECT_SOP {
+        return match core_pure_path_root(cp, nv.a[nid.to_u64()]) {
+            .Some((r, _)) => .Some((r, true))
+            .None => .None
+        }
+    }
+    .None
+}
+
+priv fn is_list_core_node(cp: CoreProgram, nid: u32) -> bool {
+    if nid == NO_NODE { return false }
+    match cp.core_types.ty(cp.node_ty(nid)) {
+        .List(_, _) => true
+        _ => false
+    }
+}
+
+priv fn count_hoist_lookups(cp: CoreProgram, nid: u32, target: u32) -> u32 {
+    if nid == NO_NODE { return 0u32 }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let k = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    if k == CK_INDEX {
+        let hit: u32 = if !is_const_zero_core(cp, b) && same_core_source_path(cp, a, target) { 1u32 } else { 0u32 }
+        return hit + count_hoist_lookups(cp, b, target) + count_hoist_lookups(cp, c, target)
+    }
+    if k == CK_QUERY || k == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        let hit: u32 = if cp.queries[qi].kind == .Some
+            && cp.queries[qi].by_index != NO_NODE
+            && cp.queries[qi].hoisted_arr_var == NO_NODE
+            && !is_const_zero_core(cp, cp.queries[qi].by_index)
+            && same_core_source_path(cp, cp.queries[qi].source, target)
+        { 1u32 } else { 0u32 }
+        let extra = count_hoist_lookups(cp, cp.queries[qi].by_index, target)
+            + count_hoist_lookups(cp, cp.queries[qi].predicate, target)
+            + count_hoist_lookups(cp, cp.queries[qi].body_expr, target)
+        let cont = if k == CK_ASSERT_SOME_BY_IDX { count_hoist_lookups(cp, c, target) } else if cp.queries[qi].fused { count_hoist_lookups(cp, cp.queries[qi].cont_body, target) } else { 0u32 }
+        return hit + extra + cont
+    }
+    if k == CK_LET { return count_hoist_lookups(cp, b, target) + count_hoist_lookups(cp, c, target) }
+    if k == CK_LET_PAT || k == CK_ASSERT || k == CK_ASSUME { return count_hoist_lookups(cp, a, target) + count_hoist_lookups(cp, c, target) }
+    if k == CK_PROF_SPAN || k == CK_ENCODE || k == CK_DECODE || k == CK_VALIDATE || k == CK_PROJECT_SOP || k == CK_PROJECT_DATA || k == CK_OPT {
+        return count_hoist_lookups(cp, a, target)
+    }
+    if k == CK_UNARY { return count_hoist_lookups(cp, b, target) }
+    if k == CK_BINARY { return count_hoist_lookups(cp, b, target) + count_hoist_lookups(cp, c, target) }
+    if k == CK_FALLBACK || k == CK_SEQ { return count_hoist_lookups(cp, a, target) + count_hoist_lookups(cp, b, target) }
+    if k == CK_IF || k == CK_VALUE_INDEX { return count_hoist_lookups(cp, a, target) + count_hoist_lookups(cp, b, target) + count_hoist_lookups(cp, c, target) }
+    if k == CK_MATCH {
+        let tot = count_hoist_lookups(cp, a, target)
+        for j in 0..n.to_u64() {
+            tot += count_hoist_lookups(cp, cp.arms.view_of().body[off.to_u64() + j], target)
+        }
+        return tot
+    }
+    if k == CK_CALL || k == CK_CALL_FN || k == CK_STDLIB || k == CK_CTOR || k == CK_LIST_LIT {
+        let tot: u32 = if k == CK_CALL { count_hoist_lookups(cp, a, target) } else { 0u32 }
+        for j in 0..n.to_u64() {
+            tot += count_hoist_lookups(cp, cp.kids[off.to_u64() + j], target)
+        }
+        return tot
+    }
+    0u32
+}
+
+priv fn collect_hoist_targets(cp: CoreProgram, nid: u32, mut out: Vec<u32>) {
+    if nid == NO_NODE { return }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let k = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    if k == CK_INDEX && is_list_core_node(cp, a) && !is_const_zero_core(cp, b) {
+        out.push(a)
+        collect_hoist_targets(cp, b, mut out)
+        collect_hoist_targets(cp, c, mut out)
+        return
+    }
+    if k == CK_QUERY || k == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        if cp.queries[qi].kind == .Some && cp.queries[qi].by_index != NO_NODE && cp.queries[qi].hoisted_arr_var == NO_NODE && !is_const_zero_core(cp, cp.queries[qi].by_index) {
+            out.push(cp.queries[qi].source)
+        }
+        if k == CK_ASSERT_SOME_BY_IDX { collect_hoist_targets(cp, c, mut out) }
+        return
+    }
+    if k == CK_LET { collect_hoist_targets(cp, b, mut out); collect_hoist_targets(cp, c, mut out) }
+    else if k == CK_LET_PAT || k == CK_ASSERT || k == CK_ASSUME { collect_hoist_targets(cp, a, mut out); collect_hoist_targets(cp, c, mut out) }
+    else if k == CK_PROF_SPAN || k == CK_ENCODE || k == CK_DECODE || k == CK_VALIDATE || k == CK_OPT { collect_hoist_targets(cp, a, mut out) }
+    else if k == CK_UNARY { collect_hoist_targets(cp, b, mut out) }
+    else if k == CK_BINARY { collect_hoist_targets(cp, b, mut out); collect_hoist_targets(cp, c, mut out) }
+    else if k == CK_SEQ { collect_hoist_targets(cp, a, mut out); collect_hoist_targets(cp, b, mut out) }
+    else if k == CK_IF { collect_hoist_targets(cp, a, mut out); collect_hoist_targets(cp, b, mut out); collect_hoist_targets(cp, c, mut out) }
+    else if k == CK_MATCH {
+        collect_hoist_targets(cp, a, mut out)
+        for j in 0..n.to_u64() { collect_hoist_targets(cp, cp.arms.view_of().body[off.to_u64() + j], mut out) }
+    }
+}
+
+priv fn rewrite_hoisted_uses(
+    mut cp: CoreProgram,
+    nid: u32,
+    target: u32,
+    use_array: bool,
+    bound_var: u32,
+    len_var: u32,
+) {
+    if nid == NO_NODE { return }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let k = nv.kind[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    if k == CK_INDEX {
+        if !is_const_zero_core(cp, b) && same_core_source_path(cp, a, target) {
+            if use_array {
+                let vm = cp.nodes.view_of_mut()
+                vm.kind[i] = CK_INDEX_HOISTED
+                vm.a[i] = bound_var
+                vm.off[i] = len_var
+            } else {
+                let vref = cp.push_node(CoreNode { kind: CK_VAR, ty: cp.var_ty(bound_var), a: bound_var, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: nv.line[i] })
+                let vm = cp.nodes.view_of_mut()
+                vm.a[i] = vref
+            }
+        }
+        rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var)
+        rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var)
+        return
+    }
+    if k == CK_QUERY || k == CK_ASSERT_SOME_BY_IDX {
+        let qi = a.to_u64()
+        if cp.queries[qi].kind == .Some && cp.queries[qi].by_index != NO_NODE && cp.queries[qi].hoisted_arr_var == NO_NODE && same_core_source_path(cp, cp.queries[qi].source, target) {
+            if use_array {
+                cp.queries[qi].hoisted_arr_var = bound_var
+                cp.queries[qi].hoisted_len_var = len_var
+            } else {
+                let vref = cp.push_node(CoreNode { kind: CK_VAR, ty: cp.var_ty(bound_var), a: bound_var, b: 0u32, c: 0u32, off: 0u32, n: 0u32, line: cp.queries[qi].line })
+                cp.queries[qi].source = vref
+            }
+        }
+        rewrite_hoisted_uses(mut cp, cp.queries[qi].by_index, target, use_array, bound_var, len_var)
+        rewrite_hoisted_uses(mut cp, cp.queries[qi].predicate, target, use_array, bound_var, len_var)
+        rewrite_hoisted_uses(mut cp, cp.queries[qi].body_expr, target, use_array, bound_var, len_var)
+        if k == CK_ASSERT_SOME_BY_IDX { rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var) }
+        return
+    }
+    if k == CK_LET { rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var); rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var) }
+    else if k == CK_LET_PAT || k == CK_ASSERT || k == CK_ASSUME { rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var); rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var) }
+    else if k == CK_PROF_SPAN || k == CK_ENCODE || k == CK_DECODE || k == CK_VALIDATE || k == CK_OPT { rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var) }
+    else if k == CK_UNARY { rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var) }
+    else if k == CK_BINARY { rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var); rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var) }
+    else if k == CK_FALLBACK || k == CK_SEQ { rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var); rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var) }
+    else if k == CK_IF || k == CK_VALUE_INDEX {
+        rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var)
+        rewrite_hoisted_uses(mut cp, b, target, use_array, bound_var, len_var)
+        rewrite_hoisted_uses(mut cp, c, target, use_array, bound_var, len_var)
+    } else if k == CK_MATCH {
+        rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var)
+        for j in 0..n.to_u64() { rewrite_hoisted_uses(mut cp, cp.arms.view_of().body[off.to_u64() + j], target, use_array, bound_var, len_var) }
+    } else if k == CK_CALL || k == CK_CALL_FN || k == CK_STDLIB || k == CK_CTOR || k == CK_LIST_LIT {
+        if k == CK_CALL { rewrite_hoisted_uses(mut cp, a, target, use_array, bound_var, len_var) }
+        for j in 0..n.to_u64() { rewrite_hoisted_uses(mut cp, cp.kids[off.to_u64() + j], target, use_array, bound_var, len_var) }
+    }
+}
+
+priv fn hoist_pat_mark(cp: CoreProgram, pat_id: u32, mut in_scope: Vec<bool>, val: bool) {
+    if pat_id == NO_NODE { return }
+    let pv = cp.pats.view_of()
+    let i = pat_id.to_u64()
+    if i >= pv.kind.len() { return }
+    let pk = pv.kind[i]
+    let pa = pv.a[i]
+    let pb = pv.b[i]
+    let poff = pv.off[i]
+    let pn = pv.n[i]
+    if pk == CP_BIND && pa.to_u64() < in_scope.len() {
+        in_scope[pa.to_u64()] = val
+    } else if pk == CP_PAIR {
+        hoist_pat_mark(cp, pa, mut in_scope, val)
+        hoist_pat_mark(cp, pb, mut in_scope, val)
+    } else if pk == CP_LIST {
+        for k in 0..pn.to_u64() { hoist_pat_mark(cp, cp.kids[poff.to_u64() + k], mut in_scope, val) }
+        hoist_pat_mark(cp, pa, mut in_scope, val)
+    } else if pk == CP_CTOR {
+        for k in 0..pn.to_u64() { hoist_pat_mark(cp, cp.kids[poff.to_u64() + k], mut in_scope, val) }
+    }
+}
+
+priv fn hoist_in_node(mut cp: CoreProgram, nid: u32, is_cps: bool, mut in_scope: Vec<bool>, opts: CodegenOpts, cm: uplc.CostModel) -> u32 {
+    if nid == NO_NODE { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let line = nv.line[i]
+
+    if kind == CK_HOLDS || kind == CK_OPT {
+        let na = hoist_in_node(mut cp, a, true, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        return nid
+    }
+    if kind == CK_FALLBACK {
+        let na = hoist_in_node(mut cp, a, true, mut in_scope, opts, cm)
+        let nb = hoist_in_node(mut cp, b, is_cps, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        return nid
+    }
+    if kind == CK_LET || kind == CK_ASSERT || kind == CK_ASSERT_SOME_BY_IDX || kind == CK_SEQ {
+        // Attempt hoisting at the head of this statement chain (only for roots already in scope)!
+        let cands = Vec.new<u32>()
+        collect_hoist_targets(cp, nid, mut cands)
+        for ci in 0..cands.len() {
+            let src = cands[ci]
+            let (root_v, is_fp) = match core_pure_path_root(cp, src) {
+                .Some(p) => p
+                .None => continue
+            }
+            if root_v.to_u64() >= in_scope.len() || !in_scope[root_v.to_u64()] {
+                continue
+            }
+            let cnt = count_hoist_lookups(cp, nid, src)
+            if cnt < 2u32 { continue }
+            let use_array = should_hoist_list_to_array(
+                cm,
+                opts.profile,
+                HoistCostQuery { lookup_count: cnt, list_len_est: 12i64, is_field_proj: is_fp, is_cps },
+            )
+            // Clone `src` expression so `nid` doesn't share mutated subnodes
+            let src_copy = clone_node_fresh(mut cp, src, mut Map.new<u32, u32>(), Map.new<u32, u32>())
+            if use_array {
+                let list_cty = cp.node_ty(src)
+                let elem_cty = cp.core_types.list_elem_ty(list_cty)
+                let arr_var = cp.push_var("__harr", CTY_UNIT, TY_NASH_UNIT)
+                in_scope.push(true)
+                let len_var: u32 = if is_cps {
+                    in_scope.push(true)
+                    cp.push_var("__hlen", CTY_INT, TY_NASH_INT)
+                } else {
+                    NO_NODE
+                }
+                rewrite_hoisted_uses(mut cp, nid, src, true, arr_var, len_var)
+                cp.hoisted_array_count += 1u32
+                let inner = hoist_in_node(mut cp, nid, is_cps, mut in_scope, opts, cm)
+                if len_var != NO_NODE { in_scope.truncate(in_scope.len() - 1u64) }
+                in_scope.truncate(in_scope.len() - 1u64)
+                return cp.push_node(CoreNode { kind: CK_HOIST_ARRAY, ty, a: arr_var, b: src_copy, c: inner, off: len_var, n: elem_cty, line })
+            }
+            let list_cty = cp.node_ty(src)
+            let is_unlist = cp.nodes.view_of().kind[src.to_u64()] == CK_DECODE && cp.nodes.view_of().b[src.to_u64()] == DK_OUTER
+            if is_fp || is_unlist {
+                let lvar = cp.push_var("__hlist", list_cty, TY_NASH_DATA)
+                in_scope.push(true)
+                rewrite_hoisted_uses(mut cp, nid, src, false, lvar, NO_NODE)
+                let inner = hoist_in_node(mut cp, nid, is_cps, mut in_scope, opts, cm)
+                in_scope.truncate(in_scope.len() - 1u64)
+                return cp.push_node(CoreNode { kind: CK_LET, ty, a: lvar, b: src_copy, c: inner, off: 0u32, n: 0u32, line })
+            }
+        }
+    }
+    if kind == CK_LET {
+        let nb = hoist_in_node(mut cp, b, is_cps, mut in_scope, opts, cm)
+        let prev = if a.to_u64() < in_scope.len() { in_scope[a.to_u64()] } else { false }
+        if a.to_u64() < in_scope.len() { in_scope[a.to_u64()] = true }
+        let nc = hoist_in_node(mut cp, c, is_cps, mut in_scope, opts, cm)
+        if a.to_u64() < in_scope.len() { in_scope[a.to_u64()] = prev }
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_LET_PAT {
+        let na = hoist_in_node(mut cp, a, is_cps, mut in_scope, opts, cm)
+        let off_p = cp.nodes.view_of().off[i]
+        hoist_pat_mark(cp, off_p, mut in_scope, true)
+        let nc = hoist_in_node(mut cp, c, is_cps, mut in_scope, opts, cm)
+        hoist_pat_mark(cp, off_p, mut in_scope, false)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_ASSERT || kind == CK_ASSUME || kind == CK_ASSERT_SOME_BY_IDX {
+        let na = if kind == CK_ASSERT_SOME_BY_IDX { a } else { hoist_in_node(mut cp, a, is_cps, mut in_scope, opts, cm) }
+        let nc = hoist_in_node(mut cp, c, is_cps, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_LAM {
+        let off_l = cp.nodes.view_of().off[i].to_u64()
+        let n_l = cp.nodes.view_of().n[i].to_u64()
+        for k in 0..n_l {
+            let pv = cp.kids[off_l + k].to_u64()
+            if pv < in_scope.len() { in_scope[pv] = true }
+        }
+        let na = hoist_in_node(mut cp, a, false, mut in_scope, opts, cm)
+        for k in 0..n_l {
+            let pv = cp.kids[off_l + k].to_u64()
+            if pv < in_scope.len() { in_scope[pv] = false }
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    } else if kind == CK_IF {
+        let na = hoist_in_node(mut cp, a, is_cps, mut in_scope, opts, cm)
+        let nb = hoist_in_node(mut cp, b, is_cps, mut in_scope, opts, cm)
+        let nc = hoist_in_node(mut cp, c, is_cps, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_MATCH {
+        let na = hoist_in_node(mut cp, a, is_cps, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        let off = cp.nodes.view_of().off[i]
+        let n = cp.nodes.view_of().n[i]
+        for j in 0..n.to_u64() {
+            let ai = off.to_u64() + j
+            let pat = cp.arms.view_of().pat[ai]
+            hoist_pat_mark(cp, pat, mut in_scope, true)
+            let nb = hoist_in_node(mut cp, cp.arms.view_of().body[ai], is_cps, mut in_scope, opts, cm)
+            hoist_pat_mark(cp, pat, mut in_scope, false)
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+    } else if kind == CK_PROF_SPAN {
+        let na = hoist_in_node(mut cp, a, is_cps, mut in_scope, opts, cm)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    }
+    nid
+}
+
+priv fn pass_hoist_lists(mut cp: CoreProgram, opts: CodegenOpts, cm: uplc.CostModel) {
+    for fi in 0..cp.fns.len() {
+        let b0 = cp.fns[fi].body
+        if b0 != NO_NODE {
+            let in_scope = Vec.filled<bool>(cp.vars.len(), false)
+            for pi in 0..cp.fns[fi].params.len() {
+                let pv = cp.fns[fi].params[pi].to_u64()
+                if pv < in_scope.len() { in_scope[pv] = true }
+            }
+            cp.fns[fi].body = hoist_in_node(mut cp, b0, false, mut in_scope, opts, cm)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 6: Encode/Decode Cancellations & Trivial `let` Cleanup
+// ---------------------------------------------------------------------------
+
+priv fn cleanup_node(mut cp: CoreProgram, nid: u32) -> u32 {
+    if nid == NO_NODE { return nid }
+    let nv = cp.nodes.view_of()
+    let i = nid.to_u64()
+    let kind = nv.kind[i]
+    let ty = nv.ty[i]
+    let a = nv.a[i]
+    let b = nv.b[i]
+    let c = nv.c[i]
+    let off = nv.off[i]
+    let n = nv.n[i]
+    let line = nv.line[i]
+
+    if kind == CK_ENCODE {
+        let na = cleanup_node(mut cp, a)
+        let ak = cp.nodes.view_of().kind[na.to_u64()]
+        if ak == CK_DECODE && cp.nodes.view_of().b[na.to_u64()] == DK_OUTER {
+            let inner = cp.nodes.view_of().a[na.to_u64()]
+            if cp.node_ty(inner) == ty {
+                return inner
+            }
+        }
+        if ak == CK_CTOR && cp.nodes.view_of().b[na.to_u64()] == 0u32 && cp.core_types.is_data_like(ty) && ty != CTY_DATA {
+            let c_off = cp.nodes.view_of().off[na.to_u64()]
+            let c_n = cp.nodes.view_of().n[na.to_u64()]
+            let c_tag = cp.nodes.view_of().a[na.to_u64()]
+            let c_nty = cp.nodes.view_of().c[na.to_u64()]
+            let fields = cp.kids_vec(c_off, c_n)
+            for k in 0..fields.len() {
+                fields[k] = coerce_to_data_slot_mat(mut cp, fields[k], line)
+            }
+            let (no, nn) = cp.push_kids(fields.view_of())
+            return cp.push_node(CoreNode { kind: CK_CTOR, ty, a: c_tag, b: 1u32, c: c_nty, off: no, n: nn, line })
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        return nid
+    }
+    if kind == CK_DECODE {
+        let na = cleanup_node(mut cp, a)
+        let ak = cp.nodes.view_of().kind[na.to_u64()]
+        if b == DK_OUTER && ak == CK_ENCODE {
+            let inner = cp.nodes.view_of().a[na.to_u64()]
+            if cp.node_ty(inner) == ty {
+                return inner
+            }
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        return nid
+    }
+    if kind == CK_LET {
+        let nb = cleanup_node(mut cp, b)
+        let nc = cleanup_node(mut cp, c)
+        if cp.nodes.view_of().kind[nc.to_u64()] == CK_VAR && cp.nodes.view_of().a[nc.to_u64()] == a && cp.nodes.view_of().kind[nb.to_u64()] != CK_VALIDATE {
+            return nb
+        }
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+        return nid
+    }
+    if kind == CK_LET_PAT || kind == CK_ASSERT || kind == CK_ASSUME || kind == CK_ASSERT_SOME_BY_IDX {
+        let na = if kind == CK_ASSERT_SOME_BY_IDX { a } else { cleanup_node(mut cp, a) }
+        let nc = cleanup_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.c[i] = nc
+    } else if kind == CK_LAM || kind == CK_HOLDS || kind == CK_OPT || kind == CK_PROF_SPAN || kind == CK_VALIDATE || kind == CK_PROJECT_SOP || kind == CK_PROJECT_DATA {
+        let na = cleanup_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+    } else if kind == CK_UNARY {
+        let nb = cleanup_node(mut cp, b)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+    } else if kind == CK_BINARY || kind == CK_HOIST_ARRAY || kind == CK_INDEX_HOISTED {
+        let nb = cleanup_node(mut cp, b)
+        let nc = cleanup_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_FALLBACK || kind == CK_SEQ {
+        let na = cleanup_node(mut cp, a)
+        let nb = cleanup_node(mut cp, b)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+    } else if kind == CK_IF || kind == CK_INDEX || kind == CK_VALUE_INDEX {
+        let na = cleanup_node(mut cp, a)
+        let nb = cleanup_node(mut cp, b)
+        let nc = cleanup_node(mut cp, c)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.b[i] = nb
+        vm.c[i] = nc
+    } else if kind == CK_CALL || kind == CK_CALL_FN || kind == CK_STDLIB || kind == CK_SCRIPT_CALL || kind == CK_CTOR || kind == CK_LIST_LIT {
+        if kind == CK_CALL {
+            let na = cleanup_node(mut cp, a)
+            let vm = cp.nodes.view_of_mut()
+            vm.a[i] = na
+        }
+        let kids = cp.kids_vec(off, n)
+        for k in 0..kids.len() { kids[k] = cleanup_node(mut cp, kids[k]) }
+        let (no, nn) = cp.push_kids(kids.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.off[i] = no
+        vm.n[i] = nn
+    } else if kind == CK_RECORD_UPDATE {
+        let na = cleanup_node(mut cp, a)
+        let pairs = cp.kids_vec(off, n)
+        let k: u64 = 0u64
+        while k + 1u64 < pairs.len() {
+            pairs[k + 1u64] = cleanup_node(mut cp, pairs[k + 1u64])
+            k += 2u64
+        }
+        let (no, nn) = cp.push_kids(pairs.view_of())
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        vm.off[i] = no
+        vm.n[i] = nn
+    } else if kind == CK_MATCH {
+        let na = cleanup_node(mut cp, a)
+        let vm = cp.nodes.view_of_mut()
+        vm.a[i] = na
+        for k in 0..n.to_u64() {
+            let ai = off.to_u64() + k
+            let nb = cleanup_node(mut cp, cp.arms.view_of().body[ai])
+            let avm = cp.arms.view_of_mut()
+            avm.body[ai] = nb
+        }
+    }
+    nid
+}
+
+priv fn pass_cleanup(mut cp: CoreProgram) {
+    for fi in 0..cp.fns.len() {
+        let b0 = cp.fns[fi].body
+        if b0 != NO_NODE {
+            cp.fns[fi].body = cleanup_node(mut cp, b0)
+        }
+    }
+}

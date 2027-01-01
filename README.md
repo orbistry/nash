@@ -95,30 +95,30 @@ All 6 real-world validators were compiled in silent release mode (Nash `--releas
 
 | Validator | Nash (`-O balanced`) | Aiken (Idiomatic) | Aiken (Hand-Tuned / Fused) | Nash vs Aiken Idiomatic |
 |---|---:|---:|---:|---:|
-| `escrow` | **249 B** | 640 B | 453 B (`drop_list`+`Value`) | **2.57× smaller** (1.82× vs tuned) |
-| `vesting` | **207 B** | 376 B | — | **1.82× smaller** |
+| `escrow` | **247 B** | 640 B | 453 B (`drop_list`+`Value`) | **2.59× smaller** (1.83× vs tuned) |
+| `vesting` | **204 B** | 376 B | — | **1.84× smaller** |
 | `multisig` | **135 B** | 193 B | — | **1.43× smaller** |
-| `amm_pool` | **277 B** | 963 B | 862 B (single-pass + `Value`) | **3.48× smaller** (3.11× vs fused+Val) |
-| `batch_payout` (3-idx) | **230 B** | 652 B | 490 B (`drop_list`+`Value`) | **2.83× smaller** (2.13× vs tuned) |
+| `amm_pool` | **274 B** | 963 B | 862 B (single-pass + `Value`) | **3.51× smaller** (3.15× vs fused+Val) |
+| `batch_payout` (3-idx) | **225 B** | 652 B | 490 B (`drop_list`+`Value`) | **2.90× smaller** (2.18× vs tuned) |
 | `governance_guard` | **338 B** | 647 B | — | **1.91× smaller** |
 
 #### Execution Budget (Plutus V4 / Dijkstra `CostModel`, Lower is Better)
 
 | Validator / Case | Nash (`-O balanced`) CPU / Mem / Steps | Aiken `v1.1.24` CPU / Mem / Steps | Nash vs Aiken |
 |---|---:|---:|---|
-| `escrow` `claim_16out_idx12` | **7.72M / 27.3k / 213** | 25.13M / 77.2k / 601 *(tuned: 17.35M / 47.0k / 368)* | **3.26× CPU · 2.83× Mem** *(tuned: 2.25× / 1.72×)* |
-| `escrow` `cancel` | **3.08M / 16.5k / 132** | 9.76M / 29.9k / 235 | **3.17× CPU · 1.81× Mem** |
-| `vesting` `claim_10sig` | **6.36M / 33.5k / 266** | 19.28M / 60.0k / 487 | **3.03× CPU · 1.79× Mem** |
-| `vesting` `reclaim_10sig` | **5.12M / 27.3k / 214** | 14.84M / 48.8k / 393 | **2.90× CPU · 1.78× Mem** |
+| `escrow` `claim_16out_idx12` | **7.67M / 27.0k / 211** | 25.13M / 77.2k / 601 *(tuned: 17.35M / 47.0k / 368)* | **3.28× CPU · 2.86× Mem** *(tuned: 2.26× / 1.74×)* |
+| `escrow` `cancel` | **3.03M / 16.2k / 130** | 9.76M / 29.9k / 235 | **3.22× CPU · 1.85× Mem** |
+| `vesting` `claim_10sig` | **6.31M / 33.2k / 264** | 19.28M / 60.0k / 487 | **3.06× CPU · 1.81× Mem** |
+| `vesting` `reclaim_10sig` | **5.07M / 27.0k / 212** | 14.84M / 48.8k / 393 | **2.93× CPU · 1.80× Mem** |
 | `multisig` `3of5_10sig` | **18.43M / 98.6k / 744** | 46.41M / 161.0k / 1,318 | **2.52× CPU · 1.63× Mem** |
-| `amm_pool` `swap_16out` | **64.77M / 97.3k / 743** | 136.01M / 277.0k / 2,186 *(fused+Val: 133.54M / 256.4k / 2,055)* | **2.10× CPU · 2.85× Mem** *(fused+Val: 2.06× / 2.63×)* |
-| `batch_payout` `16out (2,9,14)` | **13.50M / 28.5k / 225** | 46.71M / 138.5k / 1,074 *(tuned: 27.90M / 63.4k / 498)* | **3.46× CPU · 4.86× Mem** *(tuned: 2.07× / 2.22×)* |
+| `amm_pool` `swap_16out` | **64.72M / 97.0k / 741** | 136.01M / 277.0k / 2,186 *(fused+Val: 133.54M / 256.4k / 2,055)* | **2.10× CPU · 2.86× Mem** *(fused+Val: 2.06× / 2.64×)* |
+| `batch_payout` `16out (2,9,14)` | **13.41M / 27.9k / 221** | 46.71M / 138.5k / 1,074 *(tuned: 27.90M / 63.4k / 498)* | **3.48× CPU · 4.97× Mem** *(tuned: 2.08× / 2.27×)* |
 | `governance` `voting` | **10.15M / 26.2k / 199** | 20.03M / 45.0k / 349 | **1.97× CPU · 1.72× Mem** |
 | `governance` `certifying_deleg` | **3.31M / 17.9k / 140** | 11.48M / 38.4k / 300 | **3.47× CPU · 2.15× Mem** |
 | `governance` `rewarding` | **9.99M / 27.2k / 206** | 18.64M / 46.5k / 358 | **1.87× CPU · 1.71× Mem** |
 | `governance` `proposing_treasury` | **3.55M / 18.5k / 142** | 12.43M / 38.6k / 302 | **3.50× CPU · 2.08× Mem** |
 
-- Gains come from combining **UPLC 1.2+ native casing** (`case` on `Data`/`List`/`Pair`/`Bool`, zero `unConstrData`/`ifThenElse`/`chooseList`/`delay` overhead) with **Nash compiler optimizations** (sparse 16-field `Tx` `Data` projection, peeled `let?` record field reuse, direct short-circuiting `assert` / `assert some ... by idx`, automatic horizontal `only`+`sum` query fusion with zero intermediate `constr` allocations, query LICM + per-element projection CSE, native `unBData`+`equalsByteString` / `unIData`+`equalsInteger` leaf comparisons, single-switch nested enum dispatch, and Slotted E-Graph closed-eclass CSE).
+- Gains come from combining **UPLC 1.2+ native casing** (`case` on `Data`/`List`/`Pair`/`Bool`, zero `unConstrData`/`ifThenElse`/`chooseList`/`delay` overhead) with **Nash compiler optimizations** (typed monomorphic `Core` IR with explicit `Sop` vs `Data` representation types, sparse 16-field `Tx` `Data` projection, peeled `let?` record field reuse, direct short-circuiting `assert` / `assert some ... by idx`, automatic horizontal `only`+`sum` query fusion with zero intermediate `constr` allocations, query LICM + per-element projection CSE, native `unBData`+`equalsByteString` / `unIData`+`equalsInteger` leaf comparisons, single-switch nested enum dispatch, and Slotted E-Graph CBV head-of-case reduction + closed-eclass CSE).
 
 
 

@@ -657,6 +657,68 @@ priv fn saturation_step(
                                 _ => {}
                             }
                         }
+                    } else {
+                        // 3a-strict. Exact CBV head-of-case reduction:
+                        // `(λb. case b brs...) arg` -> `case arg brs...` when `b` is unused in every branch.
+                        let fnodes_ni = eg.first_node(fr.id)
+                        while fnodes_ni != EG_NONE {
+                            let fnodes_nd = eg.node(fnodes_ni)
+                            fnodes_ni = eg.next_node(fnodes_ni)
+                            match fnodes_nd {
+                                .Lam(b, body) => {
+                                    let fresh_b = eg.fresh_slot()
+                                    let m2 = eg.map_insert(fr.map, b, fresh_b)
+                                    let mapped_body = eg.find(AppliedId { id: body.id, map: eg.compose(body.map, m2) })
+                                    let bni = eg.first_node(mapped_body.id)
+                                    while bni != EG_NONE {
+                                        let bnd = eg.node(bni)
+                                        bni = eg.next_node(bni)
+                                        match bnd {
+                                            .Case(sc, brs) => {
+                                                let msc = eg.find(AppliedId { id: sc.id, map: eg.compose(sc.map, mapped_body.map) })
+                                                let sc_is_b = false
+                                                let sni = eg.first_node(msc.id)
+                                                while sni != EG_NONE {
+                                                    let snd = eg.node(sni)
+                                                    sni = eg.next_node(sni)
+                                                    match snd {
+                                                        .Var(sv) => {
+                                                            if eg.map_get_or(msc.map, sv, sv) == fresh_b {
+                                                                sc_is_b = true
+                                                                break
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                                if sc_is_b {
+                                                    let used_in_br = false
+                                                    let mapped_brs = Vec.with_capacity<AppliedId>(brs.len())
+                                                    for k in 0..brs.len() {
+                                                        let br_k = eg.kid(brs, k)
+                                                        let mbr = AppliedId { id: br_k.id, map: eg.compose(br_k.map, mapped_body.map) }
+                                                        let u_bud: u32 = 128u32
+                                                        if count_slot_uses(mut eg, mbr, fresh_b, 0u32, mut u_bud) > 0u32 {
+                                                            used_in_br = true
+                                                            break
+                                                        }
+                                                        mapped_brs.push(mbr)
+                                                    }
+                                                    if !used_in_br {
+                                                        let kr = eg.push_kids(mapped_brs)
+                                                        let reduced = eg.add(.Case(ar, kr))
+                                                        pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: reduced })
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
                     }
 
                     // 3b. Builtin rules (Data<->Native cancellations, dropList fusion, identities, VM constant fold)
