@@ -138,17 +138,11 @@ pub fn token_text(src: str, tok: Token) -> str {
 }
 
 /// Decode a Nash integer literal (stripping `_` digit separators).
-pub fn decode_int_lit(text: str) -> i64 {
-    let bytes = std.bytes.of_str(text)
-    let acc: i64 = 0i64
-    for i in 0..bytes.len() {
-        let c = bytes[i]
-        if c == 95u8 {
-            continue
-        }
-        acc = acc * 10i64 + (c - 48u8).to_i64()
+pub fn decode_int_lit(text: str, span: Span) -> std.bigint.BigInt fails { CompileError } {
+    let digits = text.replace("_", "")
+    std.bigint.BigInt.parse(digits) catch {
+        _ => fail diag_err(span, "nash::lex::invalid_int", "invalid integer literal", "integer literal cannot be represented")
     }
-    acc
 }
 
 /// Decode a `#dead_beef` hex literal into raw bytes.

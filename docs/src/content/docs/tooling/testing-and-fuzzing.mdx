@@ -13,10 +13,24 @@ Write `test` blocks directly alongside your validators and helpers. Annotate any
 @budget(cpu: 80_000_000, mem: 250_000, size: 1200)
 test "swap stays under budget":
     let ctx = mock_swap_ctx(500_000)
-    assert holds(pool(ctx))
+    pool(ctx)
 ```
 
 All three fields (`cpu`, `mem`, `size`) are optional; specify any subset you want to gate. If a refactor regresses execution cost or compiled Flat bytes past the ceiling, `nash test` fails immediately.
+
+## Tests that must fail
+
+Put `fail` before the colon when the body must abort. Such a test passes when the script rejects its input, and fails when the script accepts it:
+
+```nash
+test "seller cancels":
+    escrow(cancel_ctx(seller))
+
+test "cancel by someone else is rejected" fail:
+    escrow(cancel_ctx(thief))
+```
+
+The first abort ends the test, so check one rejection per test. Running out of budget does not count as a rejection.
 
 ## Filtering and listing (`-k`, `--exact`, `--list`)
 
@@ -44,28 +58,30 @@ nash test . --profile
 Profiling instruments `assert`, `let?` / `let!` / `let*`, and queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, fused groups, `xs[i]`) using opt-in `BI_TRACE` timestamps on `packages/uplc` (zero hot-path overhead when disabled). Nash subtracts trace instrumentation overhead automatically and reports:
 
 - Hit counts per constraint
-- Self and total CPU & Mem percentages (including inside `script` calls wrapped in `holds(...)`)
+- Self and total CPU & Mem percentages (including inside `script` calls)
 
 ## Type-driven property fuzzing (`fuzz`)
 
 `fuzz` blocks derive generators and automatic shrinking directly from Nash parameter types — including primitives (`Int`, `Bytes`, `Bool`, `String`), lists, records, sum enums, `distinct` newtypes, and generic user types.
 
-Use `assume` to filter preconditions without counting discarded trials as failures:
+Use `assume` to filter preconditions without counting discarded trials as failures. In a `fail` fuzz, every generated case must abort:
 
 ```nash
-fuzz "escrow cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
-    assume seller_bs != other_bs
-    let seller_pkh = PubKeyHash(seller_bs)
-    let other_pkh = PubKeyHash(other_bs)
+fn cancel_ctx(seller: PubKeyHash, signer: PubKeyHash, price: Int) -> ScriptContext:
     let datum = EscrowDatum {
-        seller: address.from_pub_key(seller_pkh),
-        beneficiary: other_pkh,
+        seller: address.from_pub_key(seller),
+        beneficiary: signer,
         price: price,
     }
-    let ok_tx = mock.tx() { signatories: [seller_pkh] }
-    let bad_tx = mock.tx() { signatories: [other_pkh] }
-    assert holds(escrow(mock.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
-    assert not holds(escrow(mock.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    let tx = mock.tx() { signatories: [signer] }
+    mock.spend_ctx(tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))
+
+fuzz "any seller can cancel"(seller: Bytes, price: Int):
+    escrow(cancel_ctx(PubKeyHash(seller), PubKeyHash(seller), price))
+
+fuzz "nobody but the seller can cancel"(seller: Bytes, other: Bytes, price: Int) fail:
+    assume seller != other
+    escrow(cancel_ctx(PubKeyHash(seller), PubKeyHash(other), price))
 ```
 
 ### Controlling trial count and reproducibility

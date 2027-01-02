@@ -20,37 +20,30 @@ script multisig(config: MultisigConfig, ctx: ScriptContext):
     let signed = count k in config.signers where k in signatories
     assert signed >= config.threshold
 
-@budget(cpu: 250_000_000, mem: 800_000)
-test "2-of-3 threshold multisig with real ScriptContext":
-    let k1 = PubKeyHash(#01)
-    let k2 = PubKeyHash(#02)
-    let k3 = PubKeyHash(#03)
-    let k4 = PubKeyHash(#04)
-    let cfg = MultisigConfig { signers: [k1, k2, k3], threshold: 2 }
+fn two_of_three(threshold: Int) -> MultisigConfig:
+    MultisigConfig { signers: [PubKeyHash(#01), PubKeyHash(#02), PubKeyHash(#03)], threshold: threshold }
 
-    assert has_at_least_one(cfg.signers)
+fn signed_by(signatories: List<PubKeyHash>) -> ScriptContext:
+    mock.spend_ctx(mock.tx() { signatories: signatories }, data.int(0), data.int(0))
+
+test "has_at_least_one works for any element type":
+    assert has_at_least_one([PubKeyHash(#01)])
     assert has_at_least_one([1, 2, 3])
     assert not has_at_least_one([])
 
-    let tx_2 = mock.tx() { signatories: [k1, k3] }
-    let tx_3 = mock.tx() { signatories: [k1, k2, k3] }
-    let tx_1 = mock.tx() { signatories: [k1, k4] }
-    let unit_d = data.int(0)
+@budget(cpu: 250_000_000, mem: 800_000)
+test "enough signers pass":
+    multisig(two_of_three(2), signed_by([PubKeyHash(#01), PubKeyHash(#03)]))
+    multisig(two_of_three(2), signed_by([PubKeyHash(#01), PubKeyHash(#02), PubKeyHash(#03)]))
+    multisig(two_of_three(3), signed_by([PubKeyHash(#01), PubKeyHash(#02), PubKeyHash(#03)]))
 
-    -- 2 valid signers pass
-    assert holds(multisig(cfg, mock.spend_ctx(tx_2, unit_d, unit_d)))
-    -- 3 valid signers pass
-    assert holds(multisig(cfg, mock.spend_ctx(tx_3, unit_d, unit_d)))
-    -- Only 1 valid signer fails
-    assert not holds(multisig(cfg, mock.spend_ctx(tx_1, unit_d, unit_d)))
-    -- Updating threshold to 3 rejects 2 signers
-    let strict_cfg = cfg { threshold: 3 }
-    assert not holds(multisig(strict_cfg, mock.spend_ctx(tx_2, unit_d, unit_d)))
-    assert holds(multisig(strict_cfg, mock.spend_ctx(tx_3, unit_d, unit_d)))
+test "a signature from outside the config does not count" fail:
+    multisig(two_of_three(2), signed_by([PubKeyHash(#01), PubKeyHash(#04)]))
+
+test "two signers are rejected when the threshold is three" fail:
+    multisig(two_of_three(3), signed_by([PubKeyHash(#01), PubKeyHash(#03)]))
 
 fuzz "multisig with threshold 1 passes when head signer signs"(k1_bs: Bytes, k2_bs: Bytes):
     let k1 = PubKeyHash(k1_bs)
-    let k2 = PubKeyHash(k2_bs)
-    let cfg = MultisigConfig { signers: [k1, k2], threshold: 1 }
-    let tx = mock.tx() { signatories: [k1] }
-    assert holds(multisig(cfg, mock.spend_ctx(tx, data.int(0), data.int(0))))
+    let cfg = MultisigConfig { signers: [k1, PubKeyHash(k2_bs)], threshold: 1 }
+    multisig(cfg, signed_by([k1]))

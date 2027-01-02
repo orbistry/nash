@@ -1,0 +1,558 @@
+namespace nash
+
+priv fn error_code(src: str) -> str {
+    let code = ""
+    let _ = check_source(src) catch {
+        CompileError.Error(d) => {
+            code = match d.code {
+                .Some(c) => c.clone()
+                .None => "uncoded"
+            }
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    code
+}
+
+priv fn build_error_code(src: str) -> str {
+    let code = ""
+    let _ = run_source_tests(src, CodegenOpts.release_unoptimized()) catch {
+        CompileError.Error(d) => {
+            code = match d.code {
+                .Some(c) => c.clone()
+                .None => "uncoded"
+            }
+            Vec.new<TestRunResult>()
+        }
+    }
+    code
+}
+
+test "a match must cover every value" {
+    let head = "type Color:\n    Red\n    Blue(n: Int)\n\n"
+    let missing = [
+        "fn f(c: Color) -> Int:\n    match c:\n        Color::Red -> 1\n",
+        "fn f(c: Option<Color>) -> Int:\n    match c:\n        Option::Some(Color::Red) -> 1\n        Option::None -> 2\n",
+        "fn f(n: Int) -> Int:\n    match n:\n        0 -> 1\n",
+        "fn f(xs: List<Int>) -> Int:\n    match xs:\n        [] -> 0\n        [x] -> x\n",
+        "fn f(xs: List<Int>) -> Int:\n    match xs:\n        [] -> 0\n        [1, .._] -> 1\n",
+        "fn f(p: Pair<Bool, Bool>) -> Int:\n    match p:\n        (true, _) -> 1\n        (_, true) -> 2\n",
+        "fn f(b: Bool) -> Int:\n    match b:\n        true -> 1\n        false if 1 == 1 -> 2\n",
+        "fn? f(n: Int) -> Int:\n    match n:\n        0 -> 1\n",
+        "script s(c: Color):\n    match c:\n        Color::Red -> ()\n",
+    ]
+    for i in 0..missing.len() {
+        assert(error_code("${head}${missing[i]}") == "nash::type::non_exhaustive_match")
+    }
+    let covered = [
+        "fn f(c: Option<Color>) -> Int:\n    match c:\n        Option::Some(Color::Red) -> 1\n        Option::None -> 2\n        Option::Some(Color::Blue(n)) -> n\n",
+        "fn f(xs: List<Int>) -> Int:\n    match xs:\n        [] -> 0\n        [a] -> a\n        [a, b, .._] -> a + b\n",
+        "fn f(p: Pair<Bool, Bool>) -> Int:\n    match p:\n        (true, _) -> 1\n        (_, true) -> 2\n        (false, false) -> 3\n",
+        "fn? f(n: Int) -> Int:\n    match n:\n        0 -> 1\n        _ -> fail()\n",
+    ]
+    for i in 0..covered.len() {
+        assert(error_code("${head}${covered[i]}") == "")
+    }
+    assert(error_code("fn f(o: Option<Int>) -> Int:\n    let Option::Some(x) = o\n    x\n") == "nash::type::refutable_pattern")
+}
+
+test "a failable function cannot be used as a total one" {
+    let head = "import list\n\nfn? pos(n: Int) -> Int:\n    assert n > 0\n    n\n\nfn app(f: fn(Int) -> Int, x: Int) -> Int:\n    f(x)\n\n"
+    let mismatch = [
+        "fn f(x: Int) -> Int:\n    app(pos, x)\n",
+        "fn f(x: Int) -> Int:\n    app(y -> pos(y), x)\n",
+        "fn f(x: Int) -> Int:\n    app(pos(_), x)\n",
+        "fn f(x: Int) -> fn(Int) -> Int:\n    y -> pos(y)\n",
+        "fn f(xs: List<Int>) -> List<Int>:\n    let m = list.map\n    m(pos, xs)\n",
+    ]
+    for i in 0..mismatch.len() {
+        assert(error_code("${head}${mismatch[i]}") == "nash::type::mismatch")
+    }
+    let failable_call = [
+        "fn f(xs: List<Int>) -> List<Int>:\n    list.map(pos, xs)\n",
+        "fn f(xs: List<Int>) -> List<Int>:\n    xs |> list.map(y -> pos(y))\n",
+        "fn f(x: Int) -> Int:\n    let g = y -> pos(y)\n    g(x)\n",
+        "fn f(b: Bool) -> Int:\n    let g = if b:\n        y -> y\n    else:\n        y -> pos(y)\n    g(0)\n",
+    ]
+    for i in 0..failable_call.len() {
+        assert(error_code("${head}${failable_call[i]}") == "nash::effect::failable_in_total")
+    }
+    assert(error_code("${head}fn f(x: Int) -> fn?(Int) -> Int:\n    y -> pos(y)\n") == "")
+}
+
+test "type parameters stay abstract and types stay finite" {
+    assert(error_code("fn f<A>(x: A) -> A:\n    1\n") == "nash::type::mismatch")
+    assert(error_code("fn f<A, B>(x: A, y: B) -> A:\n    y\n") == "nash::type::mismatch")
+    assert(error_code("fn f<A>(x: A) -> A:\n    x + 1\n") == "nash::type::mismatch")
+    assert(error_code("fn f(n: Int) -> Int:\n    let g = x -> x(x)\n    n\n") == "nash::type::infinite_type")
+    let endless = [
+        "type T = distinct List<T>\n",
+        "type Id<A> = distinct A\n\ntype T = distinct Id<Id<T>>\n",
+        "type Id<A> = distinct A\n\ntype Two<A, B> = distinct Pair<A, B>\n\ntype T = distinct Two<Id<Int>, Two<Int, Id<T>>>\n",
+    ]
+    for i in 0..endless.len() {
+        assert(error_code(endless[i]) == "nash::type::infinite_type")
+    }
+    assert(error_code("type Id<A> = distinct A\n\ntype Kids = distinct Id<Id<List<Node>>>\n\ntype Node:\n    kids: Kids\n") == "")
+    assert(error_code("type T = List<T>\n\nfn f(x: T) -> Int:\n    1\n") == "nash::type::infinite_type")
+    let grow = "fn f<A>(n: Int, x: A) -> Int:\n    if n == 0:\n        0\n    else:\n        f(n - 1, [x]) + f(n - 1, (x, x))\n\ntest \"t\":\n    assert f(3, 1) == 0\n"
+    assert(build_error_code(grow) == "nash::type::polymorphic_recursion")
+}
+
+test "functions cannot be compared, encoded, or decoded" {
+    let head = "import data\n\ntype H:\n    f: fn(Int) -> Int\n\n"
+    let bad = [
+        "fn f(x: H, y: H) -> Bool:\n    x == y\n",
+        "fn f(g: fn(Int) -> Int) -> Data:\n    data.to_data(g)\n",
+        "fn? f(raw: Data) -> Int:\n    let? h: H = raw\n    1\n",
+        "script s(h: H):\n    assert true\n",
+    ]
+    for i in 0..bad.len() {
+        assert(error_code("${head}${bad[i]}") == "nash::type::function_not_data")
+    }
+    let generic = "fn same<A>(x: A, y: A) -> Bool:\n    x == y\n\ntest \"t\":\n    let h = H { f: n -> n }\n    assert same(h, h)\n"
+    assert(build_error_code("${head}${generic}") == "nash::type::function_not_data")
+}
+
+test "a name is declared once" {
+    let dups = [
+        "fn f() -> Int:\n    1\n\nfn f() -> Int:\n    2\n",
+        "const f: Int = 1\n\nfn f() -> Int:\n    2\n",
+        "type T:\n    a: Int\n\ntype T:\n    b: Int\n",
+        "type T:\n    a: Int\n    a: Bytes\n",
+        "type T:\n    X\n    X(n: Int)\n",
+        "fn f(x: Int, x: Int) -> Int:\n    x\n",
+        "fn f(p: Pair<Int, Int>) -> Int:\n    let (a, a) = p\n    a\n",
+        "fn f() -> fn(Int, Int) -> Int:\n    (x, x) -> x\n",
+        "type T:\n    a: Int\n    b: Int\n\nfn f() -> T:\n    T { a: 1, a: 2 }\n",
+    ]
+    for i in 0..dups.len() {
+        assert(error_code(dups[i]) == "nash::resolve::duplicate_declaration")
+    }
+}
+
+test "integer literals have no size limit" {
+    assert_passes_in_every_mode("import data
+
+fn which(n: Int) -> Int:
+    match n:
+        123456789012345678901234567890 -> 1
+        -123456789012345678901234567890 -> 2
+        _ -> 3
+
+test \"big\":
+    assert 9223372036854775807 + 1 == 9_223_372_036_854_775_808
+    assert 123456789012345678901234567890 * 10 == 1234567890123456789012345678900
+    assert which(123456789012345678901234567890) == 1
+    assert which(-123456789012345678901234567890) == 2
+    let? n: Int = data.to_data(123456789012345678901234567890)
+    assert which(n) == 1
+")?
+    let code = ""
+    let _ = check_source("@budget(cpu: 99999999999999999999)\ntest \"t\":\n    assert true\n") catch {
+        CompileError.Error(d) => {
+            code = match d.code { .Some(c) => c.clone(), .None => "" }
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(code == "nash::parse::budget_out_of_range")
+}
+
+test "newtype patterns unwrap" {
+    assert_passes_in_every_mode("
+type Id = distinct Bytes
+type Wrap<A> = distinct Option<A>
+
+fn or_zero(w: Wrap<Int>) -> Int:
+    match w:
+        Wrap(Option::Some(x)) -> x
+        Wrap(Option::None) -> 0
+
+script by_id(o: Option<Id>):
+    match o:
+        Option::Some(Id(b)) ->
+            assert b == #aa
+        Option::None -> fail()
+
+test \"newtypes\":
+    assert or_zero(Wrap(Option::Some(4))) == 4
+    assert or_zero(Wrap(Option::None)) == 0
+    let Id(b) = Id(#bb)
+    assert b == #bb
+    by_id(Option::Some(Id(#aa)))
+
+test \"wrong id\" fail:
+    by_id(Option::Some(Id(#bb)))
+
+test \"no id\" fail:
+    by_id(Option::None)
+")?
+}
+
+test "generic functions are compiled for the types they are used at" {
+    assert_passes_in_every_mode("import list
+
+type Box<T>:
+    value: T
+
+fn same<A>(x: A, y: A) -> Bool:
+    x == y
+
+fn wrap<A>(x: A) -> List<A>:
+    [x]
+
+fn each<A, B>(f: fn(A) -> B, xs: List<A>) -> List<B>:
+    match xs:
+        [] -> []
+        [h, ..t] -> [f(h)] ++ each(f, t)
+
+fn at_even<A>(xs: List<A>, v: A) -> Bool:
+    match xs:
+        [] -> false
+        [h, ..t] -> h == v or at_odd(t, v)
+
+fn at_odd<A>(xs: List<A>, v: A) -> Bool:
+    match xs:
+        [] -> false
+        [_, ..t] -> at_even(t, v)
+
+fn? find<A>(v: A, xs: List<A>) -> A:
+    some x in xs where x == v
+
+fn steps<A>(n: Int, x: A) -> Int:
+    if n == 0:
+        0
+    else:
+        1 + steps(n - 1, [7])
+
+script inside(b: Box<List<Int>>, v: Int):
+    assert v in b.value
+    assert same(b.value, b.value)
+
+test \"generics\":
+    assert same(1, 1) and same(#aa, #aa) and same(true, true) and same(\"a\", \"a\")
+    assert not same((1, #aa), (1, #bb))
+    assert wrap(1) == [1]
+    assert each(x -> x + 1, [1, 2]) == [2, 3]
+    assert each(wrap, [1, 2]) == [[1], [2]]
+    assert list.map(same(1, _), [1, 2]) == [true, false]
+    assert at_even([1, 2, 3], 3)
+    assert not at_even([1, 2, 3], 2)
+    assert find(2, [1, 2]) == 2
+    assert steps(3, #aa) == 3
+    inside(Box { value: [1, 2] }, 2)
+
+test \"generics rejects find(3, [1, 2])\" fail:
+    let _ = find(3, [1, 2])
+
+test \"generics rejects inside(Box  value: [1, 2] , 3)\" fail:
+    inside(Box { value: [1, 2] }, 3)
+")?
+}
+
+test "a function never sees its caller's locals" {
+    assert_passes_in_every_mode("const base: Int = 7
+
+fn helper(x: Int) -> Int:
+    x * 2
+
+fn add_base(x: Int) -> Int:
+    x + base
+
+fn use_helper(x: Int) -> Int:
+    helper(x) + 1
+
+fn? above_base(x: Int) -> Int:
+    assert x > base
+    x
+
+fn app(f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+script s(base: Int, v: Int):
+    assert add_base(v) == 8
+    assert base == 100
+
+test \"scopes\":
+    let base = 100
+    let helper = x -> x * 100
+    assert add_base(1) == 8
+    assert app(add_base, 1) == 8
+    assert use_helper(4) == 9
+    assert above_base(50) == 50
+    assert (sum add_base(base) for base in [1, 2]) == 17
+    assert base == 100 and helper(1) == 100
+    s(100, 1)
+
+test \"scopes rejects above_base(3)\" fail:
+    let _ = above_base(3)
+")?
+}
+
+test "expected function types reach lambda bodies" {
+    assert_passes_in_every_mode("type P:
+    a: Int
+
+type Handlers:
+    get: fn(P) -> Int
+
+const GET: fn(P) -> Int = p -> p.a
+
+fn getter(double: Bool) -> fn(P) -> Int:
+    if double:
+        p -> p.a * 2
+    else:
+        p -> p.a
+
+fn mk(k: Int) -> fn?(Int) -> Int:
+    n -> n + k
+
+test \"lambdas\":
+    let p = P { a: 4 }
+    let f: fn(P) -> Int = q -> q.a + 1
+    let h = Handlers { get: q -> q.a + 2 }
+    let g = h.get
+    assert getter(true)(p) == 8 and getter(false)(p) == 4
+    assert f(p) == 5 and g(p) == 6 and GET(p) == 4
+    assert mk(1)(2) == 3
+")?
+}
+
+test "match guards decide which arm runs" {
+    assert_passes_in_every_mode("type R:
+    a: Int
+
+fn order(a: Int, b: Int) -> Int:
+    match (a, b):
+        (1, y) if y == 1 -> 1
+        (1, _) -> 2
+        (2, y) if y == 1 -> 3
+        (2, y) if y == 2 -> 4
+        _ -> 5
+
+fn after_unguarded(o: Option<Int>) -> Int:
+    match o:
+        Option::None -> 0
+        Option::Some(x) if x > 3 -> 1
+        Option::Some(_) -> 2
+
+fn index_of<A>(xs: List<A>, v: A) -> Int:
+    match xs:
+        [] -> -1
+        [h, .._] if h == v -> 0
+        [_, ..t] -> 1 + index_of(t, v)
+
+fn? only_guarded(n: Int) -> Int:
+    match n:
+        k if k > 3 -> k
+        _ -> fail()
+
+script guarded(o: Option<R>):
+    match o:
+        Option::Some(r) if r.a > 3 ->
+            assert r == R { a: 4 }
+        _ -> fail()
+
+test \"guards\":
+    assert [order(1, 1), order(1, 2), order(2, 1), order(2, 2), order(3, 0)] == [1, 2, 3, 4, 5]
+    assert after_unguarded(Option::None) == 0
+    assert after_unguarded(Option::Some(5)) == 1 and after_unguarded(Option::Some(1)) == 2
+    assert index_of([7, 8, 9], 9) == 2
+    guarded(Option::Some(R { a: 4 }))
+    assert only_guarded(5) == 5
+
+test \"guard false on a matching shape\" fail:
+    guarded(Option::Some(R { a: 1 }))
+
+test \"no arm left\" fail:
+    guarded(Option::None)
+
+test \"only guarded arms\" fail:
+    let _ = only_guarded(1)
+")?
+}
+
+test "functions can be kept in lists" {
+    assert_passes_in_every_mode("import (
+    int,
+    list,
+)
+
+type Rule:
+    name: Bytes
+    f: fn(Int) -> Int
+
+fn apply_all(fs: List<fn(Int) -> Int>, x: Int) -> Int:
+    match fs:
+        [] -> x
+        [f, ..rest] -> apply_all(rest, f(x))
+
+test \"lists of functions\":
+    let fs: List<fn(Int) -> Int> = [n -> n + 1, n -> n * 10]
+    assert list.length(fs) == 2
+    assert apply_all(fs, 2) == 30
+    assert apply_all(list.reverse(fs), 2) == 21
+    assert apply_all(fs ++ fs, 2) == 310
+    assert apply_all(list.cons(n -> n - 1, fs), 2) == 20
+    assert apply_all(list.take(1, fs), 2) == 3 and apply_all(list.drop(1, fs), 2) == 20
+    let second = fs[1]
+    assert second(4) + fs[0](4) == 45
+    let rules = [Rule { name: #aa, f: n -> n + 1 }, Rule { name: #bb, f: n -> n + 2 }]
+    let bb = only r in rules where r.name == #bb
+    let g = bb.f
+    assert g(1) == 3
+    assert list.map(f -> f(3), fs) == [4, 30]
+")?
+}
+
+test "arrays and maps cannot hold functions" {
+    let bad = [
+        "let fs = array.from_list([n -> n + 1])\n    assert array.length(fs) == 1\n",
+        "let fs = array.map(n -> (k -> k + n), array.from_list([1]))\n    assert array.length(fs) == 1\n",
+        "let fs = map.insert(1, n -> n + 1, map.empty())\n    assert map.length(fs) == 1\n",
+        "let fs = list.zip([n -> n + 1], [1])\n    assert list.length(fs) == 1\n",
+    ]
+    for i in 0..bad.len() {
+        assert(build_error_code("import (\n    array,\n    list,\n    map,\n)\n\ntest \"t\":\n    ${bad[i]}") == "nash::type::function_not_data")
+    }
+}
+
+test "dividing can fail unless the divisor is a nonzero literal" {
+    let total = ["x / 10", "x % 10", "x / -2"]
+    for i in 0..total.len() {
+        assert(error_code("fn f(x: Int, y: Int) -> Int:\n    ${total[i]}\n") == "")
+    }
+    let failable = ["x / y", "x % y", "x / 0", "x / (y + 1)"]
+    for i in 0..failable.len() {
+        assert(error_code("fn f(x: Int, y: Int) -> Int:\n    ${failable[i]}\n") == "nash::effect::failable_in_total")
+        assert(error_code("fn? f(x: Int, y: Int) -> Int:\n    ${failable[i]}\n") == "")
+    }
+    assert(error_code("fn app(f: fn(Int) -> Int) -> Int:\n    f(1)\n\nfn g() -> Int:\n    app(y -> 10 / y)\n") == "nash::type::mismatch")
+}
+
+test "map.insert replaces an existing key in place" {
+    assert_passes_in_every_mode("import (
+    data,
+    map,
+)
+
+fn put<K, V>(k: K, v: V, m: Map<K, V>) -> Map<K, V>:
+    map.insert(k, v, m)
+
+script raw(m: Map<Bytes, Int>):
+    let n = map.insert(#aa, 9, m)
+    assert map.length(n) == 2
+    assert map.get(#aa, n) == 9
+
+test \"insert\":
+    let m = map.empty() |> map.insert(1, #aa) |> map.insert(2, #bb) |> map.insert(3, #cc)
+    let n = m |> map.insert(2, #ff) |> map.insert(4, #dd)
+    assert map.to_data(n) == data.map([
+        (data.int(1), data.bytes(#aa)),
+        (data.int(2), data.bytes(#ff)),
+        (data.int(3), data.bytes(#cc)),
+        (data.int(4), data.bytes(#dd)),
+    ])
+    assert map.get(2, m) == #bb
+    let pairs = put((1, #aa), [2], put((1, #aa), [1], map.empty()))
+    assert map.length(pairs) == 1
+    assert map.get((1, #aa), pairs) == [2]
+    raw(map.empty() |> map.insert(#aa, 1) |> map.insert(#bb, 2))
+")?
+}
+
+test "a fail fuzz needs every generated case to abort" {
+    let src = "fuzz \"always aborts\"(n: Int) fail:
+    assert n != n
+
+fuzz \"sometimes aborts\"(n: Int) fail:
+    assert n > 0
+"
+    let results = run_source_fuzzes(src, CodegenOpts.release_balanced(), FuzzConfig { runs: 60u32, seed: 42u64, max_discards: 600u32 })?
+    assert(results.len() == 2u64)
+    assert(results[0].passed)
+    assert(results[0].runs_completed == 60u32)
+    assert(!results[1].passed)
+}
+
+test "a fail test passes only when its body aborts" {
+    let src = "fn? pos(n: Int) -> Int:
+    assert n > 0
+    n
+
+test \"failed assert\" fail:
+    let _ = pos(0)
+
+test \"failing builtin\" fail:
+    let z = 0
+    let _ = 1 / z
+
+test \"nothing aborts\" fail:
+    assert pos(1) == 1
+
+test \"ordinary test that aborts\":
+    let _ = pos(0)
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 4u64)
+    assert(results[0].passed)
+    assert(results[1].passed)
+    assert(!results[2].passed)
+    assert(results[2].reason != "")
+    assert(!results[3].passed)
+}
+
+test "failures cannot be caught" {
+    let sources = [
+        "fn f(xs: List<Int>) -> Int:\n    xs[0] else 1\n",
+        "fn? f(xs: List<Int>) -> Int:\n    let x = xs[0] else 1\n    x\n",
+        "fn f(xs: List<Int>) -> Bool:\n    holds(xs[0])\n",
+        "fn f(xs: List<Int>) -> Option<Int>:\n    opt(xs[0])\n",
+    ]
+    for i in 0..sources.len() { assert(error_code(sources[i]) != "") }
+    assert(error_code("fn holds(x: Int) -> Int:\n    x\n\nfn opt(x: Int) -> Int:\n    holds(x)\n") == "")
+}
+
+test "failable functions work as values" {
+    assert_passes_in_every_mode("import (
+    int,
+    list,
+)
+
+fn? gt(n: Int, k: Int) -> Int:
+    assert n > k
+    n
+
+fn? choose(b: Bool) -> fn?(Int) -> Int:
+    if b:
+        gt(_, 1)
+    else:
+        gt(_, 5)
+
+test \"chosen, listed and partially applied\":
+    let f = choose(true)
+    assert f(2) == 2
+    let fs = [n -> gt(n, 1), n -> gt(n, 2)]
+    assert list.length(fs) == 2
+    match fs:
+        [a, b] ->
+            assert a(3) + b(4) == 7
+        _ -> fail()
+    let d = int.div
+    assert d(6, 2) == 3
+    assert list.map(int.div(12, _), [1, 2]) == [12, 6]
+
+test \"chosen function aborts\" fail:
+    let f = choose(false)
+    let _ = f(2)
+
+test \"listed function aborts\" fail:
+    match [n -> gt(n, 1), n -> gt(n, 2)]:
+        [_, b] ->
+            let _ = b(2)
+        _ -> ()
+
+test \"stdlib function value aborts\" fail:
+    let _ = list.map(int.div(12, _), [1, 0])
+")?
+}

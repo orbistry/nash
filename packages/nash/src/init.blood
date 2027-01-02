@@ -111,23 +111,20 @@ script vault(ctx: ScriptContext):
     let? datum: VaultDatum = raw_datum
     assert datum.owner in ctx.tx.signatories
 
+fn vault_ctx(owner: PubKeyHash, signer: PubKeyHash) -> ScriptContext:
+    let datum = data.to_data(VaultDatum { owner: owner })
+    mock.spend_ctx(mock.tx() { signatories: [signer] }, datum, data.int(0))
+
 @budget(cpu: 100_000_000, mem: 300_000)
-test \"vault spend requires owner signature\":
-    let owner = PubKeyHash(#aa01)
-    let other = PubKeyHash(#bb02)
-    let raw_datum = data.to_data(VaultDatum { owner: owner })
+test \"owner can spend\":
+    vault(vault_ctx(PubKeyHash(#aa01), PubKeyHash(#aa01)))
 
-    let ok_tx = mock.tx() { signatories: [owner] }
-    assert holds(vault(mock.spend_ctx(ok_tx, raw_datum, data.int(0))))
+test \"spend without the owner's signature is rejected\" fail:
+    vault(vault_ctx(PubKeyHash(#aa01), PubKeyHash(#bb02)))
 
-    let bad_tx = mock.tx() { signatories: [other] }
-    assert not holds(vault(mock.spend_ctx(bad_tx, raw_datum, data.int(0))))
-
-fuzz \"vault rejects non-owner signatures\"(owner_bs: Bytes, other_bs: Bytes):
-    assume owner_bs != other_bs
-    let datum = VaultDatum { owner: PubKeyHash(owner_bs) }
-    let tx = mock.tx() { signatories: [PubKeyHash(other_bs)] }
-    assert not holds(vault(mock.spend_ctx(tx, data.to_data(datum), data.int(0))))
+fuzz \"nobody but the owner can spend\"(owner: Bytes, other: Bytes) fail:
+    assume owner != other
+    vault(vault_ctx(PubKeyHash(owner), PubKeyHash(other)))
 "
 }
 

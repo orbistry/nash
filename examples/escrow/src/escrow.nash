@@ -25,43 +25,48 @@ script escrow(ctx: ScriptContext):
             let? Credential::PubKey(seller_pkh) = datum.seller.payment
             assert seller_pkh in tx.signatories
 
+-- Spends an escrow priced at 5 ada: output 0 underpays the seller, output 1 pays in full.
+fn? escrow_ctx(signer: PubKeyHash, action: EscrowAction) -> ScriptContext:
+    let seller = address.from_pub_key(PubKeyHash(#aa01))
+    let datum = EscrowDatum { seller: seller, beneficiary: PubKeyHash(#bb02), price: 5_000_000 }
+    let short_out = mock.output(seller, assets.lovelace(1_000_000))
+    let pay_out = mock.output(seller, assets.lovelace(5_000_000))
+    let tx = mock.tx() { outputs: [short_out, pay_out], signatories: [signer] }
+    mock.spend_ctx(tx, data.to_data(datum), data.to_data(action))
+
 @budget(cpu: 250_000_000, mem: 800_000)
-test "escrow claim and cancel with real ScriptContext":
-    let seller_pkh = PubKeyHash(#aa01)
-    let seller_addr = address.from_pub_key(seller_pkh)
-    let buyer = PubKeyHash(#bb02)
-    let thief = PubKeyHash(#cc03)
-    let datum = EscrowDatum { seller: seller_addr, beneficiary: buyer, price: 5_000_000 }
-    let pay_out = mock.output(seller_addr, assets.lovelace(5_000_000))
-    let short_out = mock.output(seller_addr, assets.lovelace(1_000_000))
+test "beneficiary claims by paying the seller":
+    escrow(escrow_ctx(PubKeyHash(#bb02), EscrowAction::Claim(1)))
 
-    -- Valid claim at output index 1
-    let claim_tx = mock.tx() { outputs: [short_out, pay_out], signatories: [buyer] }
-    assert holds(escrow(mock.spend_ctx(claim_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(1)))))
-    -- Underpaid output at index 0 fails
-    assert not holds(escrow(mock.spend_ctx(claim_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(0)))))
-    -- Unsigned by beneficiary fails
-    let bad_sig_tx = claim_tx { signatories: [thief] }
-    assert not holds(escrow(mock.spend_ctx(bad_sig_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(1)))))
-    -- Valid cancel by seller
-    let cancel_tx = mock.tx() { signatories: [seller_pkh] }
-    assert holds(escrow(mock.spend_ctx(cancel_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
-    -- Cancel by non-seller fails
-    let bad_cancel_tx = mock.tx() { signatories: [buyer] }
-    assert not holds(escrow(mock.spend_ctx(bad_cancel_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
-    -- Non-spending ScriptInfo fails
-    assert not holds(escrow(mock.mint_ctx(cancel_tx, PolicyId(#dd04), data.to_data(EscrowAction::Cancel))))
+@budget(cpu: 250_000_000, mem: 800_000)
+test "seller cancels":
+    escrow(escrow_ctx(PubKeyHash(#aa01), EscrowAction::Cancel))
 
-fuzz "escrow cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
-    assume seller_bs != other_bs
-    let seller_pkh = PubKeyHash(seller_bs)
-    let other_pkh = PubKeyHash(other_bs)
+test "claim that underpays the seller is rejected" fail:
+    escrow(escrow_ctx(PubKeyHash(#bb02), EscrowAction::Claim(0)))
+
+test "claim not signed by the beneficiary is rejected" fail:
+    escrow(escrow_ctx(PubKeyHash(#cc03), EscrowAction::Claim(1)))
+
+test "cancel by someone else is rejected" fail:
+    escrow(escrow_ctx(PubKeyHash(#bb02), EscrowAction::Cancel))
+
+test "minting with the escrow script is rejected" fail:
+    let tx = mock.tx() { signatories: [PubKeyHash(#aa01)] }
+    escrow(mock.mint_ctx(tx, PolicyId(#dd04), data.to_data(EscrowAction::Cancel)))
+
+fn cancel_ctx(seller: PubKeyHash, signer: PubKeyHash, price: Int) -> ScriptContext:
     let datum = EscrowDatum {
-        seller: address.from_pub_key(seller_pkh),
-        beneficiary: other_pkh,
+        seller: address.from_pub_key(seller),
+        beneficiary: signer,
         price: price,
     }
-    let ok_tx = mock.tx() { signatories: [seller_pkh] }
-    let bad_tx = mock.tx() { signatories: [other_pkh] }
-    assert holds(escrow(mock.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
-    assert not holds(escrow(mock.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    let tx = mock.tx() { signatories: [signer] }
+    mock.spend_ctx(tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))
+
+fuzz "any seller can cancel"(seller: Bytes, price: Int):
+    escrow(cancel_ctx(PubKeyHash(seller), PubKeyHash(seller), price))
+
+fuzz "nobody but the seller can cancel"(seller: Bytes, other: Bytes, price: Int) fail:
+    assume seller != other
+    escrow(cancel_ctx(PubKeyHash(seller), PubKeyHash(other), price))

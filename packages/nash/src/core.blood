@@ -285,6 +285,15 @@ pub fn CoreTypeArena.is_data_like(a: CoreTypeArena, cid: u32) -> bool {
     }
 }
 
+/// UPLC constants cannot hold lambdas or `constr` terms, so a list of them is itself built from `constr`.
+pub fn CoreTypeArena.is_const_ty(a: CoreTypeArena, cid: u32) -> bool {
+    match a.ty(cid) {
+        .Fn { params: _, ret: _, failable: _ } | .Sop(_, _) | .Option(.Sop, _) | .Pair(.Sop, _, _) => false
+        .List(.Native, e) | .Array(.Native, e) => a.is_const_ty(e)
+        _ => true
+    }
+}
+
 pub fn CoreTypeArena.is_sop_or_data_repr(a: CoreTypeArena, cid: u32) -> bool {
     match a.ty(cid) {
         .Sop(_, _) | .DataRepr(_, _) => true
@@ -350,6 +359,8 @@ priv fn format_named_core(a: CoreTypeArena, ntypes: TypeArena, prefix: str, did:
 
 /// True iff elements of `List<ty>` / `Array<ty>` are kept as CBOR `Data` in canonical layout.
 pub fn is_data_elem_nash_ty(ntypes: TypeArena, ty: u32) -> bool {
+    let seen = Vec.new<u32>()
+    if ntypes.contains_fn(ty, mut seen) { return false }
     let u = ntypes.underlying(ty)
     match ntypes.ty(u) {
         .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
@@ -811,21 +822,15 @@ pub const CK_ASSERT: u8 = 26u8
 pub const CK_ASSUME: u8 = 27u8
 /// `a` = err_str_id
 pub const CK_FAIL: u8 = 28u8
-/// `a` = inner_node
-pub const CK_HOLDS: u8 = 29u8
-/// `a` = inner_node, `c` = nash_opt_ty
-pub const CK_OPT: u8 = 30u8
-/// `a` = lhs, `b` = rhs
-pub const CK_FALLBACK: u8 = 31u8
 /// `a` = query_idx in `CoreProgram.queries`
 pub const CK_QUERY: u8 = 32u8
 /// `a` = target, `b` = index, `c` = guard (or NO_NODE), `off` = nash_target_ty
 pub const CK_INDEX: u8 = 33u8
 /// `a` = target, `b` = policy, `c` = token
 pub const CK_VALUE_INDEX: u8 = 34u8
-/// `a` = arr_var_id, `b` = list_expr, `c` = body, `off` = len_var_id (or NO_NODE), `n` = elem_core_ty
+/// `a` = arr_var_id, `b` = list_expr, `c` = body, `n` = elem_core_ty
 pub const CK_HOIST_ARRAY: u8 = 35u8
-/// `a` = arr_var_id, `b` = index, `c` = guard (or NO_NODE), `off` = len_var_id (or NO_NODE)
+/// `a` = arr_var_id, `b` = index, `c` = guard (or NO_NODE)
 pub const CK_INDEX_HOISTED: u8 = 36u8
 /// `a` = query_idx, `b` = err_str_id, `c` = rest_node (or NO_NODE)
 pub const CK_ASSERT_SOME_BY_IDX: u8 = 37u8
@@ -965,7 +970,6 @@ pub struct CoreQuery {
     pub elem_nash_ty: u32,
     pub src_nash_ty: u32,
     pub hoisted_arr_var: u32,
-    pub hoisted_len_var: u32,
     pub line: u32,
     pub prof_label_id: u32,
     // Horizontal fusion payload (`fused == true` means `only` + `sum`/`count` in one pass!)
@@ -1017,7 +1021,7 @@ pub struct CoreProgram {
     pub entry_fn: u32,
     pub strs: Vec<str>,
     pub str_intern: Map<str, u32>,
-    pub ints: Vec<i64>,
+    pub ints: Vec<std.bigint.BigInt>,
     pub bytes_pool: Vec<u8>,
     pub bytes_offs: Vec<u32>,
     pub bytes_lens: Vec<u32>,
@@ -1040,7 +1044,7 @@ pub fn CoreProgram.new(move nash_types: TypeArena, move stdlib: Vec<StdFnSpec>) 
         entry_fn: 0u32,
         strs: Vec.with_capacity<str>(64),
         str_intern: Map.with_capacity<str, u32>(64),
-        ints: Vec.with_capacity<i64>(32),
+        ints: Vec.with_capacity<std.bigint.BigInt>(32),
         bytes_pool: Vec.with_capacity<u8>(64),
         bytes_offs: Vec.with_capacity<u32>(16),
         bytes_lens: Vec.with_capacity<u32>(16),
@@ -1068,9 +1072,9 @@ pub fn CoreProgram.str_of(cp: CoreProgram, id: u32) -> str {
     cp.strs[id.to_u64()].clone()
 }
 
-pub fn CoreProgram.intern_int(mut cp: CoreProgram, n: i64) -> u32 {
+pub fn CoreProgram.intern_int(mut cp: CoreProgram, n: std.bigint.BigInt) -> u32 {
     let id = cp.ints.len().to_u32()
-    cp.ints.push(n)
+    cp.ints.push(n.clone())
     id
 }
 
@@ -1986,40 +1990,6 @@ priv fn verify_node(mut cp: CoreProgram, nid: u32, mut in_scope: Vec<bool>) -> u
         }
         if c != NO_NODE {
             let _ = verify_node(mut cp, c, mut in_scope)?
-        }
-        return ty
-    }
-    if kind == CK_HOLDS {
-        let _ = verify_node(mut cp, a, mut in_scope)?
-        if ty != CTY_BOOL { fail verify_err(line, "CK_HOLDS must return Bool") }
-        return ty
-    }
-    if kind == CK_OPT {
-        let inner_t = verify_node(mut cp, a, mut in_scope)?
-        match cp.core_types.ty(ty) {
-            .Option(r, _) => {
-                let exp_p = cp.core_types.option_payload_ty(ty)
-                if cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && inner_t != exp_p {
-                    let es = cp.core_types.format_ty(exp_p, cp.nash_types)
-                    let gs = cp.core_types.format_ty(inner_t, cp.nash_types)
-                    let rs = if r == .Sop { "Sop" } else { "Data" }
-                    fail verify_err(line, "CK_OPT(${rs}) payload mismatch: expected ${es}, got ${gs}")
-                }
-            }
-            _ => fail verify_err(line, "CK_OPT must return Option")
-        }
-        return ty
-    }
-    if kind == CK_FALLBACK {
-        let lt = verify_node(mut cp, a, mut in_scope)?
-        let rt = verify_node(mut cp, b, mut in_scope)?
-        if (cp.nodes.view_of().kind[a.to_u64()] != CK_FAIL && lt != ty)
-            || (cp.nodes.view_of().kind[b.to_u64()] != CK_FAIL && rt != ty)
-        {
-            let es = cp.core_types.format_ty(ty, cp.nash_types)
-            let ls = cp.core_types.format_ty(lt, cp.nash_types)
-            let rs = cp.core_types.format_ty(rt, cp.nash_types)
-            fail verify_err(line, "CK_FALLBACK branch mismatch: node=${es}, lhs=${ls}, rhs=${rs}")
         }
         return ty
     }

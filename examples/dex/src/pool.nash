@@ -4,7 +4,7 @@ import (
     cardano/assets,
     cardano/context.{ScriptContext, ScriptInfo},
     cardano/mock,
-    cardano/transaction.{OutputDatum},
+    cardano/transaction.{Output, OutputDatum},
     data,
 
     ~.*,
@@ -24,38 +24,38 @@ script pool(ctx: ScriptContext):
     assert preserves_k(datum.reserve_a, datum.reserve_b, next_datum.reserve_a, next_datum.reserve_b)
     assert total_fees >= datum.min_fee
 
-@budget(cpu: 250_000_000, mem: 800_000)
-test "AMM pool swap with fused only+sum query on real ScriptContext":
-    let pool_addr = address.from_script(ScriptHash(#aa01))
-    let fee_addr = address.from_pub_key(PubKeyHash(#bb02))
-    let old_datum = PoolDatum {
-        pool_addr: pool_addr,
-        fee_addr: fee_addr,
-        reserve_a: 1000,
-        reserve_b: 1000,
+fn pool_datum(reserve_a: Int, reserve_b: Int) -> PoolDatum:
+    PoolDatum {
+        pool_addr: address.from_script(ScriptHash(#aa01)),
+        fee_addr: address.from_pub_key(PubKeyHash(#bb02)),
+        reserve_a: reserve_a,
+        reserve_b: reserve_b,
         min_fee: 300_000,
     }
-    let next_datum = old_datum { reserve_a: 1100, reserve_b: 910 }
-    let bad_datum = old_datum { reserve_a: 1100, reserve_b: 800 }
 
-    let pool_out = mock.inline_output(pool_addr, assets.lovelace(2_000_000), data.to_data(next_datum))
-    let bad_pool_out = mock.inline_output(pool_addr, assets.lovelace(2_000_000), data.to_data(bad_datum))
-    let fee_out = mock.output(fee_addr, assets.lovelace(500_000))
+fn? pool_out(reserve_a: Int, reserve_b: Int) -> Output:
+    let datum = pool_datum(reserve_a, reserve_b)
+    mock.inline_output(datum.pool_addr, assets.lovelace(2_000_000), data.to_data(datum))
 
-    let ok_tx = mock.tx() { outputs: [pool_out, fee_out] }
-    assert holds(pool(mock.spend_ctx(ok_tx, data.to_data(old_datum), data.int(0))))
+fn? fee_out() -> Output:
+    mock.output(address.from_pub_key(PubKeyHash(#bb02)), assets.lovelace(500_000))
 
-    -- Violating constant-product invariant fails
-    let bad_k_tx = mock.tx() { outputs: [bad_pool_out, fee_out] }
-    assert not holds(pool(mock.spend_ctx(bad_k_tx, data.to_data(old_datum), data.int(0))))
+fn swap_ctx(outputs: List<Output>) -> ScriptContext:
+    let tx = mock.tx() { outputs: outputs }
+    mock.spend_ctx(tx, data.to_data(pool_datum(1000, 1000)), data.int(0))
 
-    -- Missing fee fails
-    let no_fee_tx = mock.tx() { outputs: [pool_out] }
-    assert not holds(pool(mock.spend_ctx(no_fee_tx, data.to_data(old_datum), data.int(0))))
+@budget(cpu: 250_000_000, mem: 800_000)
+test "swap that keeps the product and pays the fee":
+    pool(swap_ctx([pool_out(1100, 910), fee_out()]))
 
-    -- Duplicate pool output fails `only` uniqueness check
-    let dup_tx = mock.tx() { outputs: [pool_out, pool_out, fee_out] }
-    assert not holds(pool(mock.spend_ctx(dup_tx, data.to_data(old_datum), data.int(0))))
+test "swap that lowers the constant product is rejected" fail:
+    pool(swap_ctx([pool_out(1100, 800), fee_out()]))
+
+test "swap without the fee is rejected" fail:
+    pool(swap_ctx([pool_out(1100, 910)]))
+
+test "second pool output is rejected by `only`" fail:
+    pool(swap_ctx([pool_out(1100, 910), pool_out(1100, 910), fee_out()]))
 
 fuzz "AMM k-invariant holds under positive swap"(a: Int, b: Int, da: Int):
     assume a > 0 and b > 0 and da >= 0

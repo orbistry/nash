@@ -40,47 +40,51 @@ script governance_guard(admin: PubKeyHash, max_withdrawal: Int, ctx: ScriptConte
                 _ -> fail()
         _ -> fail()
 
+fn test_drep() -> DRepCredential:
+    DRepCredential(Credential::Script(ScriptHash(#cc03)))
+
+fn vote_with(votes: Map<Voter, Map<GovernanceActionId, Vote>>) -> ScriptContext:
+    mock.vote_ctx(mock.tx() { votes: votes, signatories: [PubKeyHash(#aa01)] }, Voter::DRep(test_drep()), data.int(0))
+
+fn certify(cert: Certificate) -> ScriptContext:
+    mock.cert_ctx(mock.tx() { certificates: [cert], signatories: [PubKeyHash(#aa01)] }, 0, cert, data.int(0))
+
+fn withdraw(amount: Int, signer: PubKeyHash) -> ScriptContext:
+    let cred = Credential::PubKey(PubKeyHash(#aa01))
+    let tx = mock.tx() { withdrawals: map.insert(cred, amount, map.empty()), signatories: [signer] }
+    mock.reward_ctx(tx, cred, data.int(0))
+
 @budget(cpu: 350_000_000, mem: 1_200_000)
-test "Conway voting, certifying, rewarding, and proposing with real ScriptContext":
+test "admin votes, certifies, withdraws and proposes":
     let admin = PubKeyHash(#aa01)
-    let thief = PubKeyHash(#bb02)
     let cred = Credential::PubKey(admin)
-    let drep_cred = DRepCredential(Credential::Script(ScriptHash(#cc03)))
-    let voter = Voter::DRep(drep_cred)
+    let drep = DRep::Registered(test_drep())
     let action_id = GovernanceActionId { tx_id: TxId(#deadbeef), action_index: 0 }
+    let yes = map.insert(action_id, Vote::Yes, map.empty())
+    governance_guard(admin, 10_000_000, vote_with(map.insert(Voter::DRep(test_drep()), yes, map.empty())))
+    governance_guard(admin, 10_000_000, certify(Certificate::DelegStaking(cred, Delegatee::Vote(drep))))
+    governance_guard(admin, 10_000_000, withdraw(5_000_000, admin))
 
-    -- Voting
-    let votes = map.insert(voter, map.insert(action_id, Vote::Yes, map.empty()), map.empty())
-    let vote_tx = mock.tx() { votes: votes, signatories: [admin] }
-    assert holds(governance_guard(admin, 10_000_000, mock.vote_ctx(vote_tx, voter, data.int(0))))
-    let empty_vote_tx = vote_tx { votes: map.empty() }
-    assert not holds(governance_guard(admin, 10_000_000, mock.vote_ctx(empty_vote_tx, voter, data.int(0))))
-
-    -- Certifying
-    let cert = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::Registered(drep_cred)))
-    let cert_tx = mock.tx() { certificates: [cert], signatories: [admin] }
-    assert holds(governance_guard(admin, 10_000_000, mock.cert_ctx(cert_tx, 0, cert, data.int(0))))
-    let bad_cert = Certificate::UpdateDRep(drep_cred)
-    assert not holds(governance_guard(admin, 10_000_000, mock.cert_ctx(cert_tx, 0, bad_cert, data.int(0))))
-
-    -- Rewarding (capped at max_withdrawal)
-    let ok_wdrl = map.insert(cred, 5_000_000, map.empty())
-    let big_wdrl = map.insert(cred, 50_000_000, map.empty())
-    let rew_tx = mock.tx() { withdrawals: ok_wdrl, signatories: [admin] }
-    assert holds(governance_guard(admin, 10_000_000, mock.reward_ctx(rew_tx, cred, data.int(0))))
-    let over_tx = rew_tx { withdrawals: big_wdrl }
-    assert not holds(governance_guard(admin, 10_000_000, mock.reward_ctx(over_tx, cred, data.int(0))))
-    let unsigned_tx = rew_tx { signatories: [thief] }
-    assert not holds(governance_guard(admin, 10_000_000, mock.reward_ctx(unsigned_tx, cred, data.int(0))))
-
-    -- Proposing
     let prop = ProposalProcedure {
         deposit: 100_000_000_000,
         return_addr: cred,
-        governance_action: GovernanceAction::TreasuryWithdrawals(ok_wdrl, Option::None),
+        governance_action: GovernanceAction::TreasuryWithdrawals(map.insert(cred, 5_000_000, map.empty()), Option::None),
     }
     let prop_tx = mock.tx() { proposal_procedures: [prop], signatories: [admin] }
-    assert holds(governance_guard(admin, 10_000_000, mock.propose_ctx(prop_tx, 0, prop, data.int(0))))
+    governance_guard(admin, 10_000_000, mock.propose_ctx(prop_tx, 0, prop, data.int(0)))
+
+test "voting without a vote is rejected" fail:
+    governance_guard(PubKeyHash(#aa01), 10_000_000, vote_with(map.empty()))
+
+test "unsupported certificate is rejected" fail:
+    let cert = Certificate::UpdateDRep(test_drep())
+    governance_guard(PubKeyHash(#aa01), 10_000_000, certify(cert))
+
+test "withdrawal above the cap is rejected" fail:
+    governance_guard(PubKeyHash(#aa01), 10_000_000, withdraw(50_000_000, PubKeyHash(#aa01)))
+
+test "withdrawal not signed by the admin is rejected" fail:
+    governance_guard(PubKeyHash(#aa01), 10_000_000, withdraw(5_000_000, PubKeyHash(#bb02)))
 
 fuzz "reward withdrawal respects cap and admin signature"(amount: Int, cap: Int, admin_bs: Bytes):
     assume amount > 0 and cap >= amount
@@ -88,4 +92,4 @@ fuzz "reward withdrawal respects cap and admin signature"(amount: Int, cap: Int,
     let cred = Credential::PubKey(admin)
     let wdrls = map.insert(cred, amount, map.empty())
     let tx = mock.tx() { withdrawals: wdrls, signatories: [admin] }
-    assert holds(governance_guard(admin, cap, mock.reward_ctx(tx, cred, data.int(0))))
+    governance_guard(admin, cap, mock.reward_ctx(tx, cred, data.int(0)))

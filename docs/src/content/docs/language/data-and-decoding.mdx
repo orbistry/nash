@@ -45,9 +45,9 @@ Nash provides four binding forms plus a pure predicate:
 | Form | Context | Behavior |
 | :--- | :--- | :--- |
 | `let x = expr` | Anywhere (total) | Irrefutable binding; never fails. |
-| `let? d: T = raw` | `fn?`, `script`, or recovery | **Shallow / lazy checked (default)**. Validates outer constructor tag/layout and exact field arity, skipping unread fields. CPS-safe inside `holds` / `opt` / `else`. |
-| `let! d: T = raw` | `fn?`, `script`, or recovery | **Trusted / unchecked**. Elides upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already proven (0 extra instructions). |
-| `let* d: T = raw` | `fn?`, `script`, or recovery | **Deep / recursive checked**. Single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints). CPS-safe. |
+| `let? d: T = raw` | `fn?`, `script`, `test` | **Shallow / lazy checked (default)**. Validates outer constructor tag/layout and exact field arity, skipping unread fields. |
+| `let! d: T = raw` | `fn?`, `script`, `test` | **Trusted / unchecked**. Elides upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already proven (0 extra instructions). |
+| `let* d: T = raw` | `fn?`, `script`, `test` | **Deep / recursive checked**. Single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints). |
 | `data.is_valid(d)` | Anywhere (total) | Pure `Bool` predicate for composable checks (`assert data.is_valid(d)`, `if`, queries, and tests). |
 
 ### Example: provenance at work

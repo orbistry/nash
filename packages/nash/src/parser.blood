@@ -7,6 +7,8 @@ pub struct Parser {
     pub tokens: Vec<Token>,
     pub pos: u64,
     pub module: ParsedModule,
+    /// Index of the `->` ending the current match guard; it must not start a lambda (0: none).
+    pub guard_arrow: u64,
 }
 
 pub fn Parser.new(move lex_out: LexOutput, module_path: str) -> Parser {
@@ -17,6 +19,7 @@ pub fn Parser.new(move lex_out: LexOutput, module_path: str) -> Parser {
         tokens: lex_out.tokens,
         pos: 0u64,
         module: ParsedModule.new(fid, module_path),
+        guard_arrow: 0u64,
     }
 }
 
@@ -160,7 +163,9 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
                 let key = p.text(ktok)
                 let _ = p.expect(TK_COLON)?
                 let vtok = p.expect(TK_INT)?
-                let val = decode_int_lit(p.text(vtok))
+                let val = decode_int_lit(p.text(vtok), vtok.span(p.file_id))?.to_i64_checked() catch {
+                    _ => fail diag_err(vtok.span(p.file_id), "nash::parse::budget_out_of_range", "`@budget` limit does not fit in 64 bits", "limit is too large")
+                }
                 if key == "cpu" {
                     budget.has_cpu = true
                     budget.max_cpu = val
@@ -688,6 +693,7 @@ priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { 
     let ntok = p.expect(TK_STRING)?
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
     let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
+    let expect_fail = p.parse_expect_fail()
     let _ = p.expect(TK_COLON)?
     p.skip_newlines()
     let _ = p.expect(TK_INDENT)?
@@ -700,7 +706,7 @@ priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { 
     }
     let _ = p.expect(TK_DEDENT)?
     let body = p.add_expr(.Block { stmts, span: sp })
-    p.module.tests.push(TestDecl { name, budget, body, span: sp })
+    p.module.tests.push(TestDecl { name, budget, expect_fail, body, span: sp })
 }
 
 priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
@@ -710,9 +716,18 @@ priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
     let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
     let params = p.parse_param_list()?
+    let expect_fail = p.parse_expect_fail()
     let _ = p.expect(TK_COLON)?
     let body = p.parse_suite()?
-    p.module.fuzzes.push(FuzzDecl { name, params, body, span: sp })
+    p.module.fuzzes.push(FuzzDecl { name, params, expect_fail, body, span: sp })
+}
+
+priv fn Parser.parse_expect_fail(mut p: Parser) -> bool {
+    if p.peek_kind() == TK_LOWER_IDENT && p.text(p.peek()) == "fail" {
+        let _ = p.advance()
+        return true
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -797,14 +812,14 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
     }
     if k == TK_INT {
         let t = p.advance()
-        let v = decode_int_lit(p.text(t))
+        let v = decode_int_lit(p.text(t), sp)?
         return p.add_pat(.IntLit { value: v, span: sp })
     }
     if k == TK_MINUS && p.peek_at(1u64) == TK_INT {
         let _ = p.advance()
         let t = p.advance()
-        let v = decode_int_lit(p.text(t))
-        return p.add_pat(.IntLit { value: 0i64 - v, span: sp })
+        let v = decode_int_lit(p.text(t), sp)?
+        return p.add_pat(.IntLit { value: v.neg(), span: sp })
     }
     if k == TK_KW_TRUE {
         let _ = p.advance()
@@ -917,19 +932,11 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
 // ---------------------------------------------------------------------------
 
 priv fn Parser.parse_expr(mut p: Parser) -> u32 fails { CompileError } {
-    p.parse_fallback()?
-}
-
-/// Deterministic failure fallback: `expr1 else expr2`
-priv fn Parser.parse_fallback(mut p: Parser) -> u32 fails { CompileError } {
-    let lhs = p.parse_pipe()?
-    while p.peek_kind() == TK_KW_ELSE {
-        let sp = p.span()
-        let _ = p.advance()
-        let rhs = p.parse_pipe()?
-        lhs = p.add_expr(.Fallback { lhs, rhs, span: sp })
+    let e = p.parse_pipe()?
+    if p.peek_kind() == TK_KW_ELSE && p.peek_at(1u64) != TK_COLON {
+        fail diag_err(p.span(), "nash::parse::no_fallback", "a failure cannot be caught: it ends the whole script", "unexpected `else`").with_help("check the condition first with `if`, then use the value")
     }
-    lhs
+    e
 }
 
 /// Pipe-to-last operator: `x |> f(a, b)` (supports multi-line indented pipelines)
@@ -1209,7 +1216,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
 
     if k == TK_INT {
         let t = p.advance()
-        let v = decode_int_lit(p.text(t))
+        let v = decode_int_lit(p.text(t), sp)?
         return p.add_expr(.IntLit { value: v, span: sp })
     }
     if k == TK_KW_TRUE {
@@ -1296,7 +1303,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
     }
 
     // Single-param lambda `x -> body`
-    if k == TK_LOWER_IDENT && p.peek_at(1u64) == TK_ARROW {
+    if k == TK_LOWER_IDENT && p.peek_at(1u64) == TK_ARROW && p.pos + 1u64 != p.guard_arrow {
         let pt = p.advance()
         let _ = p.advance() // ->
         let body = p.parse_expr()?
@@ -1363,6 +1370,22 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
     )
 }
 
+priv fn Parser.find_guard_arrow(p: Parser) -> u64 {
+    let depth: u32 = 0u32
+    for i in p.pos..p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k == TK_LPAREN || k == TK_LBRACKET || k == TK_LBRACE {
+            depth += 1u32
+        } else if k == TK_RPAREN || k == TK_RBRACKET || k == TK_RBRACE {
+            if depth == 0u32 { return 0u64 }
+            depth -= 1u32
+        } else if k == TK_ARROW && depth == 0u32 {
+            return i
+        }
+    }
+    0u64
+}
+
 priv fn Parser.looks_like_paren_lambda(p: Parser) -> bool {
     let i = p.pos + 1u64
     let depth: u32 = 1u32
@@ -1375,7 +1398,7 @@ priv fn Parser.looks_like_paren_lambda(p: Parser) -> bool {
         }
         i += 1u64
     }
-    if i < p.tokens.len() && p.tokens[i].kind == TK_ARROW {
+    if i < p.tokens.len() && p.tokens[i].kind == TK_ARROW && i != p.guard_arrow {
         return true
     }
     false
@@ -1437,7 +1460,10 @@ priv fn Parser.parse_match_expr(mut p: Parser) -> u32 fails { CompileError } {
         let guard = NO_NODE
         if p.peek_kind() == TK_KW_IF {
             let _ = p.advance()
+            let outer_arrow = p.guard_arrow
+            p.guard_arrow = p.find_guard_arrow()
             guard = p.parse_expr()?
+            p.guard_arrow = outer_arrow
         }
         let _ = p.expect(TK_ARROW)?
         let body = p.parse_suite()?

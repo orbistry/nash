@@ -24,18 +24,16 @@ script lp_mint(ctx: ScriptContext):
         out.address == pool_addr and
         out.value[pid, #"LP"] > 0
 
+fn? mint_to(script_hash: Bytes) -> ScriptContext:
+    let policy = #c0ffee
+    let lp_val = value.insert(policy, #"LP", 100, value.empty())
+    let out = mock.output(address.from_script(ScriptHash(script_hash)), lp_val)
+    mock.mint_ctx(mock.tx() { outputs: [out] }, PolicyId(policy), data.int(0))
+
 @budget(cpu: 200_000_000, mem: 600_000)
-test "compile-time script_bytes hash folds to 28-byte literal and verifies minting ScriptContext":
+test "LP tokens minted to the pool script":
     assert bytes.length(POOL_SCRIPT_HASH) == 28
-    let pid_bs = #c0ffee
-    let pid = PolicyId(pid_bs)
-    let pool_addr = address.from_script(ScriptHash(POOL_SCRIPT_HASH))
-    let wrong_addr = address.from_script(ScriptHash(#0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000))
-    let lp_val = value.insert(pid_bs, #"LP", 100, value.empty())
+    lp_mint(mint_to(POOL_SCRIPT_HASH))
 
-    let ok_tx = mock.tx() { outputs: [mock.output(pool_addr, lp_val)] }
-    assert holds(lp_mint(mock.mint_ctx(ok_tx, pid, data.int(0))))
-
-    -- Output to wrong script hash fails
-    let bad_tx = mock.tx() { outputs: [mock.output(wrong_addr, lp_val)] }
-    assert not holds(lp_mint(mock.mint_ctx(bad_tx, pid, data.int(0))))
+test "LP tokens minted to another script are rejected" fail:
+    lp_mint(mint_to(#0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000))

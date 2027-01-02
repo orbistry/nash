@@ -63,7 +63,7 @@ This walkthrough scaffolds a new Nash validator project, writes a Plutus V4 escr
 
     ```nash
     @budget(cpu: 250_000_000, mem: 800_000)
-    test "escrow claim and cancel":
+    test "beneficiary claims by paying the seller":
         let seller_pkh = PubKeyHash(#aa01)
         let seller_addr = address.from_pub_key(seller_pkh)
         let buyer = PubKeyHash(#bb02)
@@ -79,21 +79,18 @@ This walkthrough scaffolds a new Nash validator project, writes a Plutus V4 escr
             data.to_data(datum),
             data.to_data(EscrowAction::Claim(0)),
         )
-        assert holds(escrow(ctx))
+        escrow(ctx)
 
-    fuzz "cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
+    fuzz "nobody but the seller can cancel"(seller_bs: Bytes, other_bs: Bytes, price: Int) fail:
         assume seller_bs != other_bs
-        let seller_pkh = PubKeyHash(seller_bs)
         let other_pkh = PubKeyHash(other_bs)
         let datum = EscrowDatum {
-            seller: address.from_pub_key(seller_pkh),
+            seller: address.from_pub_key(PubKeyHash(seller_bs)),
             beneficiary: other_pkh,
             price: price,
         }
-        let ok_tx = mock.tx() { signatories: [seller_pkh] }
-        let bad_tx = mock.tx() { signatories: [other_pkh] }
-        assert holds(escrow(mock.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
-        assert not holds(escrow(mock.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+        let tx = mock.tx() { signatories: [other_pkh] }
+        escrow(mock.spend_ctx(tx, data.to_data(datum), data.to_data(EscrowAction::Cancel)))
     ```
   </Step>
 
