@@ -1051,7 +1051,7 @@ priv fn Lowerer.lower_stdlib_ret_cty(mut l: Lowerer, std_idx: u32, arg_nodes: [u
                 return l.canon_cty(ret_nash_ty)
             }
             if sid == SP_MAP_KEYS || sid == SP_MAP_VALUES {
-                return l.canon_cty(ret_nash_ty)
+                return l.outer_decoded_cty(ret_nash_ty)
             }
             if sid == SP_MAP_GET {
                 return l.data_slot_cty(ret_nash_ty)

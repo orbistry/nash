@@ -777,6 +777,59 @@ priv fn cb_outer_cty(mut cp: CoreProgram, elem_cty: u32, elem_nash_ty: u32) -> u
     }
 }
 
+/// Like `join_node_ty`, but a list, map or array read from a `Data` slot keeps its container type.
+priv fn join_slot_ty(mut cp: CoreProgram, nid: u32, slot: u32) -> bool {
+    let ty = cp.node_ty(nid)
+    let is_container = match cp.core_types.ty(ty) {
+        .List(_, _) | .Map(_, _) | .Array(_, _) => true
+        _ => false
+    }
+    if slot != CTY_DATA || !is_container { return join_node_ty(mut cp, nid, slot) }
+    let nash = cp.core_to_nash_ty(ty)
+    let outer = cb_outer_cty(mut cp, slot, nash)
+    join_node_ty(mut cp, nid, outer)
+}
+
+priv fn unwrap_slot(mut cp: CoreProgram, nid: u32, slot: u32, line: u32) -> u32 {
+    let ty = cp.node_ty(nid)
+    if slot != CTY_DATA || ty == CTY_DATA || !cp.core_types.can_decode(DK_OUTER, slot, ty) { return nid }
+    cp.set_node_ty(nid, slot)
+    coerce_sound(mut cp, nid, ty, line)
+}
+
+priv fn join_list_ty(mut cp: CoreProgram, nid: u32, src: u32) -> bool {
+    match cp.core_types.ty(cp.node_ty(src)) {
+        .List(_, _) => join_node_ty(mut cp, nid, cp.node_ty(src))
+        _ => false
+    }
+}
+
+/// The initial value, the step function and the result of a fold share one accumulator form.
+priv fn propagate_fold_acc(mut cp: CoreProgram, nid: u32, init: u32, step: u32, acc_k: u64) -> bool {
+    let acc = cp.node_ty(nid)
+    if is_fn_cty(cp, acc) { return false }
+    let nash = cp.core_to_nash_ty(acc)
+    let init_c = cb_outer_cty(mut cp, cp.node_ty(init), nash)
+    if cp.core_types.same_shape(acc, init_c) { acc = cp.core_types.join(acc, init_c) }
+    let ch = false
+    match cp.core_types.ty(cp.node_ty(step)) {
+        .Fn { params, ret, failable } if params.len() == 2u64 => {
+            let ps = cp.core_types.args_vec(params)
+            let ret_c = cb_outer_cty(mut cp, ret, nash)
+            if cp.core_types.same_shape(acc, ret_c) { acc = cp.core_types.join(acc, ret_c) }
+            if cp.core_types.same_shape(acc, ps[acc_k]) {
+                acc = cp.core_types.join(acc, ps[acc_k])
+                ps[acc_k] = acc
+            }
+            let nf = cp.core_types.mk_fn(ps.view_of(), ret, failable)
+            if nf != cp.node_ty(step) { cp.set_node_ty(step, nf); ch = true }
+        }
+        _ => {}
+    }
+    if join_node_ty(mut cp, nid, acc) { ch = true }
+    ch
+}
+
 priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
     if nid == NO_NODE || nid.to_u64() >= cp.nodes.len() { return false }
     let nv = cp.nodes.view_of()
@@ -795,7 +848,7 @@ priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
         if is_fn_cty(cp, vt) && is_fn_cty(cp, ty) {
             return join_fn_var_and_node(mut cp, a, nid)
         }
-        return join_node_ty(mut cp, nid, vt)
+        return join_slot_ty(mut cp, nid, vt)
     }
     if kind == CK_LET {
         if propagate_node_repr(mut cp, b) { ch = true }
@@ -1243,7 +1296,43 @@ priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
                         }
                         _ => {}
                     }
+                } else if (sid == SP_LIST_TAIL || sid == SP_LIST_REVERSE || sid == SP_LIST_TAKE || sid == SP_LIST_CONCAT) && !args.is_empty() {
+                    if join_list_ty(mut cp, nid, args[args.len() - 1u64]) { ch = true }
+                    if sid == SP_LIST_CONCAT && join_list_ty(mut cp, nid, args[0]) { ch = true }
                 }
+                if (sid == SP_LIST_FOLDL || sid == SP_ARRAY_FOLDL) && args.len() >= 3u64 {
+                    if propagate_fold_acc(mut cp, nid, args[0], args[1], 0u64) { ch = true }
+                } else if sid == SP_LIST_FOLDR && args.len() >= 3u64 {
+                    if propagate_fold_acc(mut cp, nid, args[0], args[1], 1u64) { ch = true }
+                }
+            }
+            .Direct(btag) => {
+                if (btag == uplc.BI_DROP_LIST || btag == uplc.BI_MK_CONS) && args.len() >= 2u64 {
+                    if join_list_ty(mut cp, nid, args[1]) { ch = true }
+                } else if btag == uplc.BI_LIST_TO_ARRAY && !args.is_empty() {
+                    match cp.core_types.ty(cp.node_ty(args[0])) {
+                        .Data | .List(.DataElem, _) => {
+                            let el = match cp.core_types.ty(cp.node_ty(nid)) { .Array(_, e) => e, _ => CTY_DATA }
+                            let arr = cp.core_types.mk_array(.DataElem, el)
+                            if join_node_ty(mut cp, nid, arr) { ch = true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Swap2(btag) if args.len() >= 2u64 => match cp.core_types.ty(cp.node_ty(args[1])) {
+                .Array(.DataElem, e) => {
+                    if btag == uplc.BI_MULTI_INDEX_ARRAY {
+                        let xs = cp.core_types.mk_list(.DataElem, e)
+                        if join_node_ty(mut cp, nid, xs) { ch = true }
+                    } else if btag == uplc.BI_INDEX_ARRAY {
+                        let slot = cp.core_types.to_data_slot(e)
+                        let nash = cp.core_to_nash_ty(cp.node_ty(nid))
+                        let el = cb_outer_cty(mut cp, slot, nash)
+                        if cp.core_types.same_shape(cp.node_ty(nid), el) && join_node_ty(mut cp, nid, el) { ch = true }
+                    }
+                }
+                _ => {}
             }
             _ => {}
         }
@@ -1260,7 +1349,7 @@ priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
         if propagate_node_repr(mut cp, cp.queries[qi].predicate) { ch = true }
         if propagate_node_repr(mut cp, cp.queries[qi].body_expr) { ch = true }
         if cp.queries[qi].kind == .Some || cp.queries[qi].kind == .Only {
-            if join_node_ty(mut cp, nid, elem_cty) { ch = true }
+            if join_slot_ty(mut cp, nid, elem_cty) { ch = true }
         } else if cp.queries[qi].kind == .Fold {
             let qa = cp.queries[qi].acc_var
             if qa != NO_NODE && cp.queries[qi].init_expr != NO_NODE {
@@ -1324,7 +1413,11 @@ priv fn propagate_node_repr(mut cp: CoreProgram, nid: u32) -> bool {
             match cp.core_types.ty(tty) {
                 .List(_, _) => {
                     let el = cp.core_types.list_elem_ty(tty)
-                    if join_node_ty(mut cp, nid, el) { ch = true }
+                    if join_slot_ty(mut cp, nid, el) { ch = true }
+                }
+                .Array(_, _) => {
+                    let el = cp.core_types.array_elem_ty(tty)
+                    if join_slot_ty(mut cp, nid, el) { ch = true }
                 }
                 _ => {}
             }
@@ -1440,7 +1533,7 @@ priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
                 match exp {
                     .Some(et) => {
                         let ft = cp.node_ty(fields[k])
-                        if !cp.cty_is_encodable(ty) && cp.core_types.is_data_like(ft) && !cp.core_types.is_data_like(et) && cp.core_types.can_decode(DK_FULL, ft, et) {
+                        if !cp.cty_is_encodable(ty) && ft != et && !cp.core_types.is_data_like(et) && cp.core_types.can_decode(DK_FULL, ft, et) {
                             fields[k] = cp.push_node(CoreNode { kind: CK_DECODE, ty: et, a: fields[k], b: DK_FULL, c: 0u32, off: 0u32, n: 0u32, line })
                         } else {
                             fields[k] = coerce_sound(mut cp, fields[k], et, line)
@@ -1720,6 +1813,14 @@ priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
                         let lt = cp.core_types.mk_list(.DataElem, CTY_BYTES)
                         args[k] = coerce_sound(mut cp, args[k], lt, line)
                     }
+                    // 'i'/'k' go to builtins that only take a list of real values.
+                    if ch == 105u8 || ch == 107u8 {
+                        let native = cp.core_types.mk_list(.Native, if ch == 105u8 { CTY_INT } else { CTY_BYTES })
+                        let at = cp.node_ty(args[k])
+                        if at != native && cp.core_types.can_decode(DK_FULL, at, native) {
+                            args[k] = cp.push_node(CoreNode { kind: CK_DECODE, ty: native, a: args[k], b: DK_FULL, c: 0u32, off: 0u32, n: 0u32, line })
+                        }
+                    }
                 }
             }
         }
@@ -1752,7 +1853,13 @@ priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
         vm.a[i] = na
         vm.b[i] = nb
         vm.c[i] = nc
-        return nid
+        let tty = cp.node_ty(na)
+        let slot = match cp.core_types.ty(tty) {
+            .List(_, _) | .Map(_, _) => cp.core_types.list_elem_ty(tty)
+            .Array(_, _) => cp.core_types.array_elem_ty(tty)
+            _ => ty
+        }
+        return unwrap_slot(mut cp, nid, slot, line)
     }
     if kind == CK_VALUE_INDEX {
         let na = coerce_sound(mut cp, materialize_node(mut cp, a), CTY_VALUE, line)
@@ -1771,6 +1878,7 @@ priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
         let qinit = materialize_node(mut cp, cp.queries[qi].init_expr)
         let qp = if cp.queries[qi].predicate != NO_NODE { coerce_sound(mut cp, materialize_node(mut cp, cp.queries[qi].predicate), CTY_BOOL, line) } else { NO_NODE }
         let qb = materialize_node(mut cp, cp.queries[qi].body_expr)
+        if cp.queries[qi].kind == .Sum { qb = coerce_sound(mut cp, qb, CTY_INT, line) }
         cp.queries[qi].source = qs
         cp.queries[qi].by_index = qby
         cp.queries[qi].init_expr = qinit
@@ -1784,6 +1892,10 @@ priv fn materialize_node(mut cp: CoreProgram, nid: u32) -> u32 {
             if cp.queries[qi].body_expr != NO_NODE {
                 cp.queries[qi].body_expr = coerce_sound(mut cp, cp.queries[qi].body_expr, acc_ty, line)
             }
+        }
+        if cp.queries[qi].kind == .Some || cp.queries[qi].kind == .Only {
+            let slot = cp.core_types.list_elem_ty(cp.node_ty(qs))
+            return unwrap_slot(mut cp, nid, slot, line)
         }
         return nid
     }

@@ -695,6 +695,10 @@ pub fn CoreTypeArena.can_encode(a: CoreTypeArena, src_ty: u32, dst_ty: u32) -> b
             .List(.DataElem, e2) => a.same_shape(e1, e2)
             _ => false
         }
+        .Array(.Native, e1) => match a.ty(dst_ty) {
+            .Array(.DataElem, e2) => a.same_shape(e1, e2) && a.can_encode(e1, CTY_DATA)
+            _ => false
+        }
         _ => false
     }
 }
