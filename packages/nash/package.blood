@@ -5,7 +5,7 @@ Package {
     src: "src"
     deps: [
         Dep { name: "uplc" }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "biopsy", source: .Git { url: "https://github.com/rvcas/biopsy.git", tag: "v0.2.1", path: "packages/biopsy" } }
         Dep { name: "biopsy.stdio", source: .Git { url: "https://github.com/rvcas/biopsy.git", tag: "v0.2.1", path: "packages/stdio" }, caps: [.Env, .Stdio] }
     ]

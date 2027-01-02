@@ -1,4 +1,5 @@
 /// Nash workspace: a data-oriented UPLC virtual machine and the Nash compiler written in Blood.
 Workspace {
+    toolchain: "0.0.30"
     members: ["packages/uplc", "packages/nash"]
 }
